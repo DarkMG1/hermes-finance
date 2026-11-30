@@ -195,6 +195,22 @@ test('k401_room: next year, only when more would lower the tax; over_limit above
   const over = project(deps, 2027, TODAY);
   assert.ok(kinds(over.headsUp).includes('over_limit'));
   assert.ok(!kinds(over.waysToSave).includes('k401_room'));
+  // unset or 0: no plan, so no room to raise
+  for (const k401Cents of [null, 0]) {
+    await send('PUT', '/v1/tax/scenario/2027', { k401Cents });
+    assert.ok(!kinds(project(deps, 2027, TODAY).waysToSave).includes('k401_room'));
+  }
+});
+
+test('heads up carries ways to save for this year only; alerts for every open year', async () => {
+  const { deps, send } = await setup();
+  await job(send, 200, null);
+  await send('PUT', '/v1/tax/scenario/2027', { k401Cents: $(1_000) });
+  const next = project(deps, 2027, TODAY);
+  assert.ok(next.waysToSave.find((a) => a.kind === 'k401_room')!.savingsCents! >= $(50));
+  assert.ok(!kinds(next.headsUp).includes('k401_room'));
+  await send('PUT', '/v1/tax/scenario/2027', { k401Cents: LIMIT.k401Limit + $(500) });
+  assert.ok(kinds(project(deps, 2027, TODAY).headsUp).includes('over_limit'));
 });
 
 test('education_credit: blank tuition asks for it; claimable explains; entered and eligible says nothing', async () => {

@@ -94,7 +94,8 @@ export function advise(c: AdviceCtx, today: string): { waysToSave: Advice[]; hea
   }
 
   const k401 = c.scenario ? c.scenario.k401Cents : c.inputs.k401Cents;
-  if (c.scenario && (k401 ?? 0) < fed.k401Limit) {
+  // an unset or 0 401(k) means no plan to raise
+  if (c.scenario && k401 && k401 < fed.k401Limit) {
     const saved = c.delta({ scenario: { k401Cents: fed.k401Limit } })?.savedCents ?? 0;
     if (saved > 0) save.push(item({
       kind: 'k401_room', title: `More 401(k) room in ${year}`, savingsCents: saved,
@@ -165,7 +166,7 @@ export function advise(c: AdviceCtx, today: string): { waysToSave: Advice[]; hea
     }));
   }
 
-  const headsUp = [...alerts, ...save.filter((a) => (a.savingsCents ?? 0) >= HEADS_UP_SAVING)];
+  const headsUp = [...alerts, ...(year === thisYear ? save.filter((a) => (a.savingsCents ?? 0) >= HEADS_UP_SAVING) : [])];
   return { waysToSave: save, headsUp };
 }
 

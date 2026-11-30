@@ -9,7 +9,7 @@ import Testing
     let whatIf = try decode(TaxWhatIf.self, "tax-what-if")
     #expect(whatIf.before.year == 2026 && whatIf.after.year == 2026)
     let heads = try decode(TaxHeadsUp.self, "tax-heads-up")
-    #expect(heads.count == 1 && heads.items?.first?.kind == "k401_room" && heads.items?.first?.dueDate == nil)
+    #expect(heads.count == 1 && heads.items?.first?.kind == "over_limit" && heads.items?.first?.dueDate == "2027-04-15")
     let inputs = try decode(TaxInputs.self, "tax-inputs")
     #expect(inputs.year == 2026 && inputs.fields.studentLoanInterestCents == 50000 && inputs.fields.tuitionCents == nil)
     let scenario = try decode(TaxScenario.self, "tax-scenario")

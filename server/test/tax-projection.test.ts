@@ -366,7 +366,7 @@ test('pre-tax 401(k) lowers estimated withholding; the 401(k) saving is the drop
   await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'accepted', startDate: '2027-01-01', baseCents: $(104_000) });
   const withheld = (k401Cents: number) => ret(project(deps, 2027, TODAY, { scenario: { k401Cents } }), 'federal').withheldCents;
   assert.ok(withheld($(24_500)) < withheld(0), `${withheld($(24_500))} ${withheld(0)}`);
-  await send('PUT', '/v1/tax/scenario/2027', { k401Cents: 0 });
+  await send('PUT', '/v1/tax/scenario/2027', { k401Cents: $(1_000) });
   const p = project(deps, 2027, TODAY);
   const k = p.waysToSave.find((a) => a.kind === 'k401_room')!;
   const full = project(deps, 2027, TODAY, { scenario: { k401Cents: federalFigures(2027).figures.k401Limit } });

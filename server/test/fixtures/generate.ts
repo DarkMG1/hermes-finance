@@ -241,7 +241,8 @@ export async function buildFixtures(): Promise<Record<string, string>> {
   tax.db.prepare("INSERT INTO investment_transactions (id, account_id, security_id, date, type, subtype, quantity, amount_cents, updated_at) VALUES ('sell-1', 'acct-tax-brokerage', 'sec-taxb', '2025-11-03', 'sell', 'sell', -4, -40000, 'x')").run();
   await taxSend('PUT', '/v1/tax/inputs/2026', { studentLoanInterestCents: 50000, k401Cents: 200000 });
   await taxSend('PUT', '/v1/tax/scenario/2027', { bonusCents: 1000000, moveTo: 'XB', moveDate: '2027-07-01' });
-  await taxSend('POST', '/v1/tax/roth-contributions', { date: '2026-02-01', amountCents: 100000, taxYear: 2026 });
+  // over the year's limit, so the heads up has an alert
+  await taxSend('POST', '/v1/tax/roth-contributions', { date: '2026-02-01', amountCents: 1000000, taxYear: 2026 });
   out['tax-projection'] = await taxGet('/v1/tax/projection?year=2027');
   out['tax-what-if'] = (await taxSend('POST', '/v1/tax/what-if', { year: 2026, change: { sell: [{ accountId: 'acct-tax-brokerage', securityId: 'sec-taxa', quantity: 10 }], extraWithholdingCents: 50000 } })).json();
   out['tax-heads-up'] = await taxGet('/v1/tax/heads-up?unlocked=1');
