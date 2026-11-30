@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildApp } from '../src/app.ts';
-import { getNetWorth, localDay, snapshotBalances } from '../src/networth.ts';
+import { getNetWorth, inTransit, localDay, snapshotBalances } from '../src/networth.ts';
 import { addDays } from '../src/days.ts';
 import { syncItem } from '../src/sync/run.ts';
 import { AUTH, makeTestDeps, seedAccount, seedItem, seedTxn } from './helpers.ts';
@@ -313,4 +313,41 @@ test('net worth probes a missing investment estimate once per account', (t) => {
   });
   assert.equal(getNetWorth(db, '1m', '2026-03-15').currentCents, 100);
   assert.equal(probes, 1);
+});
+
+const PAYMENT = { bankDescription: 'SYNTHETIC CARD PAYMENT', plaidCategory: 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT' };
+
+test('a card payment shows no net worth spike before or after its checking debit posts; a pending debit does not match', async () => {
+  const { deps } = makeTestDeps();
+  const { db } = deps;
+  deps.now = () => new Date('2026-03-14T12:00:00');
+  seedAccount(db, { id: 'chk', balanceCents: 10000 });
+  seedAccount(db, { id: 'card', type: 'credit', balanceCents: 0 });
+  snap(db, 'chk', '2026-03-13', 10000);
+  snap(db, 'card', '2026-03-13', 3000);
+  seedTxn(db, { id: 'pay', accountId: 'card', date: '2026-03-14', amountCents: 3000, ...PAYMENT });
+  snap(db, 'chk', '2026-03-14', 10000);
+  snap(db, 'card', '2026-03-14', 0);
+  assert.deepEqual(getNetWorth(db, 'all', '2026-03-14').points.map((p) => p.netWorthCents), [7000, 7000]);
+  assert.equal((await buildApp(deps).inject({ method: 'GET', url: '/v1/home', headers: AUTH })).json().netWorthCents, 7000);
+  seedTxn(db, { id: 'pend', accountId: 'chk', date: '2026-03-15', amountCents: -3000, pending: true, ...PAYMENT });
+  seedTxn(db, { id: 'debit', accountId: 'chk', date: '2026-03-16', amountCents: -3000 });
+  for (const [day, chk] of [['2026-03-15', 10000], ['2026-03-16', 7000], ['2026-03-17', 7000]] as const) {
+    snap(db, 'chk', day, chk);
+    snap(db, 'card', day, 0);
+  }
+  assert.deepEqual(getNetWorth(db, 'all', '2026-03-17').points.map((p) => p.netWorthCents), [7000, 7000, 7000, 7000, 7000]);
+});
+
+test('an unmatched card payment is in transit for 7 days; one debit matches only one of two equal payments', () => {
+  const { deps: { db } } = makeTestDeps();
+  seedAccount(db, { id: 'chk', balanceCents: 0 });
+  seedAccount(db, { id: 'card', type: 'credit', balanceCents: 0 });
+  seedTxn(db, { id: 'lone', accountId: 'card', date: '2026-03-01', amountCents: 900, ...PAYMENT });
+  seedTxn(db, { id: 'p1', accountId: 'card', date: '2026-03-10', amountCents: 500, ...PAYMENT });
+  seedTxn(db, { id: 'p2', accountId: 'card', date: '2026-03-11', amountCents: 500, ...PAYMENT });
+  seedTxn(db, { id: 'debit', accountId: 'chk', date: '2026-03-12', amountCents: -500 });
+  const transit = inTransit(db);
+  assert.deepEqual(['2026-02-28', '2026-03-01', '2026-03-07', '2026-03-08'].map(transit), [0, 900, 900, 0]);
+  assert.deepEqual(['2026-03-10', '2026-03-11', '2026-03-12', '2026-03-17', '2026-03-18'].map(transit), [500, 1000, 500, 500, 0]);
 });

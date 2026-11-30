@@ -30,6 +30,27 @@ export function minusMonths(day: string, n: number): string {
   return `${String(ty).padStart(4, '0')}-${pad(tm + 1)}-${pad(Math.min(d, last))}`;
 }
 
+const CARD_PAYMENT = 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT';
+
+/** Cents of card payments on a day that the card already shows but no checking debit has posted for yet. A card payment is a
+ *  positive (money in) card row; its debit is the opposite amount from 3 days before to 7 after; unmatched it counts for 7 days. */
+export function inTransit(db: Db): (day: string) => number {
+  const payments = db.prepare(`SELECT t.date, t.amount_cents AS cents FROM transactions t JOIN accounts a ON a.id = t.account_id
+    WHERE a.type = 'credit' AND a.hidden = 0 AND t.removed_at IS NULL AND t.amount_cents > 0 AND t.plaid_category = ? ORDER BY t.date, t.id`)
+    .all(CARD_PAYMENT) as { date: string; cents: number }[];
+  const debits = db.prepare(`SELECT t.id, t.date FROM transactions t JOIN accounts a ON a.id = t.account_id
+    WHERE a.type = 'depository' AND a.hidden = 0 AND t.pending = 0 AND t.removed_at IS NULL AND t.amount_cents = ? AND t.date BETWEEN ? AND ?
+    ORDER BY t.plaid_category IS ? DESC, ABS(julianday(t.date) - julianday(?)), t.id`);
+  const claimed = new Set<string>();
+  const spans = payments.map((p) => {
+    const until = addDays(p.date, 7);
+    const debit = (debits.all(-p.cents, addDays(p.date, -3), until, CARD_PAYMENT, p.date) as { id: string; date: string }[]).find((d) => !claimed.has(d.id));
+    if (debit) claimed.add(debit.id);
+    return { from: p.date, to: debit && debit.date < until ? debit.date : until, cents: p.cents };
+  });
+  return (day) => spans.reduce((sum, s) => (s.from <= day && day < s.to ? sum + s.cents : sum), 0);
+}
+
 /** Rebuilt from transactions before their first snapshot; every other type holds flat at it. */
 const REBUILT_TYPES = ['depository', 'credit', 'loan'];
 
@@ -44,8 +65,10 @@ export function getNetWorth(db: Db, range: NetWorthQuery['range'], today: string
     SELECT s.account_id AS accountId, s.date, s.balance_cents AS cents, a.type FROM balance_snapshots s
     JOIN accounts a ON a.id = s.account_id WHERE a.hidden = 0 AND s.date <= ? AND (? IS NULL OR a.type = ?) ${idClause} ORDER BY s.date`).all(today, type, type, ...idArgs) as
     { accountId: string; date: string; cents: number; type: string }[];
+  // only the unfiltered total: a type or account filter shows those accounts' own balances
+  const transit = type || ids ? () => 0 : inTransit(db);
   const first = snaps[0];
-  if (!first) return { points: [], currentCents: liveNetWorthCents(db, type, ids), changeCents: 0, estimatedThrough: null };
+  if (!first) return { points: [], currentCents: liveNetWorthCents(db, type, ids) - transit(today), changeCents: 0, estimatedThrough: null };
   const signed = (s: { cents: number; type: string }) => (NEGATIVE_TYPES.has(s.type) ? -s.cents : s.cents);
   // each account's first snapshot (S) anchors its estimate for every earlier day
   const anchors = new Map<string, string>();
@@ -97,7 +120,7 @@ export function getNetWorth(db: Db, range: NetWorthQuery['range'], today: string
       positions += value.excluded.size;
     }
     if (day < start) continue;
-    points.push({ date: day, netWorthCents: [...latest.values()].reduce((a, b) => a + b, 0) });
+    points.push({ date: day, netWorthCents: [...latest.values()].reduce((a, b) => a + b, 0) - transit(day) });
     if (day < lastAnchor) estimatedThrough = day;
     if (positions > 0) excluded = { through: day, positions };
   }
