@@ -9,7 +9,7 @@ import { idempotentWrite } from '../idempotency.ts';
 import { REIMBURSEMENT } from '../cashflow.ts';
 import { memberships } from '../recurring.ts';
 import { TXN_COLS, assertCategoryExists, getTransaction, lookups, rowToTransaction, type TxnRow } from '../ledger.ts';
-import { dropLinks, entryKey, openItems, receiptIds, settlePerson } from '../ious.ts';
+import { dropLinks, entryKey, openItems, personEntries, receiptIds, settlePerson } from '../ious.ts';
 import { assertPersonTaggable, getPerson, listPeople, peopleSettings, suggestions } from '../people.ts';
 
 export function peopleRoutes(app: FastifyInstance, deps: Deps): void {
@@ -47,10 +47,15 @@ export function peopleRoutes(app: FastifyInstance, deps: Deps): void {
     const r = idempotentWrite(deps, req, () => {
       const detail = getPerson(db, req.params.id);
       if (!detail) throw new ApiError(404, 'NOT_FOUND', 'person not found');
+      // positive: forgive what they owe; negative: write off what the owner owes them or what they overpaid
       const owed = detail.person.balanceCents;
-      if (owed <= 0) throw new ApiError(409, 'NOTHING_OWED', "they don't owe you anything");
-      if (body.amountCents > owed) throw new ApiError(400, 'INVALID_REQUEST', 'amountCents: more than they owe', 'amountCents');
-      let categoryId = body.categoryId ?? null;
+      if (owed === 0) throw new ApiError(409, 'NOTHING_OWED', 'nothing is owed either way');
+      if (body.amountCents > Math.abs(owed)) throw new ApiError(400, 'INVALID_REQUEST', 'amountCents: more than the balance', 'amountCents');
+      const sign = Math.sign(owed);
+      // the owner owed them for a row they paid: the write-off lowers that spending; an overpayment goes to Gifts
+      const last = personEntries(db, req.params.id).findLast((t) => t.amount > 0);
+      let categoryId = body.categoryId ?? (sign < 0 && last?.paid_by ? db.prepare(`SELECT c.id FROM transactions t JOIN categories c ON c.id = t.category_id
+        WHERE t.id = ? AND c.is_income = 0 AND c.is_transfer = 0`).pluck().get(last.transaction_id) as string | undefined : undefined) ?? null;
       if (categoryId) assertCategoryExists(db, categoryId, 'categoryId');
       else {
         categoryId = (db.prepare("SELECT id FROM categories WHERE lower(name) = 'gifts'").pluck().get() as string | undefined) ?? randomUUID();
@@ -61,11 +66,12 @@ export function peopleRoutes(app: FastifyInstance, deps: Deps): void {
       const id = randomUUID();
       const now = deps.now().toISOString();
       db.prepare(`INSERT INTO transactions (id, account_id, source, date, amount_cents, bank_description, payee, notes, forgiven, created_at, updated_at)
-        VALUES (?, 'manual', 'manual', ?, 0, '', ?, ?, 1, ?, ?)`).run(id, body.date, `Forgave ${detail.person.name}`, body.notes ?? null, now, now);
+        VALUES (?, 'manual', 'manual', ?, 0, '', ?, ?, 1, ?, ?)`).run(id, body.date, `${sign > 0 ? 'Forgave' : 'Called it even with'} ${detail.person.name}`,
+        body.notes ?? null, now, now);
       // opposite-sign lines on a $0 row: writeSplit's same-sign check would refuse them
       const line = db.prepare('INSERT INTO split_lines (id, transaction_id, amount_cents, category_id, person_id) VALUES (?, ?, ?, ?, ?)');
-      line.run(`00-${randomUUID()}`, id, body.amountCents, null, req.params.id);
-      line.run(`01-${randomUUID()}`, id, -body.amountCents, categoryId, null);
+      line.run(`00-${randomUUID()}`, id, sign * body.amountCents, null, req.params.id);
+      line.run(`01-${randomUUID()}`, id, -sign * body.amountCents, categoryId, null);
       return { status: 201, body: getTransaction(db, id, localDay(deps.now())) };
     });
     return reply.code(r.status).send(r.body);

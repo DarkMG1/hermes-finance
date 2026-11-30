@@ -25,7 +25,6 @@ export type ItemState = { entry: Tagged; leftCents: number; paybacks: { transact
 export type Settled = { items: Map<string, ItemState>; paidBack: Map<string, { transactionId: string; lineId: string | null; amountCents: number }[]> };
 
 export const entryKey = (txn: string, line: string | null): string => `${txn}|${line ?? ''}`;
-const isItem = (t: Tagged) => t.amount < 0 && !t.paid_by && !t.forgiven;
 const isPayback = (t: Tagged) => t.amount > 0 && !t.paid_by && !t.forgiven;
 
 // two links from one payback to one item (lines collapsed by a split rewrite) report as one
@@ -38,7 +37,12 @@ const add = <T extends { transactionId: string; lineId: string | null; amountCen
  * then every credit's unapplied money settles the oldest open items, unlinked paybacks only with fifo. Sum of leftCents = max(balance, 0) with fifo. */
 export function settle(entries: Tagged[], links: Link[], fifo = true): Settled {
   const items = new Map<string, ItemState>();
-  for (const t of entries) if (isItem(t)) items.set(entryKey(t.transaction_id, t.line_id), { entry: t, leftCents: -t.amount, paybacks: [] });
+  // a write-off of what the owner owes (a forgiven negative line) takes up the leftover credit, so it never settles later items
+  const open: ItemState[] = [];
+  for (const t of entries.filter((e) => e.amount < 0 && !e.paid_by)) {
+    open.push({ entry: t, leftCents: -t.amount, paybacks: [] });
+    if (!t.forgiven) items.set(entryKey(t.transaction_id, t.line_id), open.at(-1)!);
+  }
   const credit = new Map(entries.filter((t) => t.amount > 0).map((t) => [entryKey(t.transaction_id, t.line_id), t.amount]));
   const byPayback = Map.groupBy([...links].sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id)),
     (k) => entryKey(k.payback_transaction_id, k.payback_line_id));
@@ -56,7 +60,6 @@ export function settle(entries: Tagged[], links: Link[], fifo = true): Settled {
       add(paidBack.get(pk)!, { transactionId: item.entry.transaction_id, lineId: item.entry.line_id, amountCents: cents });
     }
   }
-  const open = [...items.values()];
   for (const t of entries) {
     if (!fifo && isPayback(t)) continue;
     let rest = credit.get(entryKey(t.transaction_id, t.line_id)) ?? 0;

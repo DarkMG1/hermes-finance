@@ -69,7 +69,7 @@ struct WhoOwesView: View {
     }
 
     private func personLink(_ person: Person) -> some View {
-        NavigationLink { PersonView(personId: person.id) } label: {
+        NavigationLink { PersonView(personId: person.id) { await load() } } label: {
             ListRow(title: person.name, subtitle: Balance.phrase(person.balanceCents)) {
                 MoneyText(cents: abs(person.balanceCents), colored: false)
             }
