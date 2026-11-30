@@ -1,6 +1,7 @@
 import type { ReceiptReadOutput } from '@hermes/shared';
 import type { Deps } from './deps.ts';
 import { ApiError } from './errors.ts';
+import { AI_SPENT } from './chat/anthropic.ts';
 
 export type ReadResult = ReceiptReadOutput & { model: string };
 export interface ReceiptReader { read(jpeg: Buffer): Promise<ReadResult> }
@@ -40,7 +41,7 @@ export async function readReceipt(deps: Deps, key: string, jpeg: Buffer, automat
       if (next) next(); else s.running -= 1;
     }
   } catch (e) {
-    if (e instanceof ReaderError && e.code === 'AI_CREDITS_EXHAUSTED') throw new ApiError(402, 'AI_CREDITS_EXHAUSTED', 'the Anthropic API keys are out of credit');
+    if (e instanceof ReaderError && Object.hasOwn(AI_SPENT, e.code)) throw new ApiError(402, e.code, AI_SPENT[e.code]!);
     throw e;
   } finally {
     s.active.delete(key);

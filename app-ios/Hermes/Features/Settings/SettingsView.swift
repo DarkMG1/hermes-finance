@@ -124,6 +124,10 @@ struct SettingsView: View {
                     LabeledContent("AI this month") {
                         HStack(spacing: Space.xs) {
                             MoneyText(cents: aiUsage.costCents, colored: false)
+                            if let cap = aiUsage.capCents {
+                                Text("of").textStyle(.body, color: Palette.secondaryText)
+                                MoneyText(cents: cap, colored: false)
+                            }
                             if aiUsage.backupActive { Text("· backup key").textStyle(.body, color: Palette.secondaryText) }
                         }
                     }

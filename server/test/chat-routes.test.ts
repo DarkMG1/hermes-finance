@@ -6,6 +6,7 @@ import { buildApp } from '../src/app.ts';
 import { addUserMessage, createChat, getChat, startAssistant } from '../src/chat/store.ts';
 import { FakeClaude, end, start, text, tool, type Ev } from './fake-claude.ts';
 import { runTool } from '../src/chat/tools.ts';
+import { createClaude } from '../src/chat/anthropic.ts';
 import { AUTH, makeTestDeps } from './helpers.ts';
 
 const NOW = '2026-03-15T12:00:00.000Z';
@@ -210,17 +211,26 @@ test('credits exhausted → error event AI_CREDITS_EXHAUSTED and failed row', as
   assert.deepEqual([m.status, m.errorCode], ['failed', 'AI_CREDITS_EXHAUSTED']);
 });
 
+test('at the monthly AI cap a question ends in AI_BUDGET_REACHED without calling Claude', async () => {
+  const s = setup();
+  s.deps.config.aiMonthlyCapUsd = 0;
+  s.deps.claude = createClaude(s.deps, async () => { throw new Error('called Claude'); });
+  const id = await s.create();
+  assert.deepEqual(events((await s.send(id, 'a')).payload), [{ type: 'error', code: 'AI_BUDGET_REACHED' }]);
+  assert.equal(getChat(s.db, id)!.messages[1]!.errorCode, 'AI_BUDGET_REACHED');
+});
+
 test('GET /v1/ai/usage sums this month only and reports backupActive, with or without a configured key', async () => {
   const s = setup();
   const usage = async () => (await s.app.inject({ method: 'GET', url: '/v1/ai/usage', headers: AUTH })).json();
   s.deps.claude = null;
-  assert.deepEqual(await usage(), { month: '2026-03', costCents: 0, backupActive: false });
+  assert.deepEqual(await usage(), { month: '2026-03', costCents: 0, backupActive: false, capCents: 10_000 });
   const ins = s.db.prepare("INSERT INTO ai_usage (at, month, key, feature, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_microdollars) VALUES ('x', ?, 'main', 'chat', 'm', 1, 1, 0, 0, ?)");
   ins.run('2026-02', 5_000_000);
   ins.run('2026-03', 300_000);
   ins.run('2026-03', 120_000);
   s.db.prepare("INSERT INTO ai_key_state (month, backup_active) VALUES ('2026-03', 1)").run();
-  assert.deepEqual(await usage(), { month: '2026-03', costCents: 42, backupActive: true });
+  assert.deepEqual(await usage(), { month: '2026-03', costCents: 42, backupActive: true, capCents: 10_000 });
 });
 
 test('startup marks streaming rows INTERRUPTED', () => {

@@ -424,7 +424,8 @@ private struct AnswerRow: View, Equatable {
 
     @ViewBuilder
     private var failure: some View {
-        let final = ["AI_CREDITS_EXHAUSTED": "AI credits used up for this month", "AI_NOT_CONFIGURED": "AI isn't set up on the server",
+        let final = ["AI_CREDITS_EXHAUSTED": "AI credits used up for this month", "AI_BUDGET_REACHED": "Monthly AI budget reached",
+                     "AI_NOT_CONFIGURED": "AI isn't set up on the server",
                      "CHAT_TOO_LONG": "This chat is too long. Start a new one.",
                      "PROFILE_LOCKED": "This chat uses your financial profile. Unlock it, then ask again."]
         let retryable = ["MAX_TOKENS": "The answer got too long. Ask for less.", "REFUSED": "Claude couldn't answer that."]

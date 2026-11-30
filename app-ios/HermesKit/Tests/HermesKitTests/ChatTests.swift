@@ -61,7 +61,10 @@ private func streaming() -> ChatThread {
     let d = try decode(ChatDetail.self, "chat-detail")
     #expect(d.messages.count == 2 && d.messages[1].tools[0].name == "spending" && d.messages[1].tools[0].label == "Spending · March 2026")
     #expect(d.messages[1].tools[0].input["period"] == .string("month"))
-    #expect(try decode(AiUsage.self, "ai-usage") == AiUsage(month: "2026-03", costCents: 42, backupActive: false))
+    #expect(try decode(AiUsage.self, "ai-usage") == AiUsage(month: "2026-03", costCents: 42, backupActive: false, capCents: 10000))
+    var old = try #require(JSONSerialization.jsonObject(with: fixture("ai-usage")) as? [String: Any])
+    old["capCents"] = nil
+    #expect(try JSONDecoder().decode(AiUsage.self, from: JSONSerialization.data(withJSONObject: old)).capCents == nil)
 }
 
 @Test func olderServerMessageWithoutErrorCodeDecodes() throws {

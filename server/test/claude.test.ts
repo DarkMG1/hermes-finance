@@ -64,6 +64,20 @@ test('next month starts on main', async () => {
   assert.deepEqual(s.usage(), { month: '2026-04', costCents: 1, backupActive: false });
 });
 
+test('the monthly cap refuses every feature once this month reaches it, before any request; a new month starts over', async () => {
+  const s = setup([OK, OK]);
+  s.deps.config.aiMonthlyCapUsd = 1;
+  const ins = s.deps.db.prepare("INSERT INTO ai_usage (at, month, key, feature, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_microdollars) VALUES ('x', '2026-03', 'main', 'chat', 'm', 1, 1, 0, 0, ?)");
+  ins.run(999_999);
+  assert.equal((await s.claude.messages('chat', BODY)).key, 'main');
+  assert.equal(await code(s.claude.messages('chat', BODY)), 'AI_BUDGET_REACHED');
+  assert.equal(await code(s.claude.stream('chat', BODY)), 'AI_BUDGET_REACHED');
+  assert.equal(await code(s.claude.messages('receipt', BODY)), 'AI_BUDGET_REACHED');
+  assert.equal(s.keys.length, 1);
+  s.deps.now = () => new Date('2026-04-01T12:00:00Z');
+  assert.equal((await s.claude.messages('profile', BODY)).key, 'main');
+});
+
 test('no backup configured or backup also out of credit is AI_CREDITS_EXHAUSTED', async () => {
   const none = setup([CREDIT], null);
   assert.equal(await code(none.claude.messages('chat', BODY)), 'AI_CREDITS_EXHAUSTED');

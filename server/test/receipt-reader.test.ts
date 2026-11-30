@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createAnthropicReader } from '../src/receipt-reader/anthropic.ts';
-import { ReaderError } from '../src/receipt-reader.ts';
+import { ReaderError, readReceipt } from '../src/receipt-reader.ts';
+import { ApiError } from '../src/errors.ts';
 import { loadConfig } from '../src/config.ts';
 import { createClaude } from '../src/chat/anthropic.ts';
 import { makeTestDeps } from './helpers.ts';
@@ -73,6 +74,15 @@ test('a timeout is TIMEOUT; other fetch failures are UNREACHABLE; a null body is
   assert.equal(await code(async () => new Response('null', { status: 200 })), 'INVALID_OUTPUT');
   assert.equal(await code(async () => new Response('{}', { status: 529 })), 'HTTP_529');
   assert.equal(await code(async () => new Response(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'Your credit balance is too low to access the Anthropic API.' } }), { status: 400 })), 'AI_CREDITS_EXHAUSTED');
+});
+
+test('a read at the monthly AI cap is a 402 AI_BUDGET_REACHED without calling Claude', async () => {
+  const { deps } = makeTestDeps();
+  deps.config.aiMonthlyCapUsd = 0;
+  let calls = 0;
+  deps.receiptReader = createAnthropicReader(createClaude(deps, async () => { calls += 1; return toolReply({})(); })!, 'm');
+  await assert.rejects(readReceipt(deps, 'transaction:t1', JPEG), (e: ApiError) => e.status === 402 && e.code === 'AI_BUDGET_REACHED' && e.message === 'monthly AI budget reached');
+  assert.equal(calls, 0);
 });
 
 const base = { HERMES_API_TOKEN: 'x'.repeat(32), HERMES_TOKEN_KEY: Buffer.alloc(32).toString('base64'), HERMES_DB_PATH: '/tmp/x.db', PLAID_CLIENT_ID: 'a', PLAID_SECRET: 'b' };

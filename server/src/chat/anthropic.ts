@@ -38,14 +38,16 @@ export function costMicros(model: string, u: Usage): number {
     + SEARCH_MICROS * n(u.server_tool_use?.web_search_requests);
 }
 export const toCents = (micros: number): number => Math.round(micros / 10_000);
+/** Codes a reader turns into a 402, with the message it sends. */
+export const AI_SPENT: Record<string, string> = { AI_CREDITS_EXHAUSTED: 'the Anthropic API keys are out of credit', AI_BUDGET_REACHED: 'monthly AI budget reached' };
 
 const backupActive = (db: Db, month: string) => db.prepare('SELECT backup_active FROM ai_key_state WHERE month = ?').pluck().get(month) === 1;
+const spentMicros = (db: Db, month: string) => db.prepare('SELECT COALESCE(SUM(cost_microdollars), 0) FROM ai_usage WHERE month = ?').pluck().get(month) as number;
 
 /** This month's spend from the usage rows, whether or not a key is configured. */
 export function usage(db: Db, now: Date): { month: string; costCents: number; backupActive: boolean } {
   const month = localDay(now).slice(0, 7);
-  const micros = db.prepare('SELECT COALESCE(SUM(cost_microdollars), 0) FROM ai_usage WHERE month = ?').pluck().get(month) as number;
-  return { month, costCents: toCents(micros), backupActive: backupActive(db, month) };
+  return { month, costCents: toCents(spentMicros(db, month)), backupActive: backupActive(db, month) };
 }
 const CREDIT = /credit balance is too low|reached your specified API usage limits/i;
 const TOO_LONG = /prompt is too long|exceeds? (the )?context/i;
@@ -110,6 +112,7 @@ export function createClaude(deps: { db: Db; config: Config; now: () => Date }, 
   // Falls back to the backup key only on the initial HTTP status, before any of the reply is used. body.betas goes in the anthropic-beta header.
   async function post(feature: Feature, { betas, ...body }: Record<string, unknown>, signal?: AbortSignal): Promise<{ res: Response; key: Key; timer: Timer }> {
     const m = month();
+    if (spentMicros(db, m) >= config.aiMonthlyCapUsd * 1_000_000) throw new ClaudeError('AI_BUDGET_REACHED');
     let key: Key = backupActive(db, m) && config.anthropicBackupKey ? 'backup' : 'main';
     const json = JSON.stringify(body);
     // debugging only: each chat request body as sent, one per line (holds the owner's data; never the key). Receipts and documents stay out.

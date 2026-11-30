@@ -3,7 +3,7 @@ import { ProfileDrafts, ProfileUncertain, type ProfileKind, type ProfileReadResu
 import type { Deps } from './deps.ts';
 import { ApiError } from './errors.ts';
 import { ReaderError } from './receipt-reader.ts';
-import { ClaudeError, type Claude } from './chat/anthropic.ts';
+import { AI_SPENT, ClaudeError, type Claude } from './chat/anthropic.ts';
 import { jsonSchema } from './chat/tools.ts';
 
 export type ProfileReadOutput = ProfileReadResult & { model: string };
@@ -47,7 +47,7 @@ export async function readProfile(deps: Deps, kind: ProfileKind, pages: Buffer[]
     return { kind: r.kind, draft: stubs[0]!.draft, uncertain: stubs[0]!.uncertain, stubs } as ProfileReadResult;
   } catch (e) {
     const code = e instanceof ReaderError ? e.code : 'UNKNOWN';
-    if (code === 'AI_CREDITS_EXHAUSTED') throw new ApiError(402, 'AI_CREDITS_EXHAUSTED', 'the Anthropic API keys are out of credit');
+    if (Object.hasOwn(AI_SPENT, code)) throw new ApiError(402, code, AI_SPENT[code]!);
     if (code === 'INVALID_OUTPUT') throw new ApiError(422, 'UNREADABLE', "couldn't read this document");
     console.error(`[hermes] profile read failed code=${code}`);
     throw new ApiError(502, 'READ_FAILED', "couldn't read this document");

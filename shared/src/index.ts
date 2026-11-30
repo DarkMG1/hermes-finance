@@ -452,7 +452,7 @@ export type ChatDetail = z.infer<typeof ChatDetail>;
 export const RenameChatBody = z.object({ title: z.string().trim().min(1).max(60) }).strict();
 export const SendChatBody = z.object({ clientId: z.string().min(1).max(200), text: z.string().trim().min(1).max(CHAT_TEXT_MAX), profileUnlocked: z.boolean().optional() }).strict();
 export type SendChatBody = z.infer<typeof SendChatBody>;
-export const AiUsage = z.object({ month: z.string(), costCents: Cents, backupActive: z.boolean() });
+export const AiUsage = z.object({ month: z.string(), costCents: Cents, backupActive: z.boolean(), capCents: Cents });
 export type AiUsage = z.infer<typeof AiUsage>;
 
 const FilingStatus = z.enum(['single', 'married_joint', 'married_separate', 'head_of_household']);

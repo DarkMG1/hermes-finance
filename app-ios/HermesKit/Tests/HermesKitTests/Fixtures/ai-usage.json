@@ -1,5 +1,6 @@
 {
   "month": "2026-03",
   "costCents": 42,
-  "backupActive": false
+  "backupActive": false,
+  "capCents": 10000
 }

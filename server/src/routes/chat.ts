@@ -119,5 +119,5 @@ export function chatRoutes(app: FastifyInstance, deps: Deps): void {
     }
   });
 
-  app.get('/v1/ai/usage', async () => usage(db, deps.now()));
+  app.get('/v1/ai/usage', async () => ({ ...usage(db, deps.now()), capCents: deps.config.aiMonthlyCapUsd * 100 }));
 }

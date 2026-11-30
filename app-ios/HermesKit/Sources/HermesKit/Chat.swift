@@ -133,6 +133,8 @@ public struct AiUsage: Codable, Sendable, Equatable {
     public let month: String
     public let costCents: Int
     public let backupActive: Bool
+    /// The monthly AI budget; absent from an older server.
+    public var capCents: Int?
 }
 
 public enum ChatEvent: Equatable, Sendable {

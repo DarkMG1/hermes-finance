@@ -193,7 +193,7 @@ struct RedactionPreview: View {
             onRead(try await client.readProfileDocument(kind: kind, pages: jpegs))
         } catch {
             let code = if case .api(_, let body) = error as? ClientError { body.code } else { "" }
-            canRetry = !["AI_CREDITS_EXHAUSTED", "READER_NOT_CONFIGURED"].contains(code)
+            canRetry = !["AI_CREDITS_EXHAUSTED", "AI_BUDGET_REACHED", "READER_NOT_CONFIGURED"].contains(code)
             self.error = Self.readProblem(error)
         }
     }
