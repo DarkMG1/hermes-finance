@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-type Finding = { path: string; line: number; kind: 'term' | 'email' | 'docs'; termIndex?: number };
+type Finding = { path: string; line: number; kind: 'term' | 'email' | 'docs' | 'file'; termIndex?: number };
 
 const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
 const ALLOWED_EMAIL = /(@users\.noreply\.github\.com|@example\.com|@example\.org|\.test)$/i;
@@ -32,6 +32,7 @@ export function findPersonalData(
   const out: Finding[] = [];
   for (const { path, content } of files) {
     if (path.startsWith('docs/')) out.push({ path, line: 0, kind: 'docs' });
+    if (/\.(csv|pdf|age|db|sqlite\w*)$/i.test(path)) out.push({ path, line: 0, kind: 'file' });
     content.split('\n').forEach((text, i) => {
       const line = i + 1;
       terms.forEach((term, termIndex) => {
@@ -58,7 +59,8 @@ function stagedFiles(): { path: string; content: string }[] {
   const files: { path: string; content: string }[] = [];
   for (const path of names) {
     const buf = execFileSync('git', ['show', `:${path}`], { maxBuffer: 256 * 1024 * 1024 });
-    if (!buf.includes(0)) files.push({ path, content: buf.toString('utf8') });
+    // a binary file is listed with no text, so its name is still checked
+    files.push({ path, content: buf.includes(0) ? '' : buf.toString('utf8') });
   }
   return files;
 }
@@ -85,6 +87,7 @@ function main(): void {
     : findPersonalData(stagedFiles(), terms);
   for (const f of findings) {
     if (f.kind === 'docs') console.log(`${f.path}: docs/ must never be committed`);
+    else if (f.kind === 'file') console.log(`${f.path}: statements, exports, backups and databases must never be committed`);
     else if (f.kind === 'email') console.log(`${f.path}:${f.line}: email address`);
     else console.log(`${f.path}:${f.line}: personal data (term #${f.termIndex})`);
   }

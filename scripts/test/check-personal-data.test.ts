@@ -35,6 +35,13 @@ test('docs/ path is flagged at line 0', () => {
   ]);
 });
 
+test('statements, exports, backups and databases are flagged by name, binary or not', () => {
+  for (const path of ['a.csv', 'x/Statement.PDF', 'b.db.age', 'hermes.db', 'c.sqlite3']) {
+    assert.deepEqual(findPersonalData(f(path, ''), []), [{ path, line: 0, kind: 'file' }], path);
+  }
+  assert.deepEqual(findPersonalData(f('icon.png', ''), []), []);
+});
+
 test('root and nested package lockfiles are scanned', () => {
   for (const path of ['package-lock.json', 'server/package-lock.json']) {
     assert.deepEqual(findPersonalData(f(path, `Zorblax Bank x${AT}y.io`), terms), [
