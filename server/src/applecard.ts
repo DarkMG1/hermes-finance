@@ -14,6 +14,7 @@ const COLUMNS = {
 type Column = keyof typeof COLUMNS;
 const REQUIRED: Column[] = ['transactionDate', 'description', 'type', 'amount'];
 const MAX_ROWS = 20_000;
+const MAX_FIELD = 500;
 
 type AppleCardRow = {
   transactionDate: string; clearingDate: string | null; description: string; merchant: string | null;
@@ -46,11 +47,12 @@ export function parseCsv(text: string): string[][] {
   return rows.filter((r) => r.some((f) => f.trim() !== ''));
 }
 
-function usDate(value: string, rowNo: number, column: string): string {
+function usDate(value: string, rowNo: number, column: string, latest: string): string {
   const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(value);
   const iso = m ? `${m[3]}-${(m[1] ?? '').padStart(2, '0')}-${(m[2] ?? '').padStart(2, '0')}` : '';
   const t = Date.parse(`${iso}T00:00:00Z`);
   if (!m || Number.isNaN(t) || new Date(t).toISOString().slice(0, 10) !== iso) bad(`row ${rowNo}: ${column} must be MM/DD/YYYY`);
+  if (iso < '2015-01-01' || iso > latest) bad(`row ${rowNo}: ${column} must be from 2015 to a year from today`);
   return iso;
 }
 
@@ -62,7 +64,7 @@ function cents(value: string, rowNo: number): number {
   return m[1] ? -n : n;
 }
 
-export function parseAppleCardCsv(text: string): AppleCardRow[] {
+export function parseAppleCardCsv(text: string, today: string): AppleCardRow[] {
   const [header, ...body] = parseCsv(text);
   if (!header) bad('the file is empty');
   if (body.length > MAX_ROWS) bad(`too many rows (max ${MAX_ROWS})`);
@@ -70,14 +72,18 @@ export function parseAppleCardCsv(text: string): AppleCardRow[] {
   const idx = Object.fromEntries((Object.keys(COLUMNS) as Column[])
     .map((k) => [k, names.findIndex((n) => (COLUMNS[k] as readonly string[]).includes(n))])) as Record<Column, number>;
   for (const k of REQUIRED) if (idx[k] < 0) bad(`missing column "${COLUMNS[k][0]}"`);
+  const latest = `${Number(today.slice(0, 4)) + 1}${today.slice(4)}`;
   return body.map((r, i) => {
     const rowNo = i + 2;
-    const get = (k: Column) => (idx[k] >= 0 ? (r[idx[k]] ?? '').trim() : '');
+    const get = (k: Column) => {
+      const v = idx[k] >= 0 ? (r[idx[k]] ?? '').trim() : '';
+      return v.length > MAX_FIELD ? bad(`row ${rowNo}: ${COLUMNS[k][0]} is longer than ${MAX_FIELD} characters`) : v;
+    };
     const clearing = get('clearingDate');
     const amount = AMOUNT_SIGN * cents(get('amount'), rowNo);
     return {
-      transactionDate: usDate(get('transactionDate'), rowNo, 'Transaction Date'),
-      clearingDate: clearing ? usDate(clearing, rowNo, 'Clearing Date') : null,
+      transactionDate: usDate(get('transactionDate'), rowNo, 'Transaction Date', latest),
+      clearingDate: clearing ? usDate(clearing, rowNo, 'Clearing Date', latest) : null,
       description: get('description'), merchant: get('merchant') || null, category: get('category') || null,
       type: get('type'), amountCents: amount === 0 ? 0 : amount,
     };
@@ -181,12 +187,19 @@ export function importAppleCard(db: Db, rows: AppleCardRow[], nowIso: string): A
   for (const k of rows.flatMap((r, i) => (found[i] ? [] : [correctionKey(r), baseOf(r)]))) unpaired.set(k, (unpaired.get(k) ?? 0) + 1);
   // a re-export (same amount) or correction only when one statement's clearing range covers the other's charge; otherwise it's another purchase
   const within = (c: string | null, from: string | null, to: string | null) => c !== null && from !== null && to !== null && c >= from && c <= to;
-  const counterparts = db.prepare(`SELECT ${cols} FROM transactions
-    WHERE source = 'applecard' AND removed_at IS NULL AND account_id = ? AND COALESCE(authorized_date, date) = ? AND bank_description = ?`);
+  const counterparts = new Map<string, NonNullable<Stored>[]>();
+  const bySourceId = new Map<string, NonNullable<Stored>>();
+  for (const s of db.prepare(`SELECT ${cols}, COALESCE(authorized_date, date) AS d, bank_description AS desc FROM transactions
+    WHERE source = 'applecard' AND removed_at IS NULL AND account_id = ?`).all(accountId) as (NonNullable<Stored> & { d: string; desc: string })[]) {
+    const key = JSON.stringify([s.d, s.desc]);
+    if (!counterparts.has(key)) counterparts.set(key, []);
+    counterparts.get(key)!.push(s);
+    bySourceId.set(s.sourceId, s);
+  }
   rows.forEach((r, i) => {
     if (found[i] || unpaired.get(baseOf(r)) !== 1 || (cutover && r.transactionDate < cutover)) return;
     // The source hash retains Apple's type; the ledger has no separate type column.
-    const candidates = (counterparts.all(accountId, r.transactionDate, r.description) as NonNullable<Stored>[])
+    const candidates = (counterparts.get(JSON.stringify([r.transactionDate, r.description])) ?? [])
       .filter((s) => !taken.has(s.sourceId) && groupFor(baseOf({ ...r, amountCents: s.amount })).sourceIds.has(s.sourceId));
     // a twin on a statement that doesn't overlap is another purchase, so it never makes a re-export or correction ambiguous
     const covers = (s: NonNullable<Stored>) => within(s.c, clearFrom, clearTo) || within(r.clearingDate, s.clearFrom, s.clearTo);
@@ -198,13 +211,18 @@ export function importAppleCard(db: Db, rows: AppleCardRow[], nowIso: string): A
     found[i] = row;
     if (same.length || (row.fileDate && row.fileDate > fileDate)) { ids[i] = row.sourceId; return; }
     db.prepare('UPDATE transactions SET source_id = ? WHERE id = ?').run(ids[i]!, row.id);
+    // the in-memory index mirrors each source_id move, as the per-row query it replaced saw them
+    const oldId = row.sourceId;
+    row.sourceId = ids[i]!;
     // keep the old amount's occurrences contiguous: its last one fills the vacated slot
     const oldBase = baseOf({ ...r, amountCents: row.amount });
     const lastId = idFor(oldBase, groupFor(oldBase).sourceIds.size - 1);
-    if (lastId === row.sourceId) return;
-    db.prepare("UPDATE transactions SET source_id = ? WHERE source = 'applecard' AND source_id = ?").run(row.sourceId, lastId);
+    if (lastId === oldId) return;
+    db.prepare("UPDATE transactions SET source_id = ? WHERE source = 'applecard' AND source_id = ?").run(oldId, lastId);
+    const last = bySourceId.get(lastId);
+    if (last) { last.sourceId = oldId; bySourceId.set(oldId, last); }
     const j = ids.indexOf(lastId);
-    if (j >= 0) ids[j] = row.sourceId; else taken.delete(row.sourceId);
+    if (j >= 0) ids[j] = oldId; else taken.delete(oldId);
   });
   rows.forEach((r, i) => {
     const sourceId = ids[i];
