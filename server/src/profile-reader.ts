@@ -70,11 +70,11 @@ const KINDS: Record<ProfileKind, [label: string, hints: string]> = {
   w4: ['W-4 form', "signedOn: the date signed. filingStatus: step 1(c), 'single' for single or married filing separately. multipleJobs: true when step 2(c) is checked. "
     + 'dependentsCents: the step 3 total. otherIncomeCents, deductionsCents, extraWithholdingCents: steps 4(a), 4(b) and 4(c). exempt: true when Exempt is written below step 4(c). '
     + 'employer: the employer name in the employers only section, if filled in.'],
-  state_w4: ['state withholding certificate (such as a state allowance form)', "state: the 2-letter code of the state whose form this is. signedOn: the date signed. "
+  state_w4: ['state withholding certificate', "state: the 2-letter code of the state whose form this is. signedOn: the date signed. "
     + "filingStatus: 'single', 'married' or 'head_of_household'. Read the numbers written on the certificate itself, not the worksheets or instructions. "
-    + 'allowances: the regular withholding allowances (state form line 1a, Worksheet A); when only a total is filled in (state form line 1c), use it here. '
-    + 'additionalAllowances: allowances for estimated deductions (state form line 1b, Worksheet B). A box left blank is null; a written 0 is 0. '
-    + 'extraWithholdingCents: the additional amount withheld each pay period (state form line 2). exempt: true when exemption is claimed. employer: the employer name, if filled in.'],
+    + 'allowances: the regular withholding allowances (from the regular allowances worksheet); when only a total is filled in, use it here. '
+    + 'additionalAllowances: allowances for estimated deductions (from the estimated deductions worksheet). A box left blank is null; a written 0 is 0. '
+    + 'extraWithholdingCents: the additional amount withheld each pay period. exempt: true when exemption is claimed. employer: the employer name, if filled in.'],
   offer: ['offer letter', 'baseCents: the annual base salary as stated, null for monthly or hourly pay or any letter without a yearly figure (never work one out). monthlyCents: the monthly salary as stated (internship offers often give one). hourlyCents: the hourly rate as stated. hoursPerWeek: the weekly hours as stated (20 for 40 hours every 2 weeks). bonusTargetPct: a percent (15 for 15%). state: the 2-letter code of the state of the work location, null when remote or not stated. grants: each equity grant; vestMonths is the whole vesting length, vestEveryMonths the interval after the cliff.'],
 };
 

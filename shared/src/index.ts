@@ -703,7 +703,7 @@ export type W4 = z.infer<typeof W4>;
 export const W4Body = W4Fields.partial().extend(DocRef).strict();
 export type W4Body = z.infer<typeof W4Body>;
 
-/** A job's state withholding certificate (a state's allowance form and the like), one per state: allowances rather than the W-4's steps. */
+/** A job's state withholding certificate (a state withholding form), one per state: allowances rather than the W-4's steps. */
 const StateW4Fields = z.object({
   state: StateCode, signedOn: DateInput.nullable(), filingStatus: z.enum(['single', 'married', 'head_of_household']).nullable(),
   // 999 is a common state form entry for no state withholding

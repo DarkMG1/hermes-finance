@@ -164,7 +164,7 @@ export async function buildFixtures(): Promise<Record<string, string>> {
   db.prepare(`INSERT INTO jobs (id, employer, title, status, start_date, base_cents, bonus_target_pct, created_at, updated_at)
     VALUES ('job-1', 'SYNTHETIC EMPLOYER', 'Synthetic Engineer', 'current', '2025-06-01', 12000000, 10, 'seed', 'seed')`).run();
   db.prepare("INSERT INTO equity_grants VALUES ('grant-1', 'job-1', 'rsu', 400, NULL, NULL, '2025-06-01', 12, 48, 3)").run();
-  const stubRow = db.prepare('INSERT INTO pay_stubs VALUES (?, ?, ?, ?, ?, 420000, 50000, 15000, 26040, 6090, 21000, 1870, ?, ?, 2520000, \'seed\', \'CA\')');
+  const stubRow = db.prepare('INSERT INTO pay_stubs VALUES (?, ?, ?, ?, ?, 420000, 50000, 15000, 26040, 6090, 21000, 1870, ?, ?, 2520000, \'seed\', \'XA\')');
   stubRow.run('stub-1', 'job-1', '2026-03-13', '2026-02-28', '2026-03-13', 0, 300000);
   stubRow.run('stub-2', null, '2026-02-27', null, null, 2500, 302500);
   db.prepare("INSERT INTO pay_stub_deposits VALUES ('stub-1', 'txn-2')").run();

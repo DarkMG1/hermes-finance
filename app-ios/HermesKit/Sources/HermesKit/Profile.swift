@@ -156,7 +156,7 @@ public struct W4Body: Codable, Sendable, Equatable {
     public init() {}
 }
 
-/// A job's state withholding certificate (a state's allowance form and the like); saving replaces the job's form for that state.
+/// A job's state withholding certificate (a state withholding form); saving replaces the job's form for that state.
 public struct StateW4Body: Codable, Sendable, Equatable {
     /// the 2-letter code: which state's form, so it goes in the request's path
     public var state: String?
@@ -164,7 +164,7 @@ public struct StateW4Body: Codable, Sendable, Equatable {
     /// single, married or head_of_household
     public var filingStatus: String?
     public var allowances: Int?
-    /// for estimated deductions (the form's worksheet B)
+    /// for estimated deductions (the form's worksheet for them)
     public var additionalAllowances: Int?
     /// per pay period
     public var extraWithholdingCents: Int?

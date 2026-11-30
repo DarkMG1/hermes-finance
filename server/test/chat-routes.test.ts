@@ -373,7 +373,7 @@ test("Ask's profile lock: an unlocked answer is hidden from a locked read, and t
 });
 
 test("Ask's profile lock: a follow-up answer from history is hidden too, and a title written after the profile shows as Locked chat", async () => {
-  const s = setup([profileRound(), answerRound(PROFILE_ANSWER), answerRound('That is CA again.')]);
+  const s = setup([profileRound(), answerRound(PROFILE_ANSWER), answerRound('That is XA again.')]);
   s.fake.reply = { content: [{ type: 'text', text: 'Filing in XA' }], stop_reason: 'end_turn' };
   const id = await s.create();
   const ask = (clientId: string, text: string) =>
@@ -385,7 +385,7 @@ test("Ask's profile lock: a follow-up answer from history is hidden too, and a t
   const locked = await read();
   assert.deepEqual(locked.messages.map((m: { role: string; text: string; profileLocked?: boolean }) => [m.role, m.text, m.profileLocked ?? false]),
     [['user', 'What is my filing status?', false], ['assistant', '', true], ['user', 'Which state was that?', false], ['assistant', '', true]]);
-  assert.equal((await read('?profileUnlocked=1')).messages[3].text, 'That is CA again.');
+  assert.equal((await read('?profileUnlocked=1')).messages[3].text, 'That is XA again.');
   const list = async (q = '') => (await s.app.inject({ method: 'GET', url: `/v1/chats${q}`, headers: AUTH })).json().chats[0].title;
   assert.deepEqual([locked.title, await list(), await list('?profileUnlocked=1')], ['Locked chat', 'Locked chat', 'Filing in XA']);
 });

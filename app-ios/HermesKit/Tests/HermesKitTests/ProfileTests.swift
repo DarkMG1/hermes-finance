@@ -252,7 +252,7 @@ import Testing
     #expect(reread.documentId == "fixture-document" && reread.reads.map(\.recordId) == ["stub-1", nil])
     #expect(reread.reads.map(\.documentId) == ["fixture-document", "fixture-document"])
     #expect(try decode(ProfileReadResult.self, "profile-read-w4").recordId == "job-1")
-    #expect(try decode(ProfileReadResult.self, "profile-read-state-w4").recordId == "job-1:CA")
+    #expect(try decode(ProfileReadResult.self, "profile-read-state-w4").recordId == "job-1:XA")
     #expect(try decode(ProfileReadResult.self, "profile-read-offer").recordId == nil)
     var json = try #require(JSONSerialization.jsonObject(with: fixture("document-reread")) as? [String: Any])
     json.removeValue(forKey: "documentId")
