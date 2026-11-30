@@ -34,7 +34,7 @@ struct TaxEntriesSections: View {
                 }
             }
         }
-        Section("Roth IRA contributions for \(String(year))") {
+        Section {
             ForEach(roth) { RothRow(contribution: $0, onChange: onChange) }
             Button("Add contribution") { addingRoth = true }
                 // on the Button, not the Section: each of a Section's rows gets its own copy, and several opening at once close the screen
@@ -50,6 +50,10 @@ struct TaxEntriesSections: View {
                         await onChange()
                     })
                 }
+        } header: {
+            Text("Roth IRA contributions for \(String(year))")
+        } footer: {
+            if !roth.isEmpty { Text("Total \(Money.format(roth.reduce(0) { $0 + $1.amountCents }))") }
         }
     }
 
@@ -104,7 +108,7 @@ private struct RothRow: View {
     var body: some View {
         let dated = Int(contribution.date.prefix(4)) ?? contribution.taxYear
         VStack(alignment: .leading, spacing: Space.xs) {
-            ListRow(title: DayText.display(contribution.date), subtitle: contribution.transactionId == nil ? nil : "From a transfer into the account") {
+            ListRow(title: DayText.display(contribution.date), subtitle: contribution.transactionId == nil ? nil : "From the Roth IRA account") {
                 MoneyText(cents: contribution.amountCents, colored: false)
             }
             if Self.early(contribution.date) {
