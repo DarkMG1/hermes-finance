@@ -26,17 +26,20 @@ HERMES_API_TOKEN=synthetic-health-token
 stopped=0
 stops=0
 [ "$scenario" != env-fails ] || mkdir "$root/release.env"
-systemctl() {
-  echo "service:$2" >> "$root/trace"
-  if [ "$2" = stop ]; then
+sudo() {
+  # only the exact commands the host's sudoers rule allows
+  [ "$1 $2 $4 $#" = "-n /usr/bin/systemctl hermes.service 4" ] || return 99
+  shift 2
+  echo "service:$1" >> "$root/trace"
+  if [ "$1" = stop ]; then
     stops=$((stops + 1))
     [ "$scenario" != stop-fails ] || return 1
     [ "$scenario:$stops" != recovery-stop-fails:2 ] || return 1
     stopped=1
-  elif [ "$2" = start ]; then
+  elif [ "$1" = start ]; then
     stopped=0
   fi
-  [ "$scenario:$2" != start-fails:start ]
+  [ "$scenario:$1" != start-fails:start ]
 }
 schema_version() {
   echo "schema:$stopped" >> "$root/trace"
@@ -122,7 +125,7 @@ test('every failed recovery after stopping reports the stopped service and exact
     assert.equal(r.status, 1, scenario);
     assert.match(r.stderr, /hermes\.service is stopped/, scenario);
     for (const release of ['old', 'new']) {
-      assert.ok(r.stderr.includes(`ln -sfn '${r.root}/releases/${release}' '${r.root}/current.new' && mv -T '${r.root}/current.new' '${r.root}/current' && printf 'HERMES_GIT_SHA=%s\\n' '${release}' > '${r.root}/release.env' && systemctl --user start hermes.service`), scenario);
+      assert.ok(r.stderr.includes(`ln -sfn '${r.root}/releases/${release}' '${r.root}/current.new' && mv -T '${r.root}/current.new' '${r.root}/current' && printf 'HERMES_GIT_SHA=%s\\n' '${release}' > '${r.root}/release.env' && sudo -n /usr/bin/systemctl start hermes.service`), scenario);
     }
     if (scenario.startsWith('unknown')) {
       assert.match(r.stderr, /could not read the schema version/, scenario);
@@ -139,4 +142,27 @@ test('a failed recovery stop reports uncertainty instead of claiming the service
   assert.doesNotMatch(r.stderr, /^deploy: hermes\.service is stopped$/m);
   assert.match(r.stderr, /restart previous release/);
   assert.match(r.stderr, /restart new release/);
+});
+
+test('deploy runs remote steps as the service user and only warns about unit files that differ from the installed ones', () => {
+  assert.match(deploy, /SSH=\(ssh .* sudo -n -u "\$DEPLOY_USER" -H bash -s\)/);
+  assert.doesNotMatch(deploy, /systemctl --user|daemon-reload\n|\.npm-global/);
+  for (const cmd of deploy.match(/sudo -n \/usr\/bin\/systemctl \w+ [\w.]+/g) ?? []) {
+    assert.match(cmd, /^sudo -n \/usr\/bin\/systemctl (restart|stop|start) hermes\.service$/);
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'hermes-units-'));
+  try {
+    const check = deploy.slice(deploy.indexOf('stale=""'), deploy.indexOf('\nif [ -f "$root/data/hermes.db" ]'));
+    const r = spawnSync('bash', ['-s', '--', dir], { encoding: 'utf8', input: `
+set -euo pipefail
+rel="$1/rel"
+mkdir -p "$rel/ops"
+echo same > "$rel/ops/hermes.service"
+echo new > "$rel/ops/hermes-backup.timer"
+cmp() { [ "$(cat "$2")" = same ]; }
+${check}
+` });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /differ from \/etc\/systemd\/system: hermes-backup\.timer\n/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

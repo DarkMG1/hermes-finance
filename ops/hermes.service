@@ -4,15 +4,36 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/hermes/current
+WorkingDirectory=/home/hermes/hermes/current
 ExecStart=/usr/bin/node server/src/main.ts
-EnvironmentFile=%h/.config/hermes/hermes.env
-EnvironmentFile=%h/hermes/release.env
+EnvironmentFile=/home/hermes/.config/hermes/hermes.env
+EnvironmentFile=/home/hermes/hermes/release.env
 Environment=NODE_ENV=production
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30
+User=hermes
+Group=hermes
 UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths=/home/hermes
+ReadWritePaths=/home/hermes/hermes/data /home/hermes/hermes/backups
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+# no MemoryDenyWriteExecute: Node JIT-compiles
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

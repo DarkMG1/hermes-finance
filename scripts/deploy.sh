@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Deploy the committed HEAD to the VPS: copy, install deps on the host, back up, switch, restart, verify.
+# Every remote step runs as the unprivileged service user; installing the systemd units is a one-time root step (README).
 set -euo pipefail
 
 HOST="${HERMES_DEPLOY_HOST:?set HERMES_DEPLOY_HOST to the ssh host alias}"
-SSH=(ssh -o BatchMode=yes -o LogLevel=ERROR "$HOST")
+DEPLOY_USER="${HERMES_DEPLOY_USER:-hermes}"
+[[ "$DEPLOY_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || { echo "deploy: bad HERMES_DEPLOY_USER" >&2; exit 1; }
+SSH=(ssh -o BatchMode=yes -o LogLevel=ERROR "$HOST" sudo -n -u "$DEPLOY_USER" -H bash -s)
 
 cd "$(git rev-parse --show-toplevel)"
 if [ -n "$(git status --porcelain)" ]; then
@@ -14,16 +17,19 @@ SHA="$(git rev-parse HEAD)"
 echo "deploy: $SHA -> $HOST"
 
 # shellcheck disable=SC2016 # $HOME must expand on the host, not here
-live="$("${SSH[@]}" 'readlink "$HOME/hermes/current" 2>/dev/null || true')"
+live="$("${SSH[@]}" <<<'readlink "$HOME/hermes/current" 2>/dev/null || true')"
 if [[ "$live" == */releases/"$SHA" ]]; then
-  echo "deploy: $SHA is already live; restart with systemctl --user restart hermes.service" >&2
+  echo "deploy: $SHA is already live; restart with sudo -n /usr/bin/systemctl restart hermes.service" >&2
   exit 1
 fi
 
-git archive --format=tar "$SHA" package.json package-lock.json .nvmrc shared server ops |
-  "${SSH[@]}" "set -e; d=\"\$HOME/hermes/releases/$SHA.tmp\"; rm -rf \"\$d\"; mkdir -p \"\$d\"; tar -x -C \"\$d\""
+# bash reads a piped script a byte at a time, so tar gets the archive that follows the first line
+{
+  echo "set -e; d=\"\$HOME/hermes/releases/$SHA.tmp\"; rm -rf \"\$d\"; mkdir -p \"\$d\"; exec tar -x -C \"\$d\""
+  git archive --format=tar "$SHA" package.json package-lock.json .nvmrc shared server ops
+} | "${SSH[@]}"
 
-"${SSH[@]}" 'bash -s' "$SHA" <<'REMOTE'
+"${SSH[@]}" "$SHA" <<'REMOTE'
 set -euo pipefail
 sha="$1"
 root="$HOME/hermes"
@@ -32,15 +38,21 @@ envfile="$HOME/.config/hermes/hermes.env"
 test -f "$envfile" || { echo "deploy: missing $envfile" >&2; exit 1; }
 
 cd "$rel.tmp"
-"$HOME/.npm-global/bin/npm" ci --omit=dev --no-audit --no-fund --loglevel=error
+/usr/bin/npm ci --omit=dev --no-audit --no-fund --loglevel=error
 cd "$root"
 rm -rf "$rel"
 mv "$rel.tmp" "$rel"
 
-mkdir -p "$root/data" "$root/backups" "$HOME/.config/systemd/user"
+mkdir -p "$root/data" "$root/backups"
 chmod 700 "$root/data" "$root/backups"
-cp "$rel/ops/hermes.service" "$rel/ops/hermes-backup.service" "$rel/ops/hermes-backup.timer" "$HOME/.config/systemd/user/"
-systemctl --user daemon-reload
+stale=""
+for unit in "$rel"/ops/*.service "$rel"/ops/*.timer; do
+  cmp -s "$unit" "/etc/systemd/system/$(basename "$unit")" || stale="$stale $(basename "$unit")"
+done
+if [ -n "$stale" ]; then
+  echo "deploy: WARNING: these units differ from /etc/systemd/system:$stale" >&2
+  echo "deploy: as root, copy them from $rel/ops to /etc/systemd/system and run systemctl daemon-reload (see README)" >&2
+fi
 
 if [ -f "$root/data/hermes.db" ]; then
   (cd "$rel" && /usr/bin/node --env-file="$envfile" server/src/backup-cli.ts backup)
@@ -56,9 +68,7 @@ ln -sfn "$rel" "$root/current.new"
 mv -T "$root/current.new" "$root/current"
 printf 'HERMES_GIT_SHA=%s\n' "$sha" > "$root/release.env"
 
-systemctl --user enable hermes.service >/dev/null
-systemctl --user enable --now hermes-backup.timer >/dev/null
-systemctl --user restart hermes.service
+sudo -n /usr/bin/systemctl restart hermes.service
 
 set -a
 # shellcheck source=/dev/null
@@ -75,7 +85,7 @@ for _ in $(seq 1 30); do
 done
 echo "deploy: /v1/health did not report $sha" >&2
 if [ -n "$prev" ]; then
-  if ! systemctl --user stop hermes.service; then
+  if ! sudo -n /usr/bin/systemctl stop hermes.service; then
     echo "deploy: rollback failed: could not stop the failed service" >&2
     exit 1
   fi
@@ -83,7 +93,7 @@ if [ -n "$prev" ]; then
   if [ "$before" != unknown ] && [ "$before" = "$after" ]; then
     previous_sha="$(basename "$prev")"
     if ln -sfn "$prev" "$root/current.new" && mv -T "$root/current.new" "$root/current" &&
-      printf 'HERMES_GIT_SHA=%s\n' "$previous_sha" > "$root/release.env" && systemctl --user start hermes.service; then
+      printf 'HERMES_GIT_SHA=%s\n' "$previous_sha" > "$root/release.env" && sudo -n /usr/bin/systemctl start hermes.service; then
       for _ in $(seq 1 30); do
         if curl -fsS -H @- "http://127.0.0.1:${port:-5010}/v1/health" 2>/dev/null <<<"authorization: Bearer $HERMES_API_TOKEN" | grep -q "\"gitSha\":\"$previous_sha\""; then
           echo "deploy: rolled back to $previous_sha (schema unchanged at version $before)" >&2
@@ -98,15 +108,15 @@ if [ -n "$prev" ]; then
   else
     echo "deploy: schema changed $before -> $after; restore the pre-deploy backup before restarting the previous release" >&2
   fi
-  if systemctl --user stop hermes.service; then
+  if sudo -n /usr/bin/systemctl stop hermes.service; then
     echo "deploy: hermes.service is stopped" >&2
   else
     echo "deploy: could not confirm hermes.service is stopped; check its status before recovery" >&2
   fi
   echo "restart previous release (restore the pre-deploy backup first if the schema changed or could not be read):" >&2
-  echo "  ln -sfn '$prev' '$root/current.new' && mv -T '$root/current.new' '$root/current' && printf 'HERMES_GIT_SHA=%s\n' '$(basename "$prev")' > '$root/release.env' && systemctl --user start hermes.service" >&2
+  echo "  ln -sfn '$prev' '$root/current.new' && mv -T '$root/current.new' '$root/current' && printf 'HERMES_GIT_SHA=%s\n' '$(basename "$prev")' > '$root/release.env' && sudo -n /usr/bin/systemctl start hermes.service" >&2
   echo "restart new release:" >&2
-  echo "  ln -sfn '$rel' '$root/current.new' && mv -T '$root/current.new' '$root/current' && printf 'HERMES_GIT_SHA=%s\n' '$sha' > '$root/release.env' && systemctl --user start hermes.service" >&2
+  echo "  ln -sfn '$rel' '$root/current.new' && mv -T '$root/current.new' '$root/current' && printf 'HERMES_GIT_SHA=%s\n' '$sha' > '$root/release.env' && sudo -n /usr/bin/systemctl start hermes.service" >&2
 fi
 exit 1
 REMOTE
