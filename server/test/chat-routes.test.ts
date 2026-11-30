@@ -164,6 +164,20 @@ test('second send while one is streaming → 409 CHAT_BUSY', async () => {
   assert.equal((await s.send(id, 'b')).statusCode, 200);
 });
 
+test('a third answer while two chats are answering → 409 CHAT_BUSY', async () => {
+  const s = setup([answerRound('One.'), answerRound('Two.'), answerRound('Three.')]);
+  let release!: () => void;
+  s.fake.hold = { event: 1, until: new Promise<void>((r) => { release = r; }) };
+  const [a, b, c] = [await s.create(), await s.create(), await s.create()];
+  const running = [s.send(a, 'a'), s.send(b, 'b')];
+  await until(() => s.fake.requests.length === 2);
+  const third = await s.send(c, 'c');
+  assert.deepEqual([third.statusCode, third.json().code, s.fake.requests.length], [409, 'CHAT_BUSY', 2]);
+  release();
+  await Promise.all(running);
+  assert.equal((await s.send(c, 'c')).statusCode, 200);
+});
+
 test('clientId reused in another chat → 409 IDEMPOTENCY_KEY_REUSED', async () => {
   const s = setup([answerRound('One.')]);
   const a = await s.create();
