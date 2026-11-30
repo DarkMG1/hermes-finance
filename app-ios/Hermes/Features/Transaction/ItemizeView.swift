@@ -111,7 +111,7 @@ struct ItemizeView: View {
                         }
                         if !others.isEmpty {
                             Button("Split everything…") {
-                                splitPeople = [ItemShares.me]
+                                splitPeople = Set([ItemShares.me, transaction?.paidByPersonId].compactMap { $0 })
                                 showingSplit = true
                             }
                         }
@@ -162,24 +162,8 @@ struct ItemizeView: View {
             }
         }
         .sheet(isPresented: $showingSplit) {
-            Sheet(title: "Split evenly", saveTitle: "Split", canSave: DraftItem.canSplitAll(with: splitPeople) && !locked,
-                  onCancel: { showingSplit = false }, onSave: {
-                splitAll(with: splitPeople)
-                showingSplit = false
-            }) { // swiftlint:disable:this multiple_closures_with_trailing_closure
-                Section {
-                    ForEach(choices, id: \.self) { person in
-                        Button {
-                            if splitPeople.contains(person) { splitPeople.remove(person) } else { splitPeople.insert(person) }
-                        } label: {
-                            SelectionRow(title: label(person), selected: splitPeople.contains(person))
-                        }
-                        .accessibilityAddTraits(splitPeople.contains(person) ? .isSelected : [])
-                    }
-                }
-                .disabled(locked)
-            }
-            .presentationDetents([.medium, .large])
+            NavigationStack { PersonPicker(picked: $splitPeople, noneTitle: "Me", title: "Split evenly") { splitAll(with: splitPeople) } }
+                .presentationDetents([.medium, .large])
         }
         .task { await load() }
     }

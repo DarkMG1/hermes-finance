@@ -7,7 +7,7 @@ struct SplitSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let transaction: LedgerTransaction
-    /// Opened to share with this person: Split with is set and the 50/50 lines are filled in.
+    /// Opened to share with this person: Split with has them picked and the even lines are filled in.
     var sharingWith: String?
     let onDone: () async -> Void
 
@@ -23,7 +23,7 @@ struct SplitSheet: View {
     }
 
     @State private var lines: [Line] = []
-    @State private var shareWith: String?
+    @State private var shareWith: Set<String> = []
     @State private var justMine = ""
     @State private var writes = WriteGuard()
     @State private var removeWrites = WriteGuard()
@@ -46,12 +46,12 @@ struct SplitSheet: View {
             }
             if transaction.amountCents < 0 {
                 Section("Split with someone") {
-                    NavigationLink { PersonPicker(selection: $shareWith, noneTitle: "Nobody", title: "Split with") } label: {
-                        LabeledContent("Person", value: shareWith.map(model.personName) ?? "Nobody")
+                    NavigationLink { PersonPicker(picked: $shareWith, noneTitle: nil, title: "Split with") } label: {
+                        LabeledContent("People", value: shareWith.isEmpty ? "Nobody" : sharedPeople.map(model.personName).joined(separator: ", "))
                     }
                     Field(label: "Just mine") { TextField("0.00", text: $justMine).keyboardType(.decimalPad) }
                     Button("Fill in lines") { fillShared() }
-                        .disabled(sharedLines == nil || writes.unresolved || removeWrites.unresolved)
+                        .disabled(shares == nil || writes.unresolved || removeWrites.unresolved)
                 }
             }
             ForEach($lines) { $line in
@@ -114,19 +114,22 @@ struct SplitSheet: View {
 
     private func plain(_ cents: Int) -> String { SplitMath.plain(cents) }
 
-    /// Yours and theirs for 50/50 apart from a part that is only yours, or nil until a person and a valid amount leave them a share.
-    private var sharedLines: (yours: Int, theirs: Int)? {
-        let total = abs(transaction.amountCents)
-        guard shareWith != nil, let mine = justMine.isEmpty ? 0 : Money.parse(justMine),
-              let yours = SharedCost.yourShare(totalCents: total, justMineCents: mine), yours < total else { return nil }
-        return (yours, total - yours)
+    private var sharedPeople: [String] {
+        shareWith.sorted { model.personName($0).localizedCaseInsensitiveCompare(model.personName($1)) == .orderedAscending }
+    }
+
+    /// Yours, then each person's even share of the rest after a part that is only yours; nil until people and a valid amount leave each a share.
+    private var shares: [Int]? {
+        guard shareWith.count < 20, let mine = justMine.isEmpty ? 0 : Money.parse(justMine) else { return nil }
+        return SharedCost.evenShares(totalCents: abs(transaction.amountCents), justMineCents: mine, people: shareWith.count)
     }
 
     private func fillShared() {
-        guard let shared = sharedLines else { return }
+        guard let shares else { return }
         let category = lines.first { $0.personId == nil }?.categoryId ?? transaction.categoryId
         let name = lines.first { $0.personId == nil }?.name ?? ""
-        lines = [Line(amount: plain(shared.yours), categoryId: category, name: name), Line(amount: plain(shared.theirs), personId: shareWith)]
+        lines = [Line(amount: plain(shares[0]), categoryId: category, name: name)]
+            + zip(sharedPeople, shares.dropFirst()).map { Line(amount: plain($1), personId: $0) }
     }
 
     private func rebalance(edited id: UUID) {
@@ -143,7 +146,7 @@ struct SplitSheet: View {
             lines = [Line(amount: plain(abs(transaction.amountCents)), categoryId: transaction.categoryId, personId: transaction.personId),
                      Line()]
             if let sharingWith {
-                shareWith = sharingWith
+                shareWith = [sharingWith]
                 fillShared()
             }
         } else {
