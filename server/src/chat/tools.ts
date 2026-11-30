@@ -102,10 +102,10 @@ const PROFILE: [string, Entry][] = [
 
 const ENTRIES = new Map<string, Entry>([
   ...[...MONEY, ...PROFILE].map(([name, e]): [string, Entry] => [name, { ...e, def: { ...e.def, description: `${e.def.description} ${CENTS}` } }]),
-  entry('tax_projection', 'The owner\'s projected tax for a year (default: the first open year, the prior year until Apr 15): withholding, balance due or refund, ways to save and heads-up items, with the assumptions behind it. complete false: a state return has no figures, so its tax is missing from combinedBalanceCents (say so). Use it for any tax amount. ' + CENTS,
+  entry('tax_projection', 'Use for tax questions. The owner\'s projected tax for a year (default: the first open year, the prior year until Apr 15): withholding, balance due or refund, ways to save and heads-up items, with the assumptions behind it. complete false: a state return has no figures, so its tax is missing from combinedBalanceCents (say so). Use it for any tax amount. ' + CENTS,
     z.object({ year: z.number().int().min(2000).max(2100).optional() }).strict(),
     (d, q, today) => project(d, q.year ?? openYears(today)[0]!, today)),
-  entry('tax_what_if', 'The tax projection for a year before and after a change (sell shares by account and security, extra withholding, scenario edits), with the change in the combined balance (deltaCents, positive is better) and the planned sales (term, wash-sale disallowed loss, and longTermOn: the first day a short-term lot would be long-term). A sale it marks blocked changes nothing: say what is missing. ' + CENTS,
+  entry('tax_what_if', 'Use for tax questions. The tax projection for a year before and after a change (sell shares by account and security, extra withholding, scenario edits), with the change in the combined balance (deltaCents, positive is better) and the planned sales (term, wash-sale disallowed loss, and longTermOn: the first day a short-term lot would be long-term). A sale it marks blocked changes nothing: say what is missing. ' + CENTS,
     z.object({ year: z.number().int().min(2000).max(2100), change: TaxWhatIfChange }).strict(),
     (d, q, today) => whatIf(d, q.year, today, q.change)),
   entry('investment_activity', 'Stored investment transactions (buys, sells, dividends, contributions) newest first with ticker and account name, filtered by dates, accountId or type, plus sales: realized sales in the range with term and wash-sale disallowed loss. cashCents is cash in (+) or out (-) of the account. ' + CENTS,
