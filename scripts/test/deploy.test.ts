@@ -46,7 +46,7 @@ schema_version() {
 ln() { echo switch >> "$root/trace"; [ "$scenario" != switch-fails ]; }
 mv() { echo move >> "$root/trace"; [ "$scenario" != move-fails ]; }
 curl() {
-  [ "$2" = -H ] && [ "$3" = "authorization: Bearer $HERMES_API_TOKEN" ] || return 22
+  [ "$2" = -H ] && [ "$3" = @- ] && [ "$(cat)" = "authorization: Bearer $HERMES_API_TOKEN" ] || return 22
   [ "$4" = "http://127.0.0.1:5010/v1/health" ] || return 22
   echo health >> "$root/trace"
   if [ "$scenario" = unhealthy ] || [ "$scenario" = recovery-stop-fails ]; then echo '{"gitSha":"new"}'; else echo '{"gitSha":"old"}'; fi
@@ -82,7 +82,8 @@ HERMES_PORT=5999
 sha=new
 prev=old
 curl() {
-  [ "$2" = -H ] && [ "$3" = "authorization: Bearer synthetic-health-token" ] || return 22
+  # the token comes on stdin, never in argv
+  [ "$2" = -H ] && [ "$3" = @- ] && [ "$(cat)" = "authorization: Bearer synthetic-health-token" ] || return 22
   [ "$4" = "http://127.0.0.1:5123/v1/health" ] || return 22
   echo '{"ok":true,"gitSha":"new","dbVersion":23}'
 }
