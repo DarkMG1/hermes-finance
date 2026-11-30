@@ -11,6 +11,8 @@ struct PersonPicker: View {
     var noneTitle: String? = "Me"
     var title = "For"
     var picked: Binding<Set<String>>?
+    /// archived people listed anyway (Itemize: anyone already on an item)
+    var listed: Set<String> = []
     var onDone: () -> Void = {}
     @State private var adding = false
     /// archived people already picked when it opened stay listed after unticking
@@ -20,7 +22,7 @@ struct PersonPicker: View {
     @AppStorage("recentPeople") private var recent = ""
 
     var body: some View {
-        let people = model.people.filter { !$0.archived || $0.id == selection || kept.contains($0.id) }
+        let people = model.people.filter { !$0.archived || $0.id == selection || kept.contains($0.id) || listed.contains($0.id) }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         let found = people.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }
         let recents = recent.split(separator: ",").compactMap { id in people.first { $0.id == id } }
@@ -79,7 +81,7 @@ struct PersonPicker: View {
 }
 
 extension PersonPicker {
-    init(picked: Binding<Set<String>>, noneTitle: String?, title: String, onDone: @escaping () -> Void = {}) {
-        self.init(selection: .constant(nil), noneTitle: noneTitle, title: title, picked: picked, onDone: onDone)
+    init(picked: Binding<Set<String>>, noneTitle: String?, title: String, listed: Set<String> = [], onDone: @escaping () -> Void = {}) {
+        self.init(selection: .constant(nil), noneTitle: noneTitle, title: title, picked: picked, listed: listed, onDone: onDone)
     }
 }

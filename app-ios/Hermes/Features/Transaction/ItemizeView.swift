@@ -162,8 +162,10 @@ struct ItemizeView: View {
             }
         }
         .sheet(isPresented: $showingSplit) {
-            NavigationStack { PersonPicker(picked: $splitPeople, noneTitle: "Me", title: "Split evenly") { splitAll(with: splitPeople) } }
-                .presentationDetents([.medium, .large])
+            NavigationStack {
+                PersonPicker(picked: $splitPeople, noneTitle: "Me", title: "Split evenly", listed: Set(choices)) { splitAll(with: splitPeople) }
+            }
+            .presentationDetents([.medium, .large])
         }
         .task { await load() }
     }

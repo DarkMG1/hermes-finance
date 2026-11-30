@@ -267,9 +267,12 @@ test('tax tools match the tax functions; investment_activity gives cash in/out w
   const ins = db.prepare("INSERT INTO investment_transactions (id, account_id, security_id, date, type, subtype, quantity, amount_cents, updated_at) VALUES (?, 'br', 's1', ?, ?, ?, ?, ?, 'x')");
   ins.run('i1', '2026-01-05', 'buy', 'buy', 10, 100_000);
   ins.run('i2', '2026-02-05', 'sell', 'sell', -4, -50_000);
-  assert.deepEqual(call(deps, 'tax_projection', { year: 2026 }, UNLOCKED), JSON.parse(JSON.stringify(project(deps, 2026, today))));
+  // the notes carry the assumptions once
+  const once = <T extends { assumptions?: string[] }>({ assumptions, ...p }: T) => (assert.ok(assumptions), JSON.parse(JSON.stringify(p)));
+  assert.deepEqual(call(deps, 'tax_projection', { year: 2026 }, UNLOCKED), once(project(deps, 2026, today)));
+  const r = whatIf(deps, 2026, today, { extraWithholdingCents: 1000 });
   assert.deepEqual(call(deps, 'tax_what_if', { year: 2026, change: { extraWithholdingCents: 1000 } }, UNLOCKED),
-    JSON.parse(JSON.stringify(whatIf(deps, 2026, today, { extraWithholdingCents: 1000 }))));
+    JSON.parse(JSON.stringify({ ...r, before: once(r.before), after: once(r.after) })));
   assert.equal(runTool(deps, 'tax_what_if', { year: 2026, change: { bogus: 1 } }, UNLOCKED).isError, true);
   const view = lotsView(buildLots(db, today));
   assert.deepEqual(call(deps, 'tax_lots', { accountId: 'br' }, UNLOCKED), JSON.parse(JSON.stringify({
