@@ -24,6 +24,8 @@ struct RedactionPreview: View {
     @State private var pages: [RedactedPage] = []
     @State private var preparing = true
     @State private var index = 0
+    /// Send waits until every page has been on screen
+    @State private var viewed: Set<Int> = []
     @State private var reading = false
     @State private var error: String?
     @State private var canRetry = false
@@ -43,7 +45,7 @@ struct RedactionPreview: View {
                     Button("Enter by hand", action: onByHand)
                     Spacer()
                 } else {
-                    pageView(pages[index]).frame(maxHeight: .infinity)
+                    pageView(pages[index]).frame(maxHeight: .infinity).task(id: index) { viewed.insert(index) }
                     HStack {
                         Button { index -= 1 } label: { Image(systemName: "chevron.left") }
                             .disabled(index == 0)
@@ -63,6 +65,9 @@ struct RedactionPreview: View {
                         .textStyle(.caption, color: Palette.secondaryText)
                     if !Redaction.pagesToCheck(kind: kind, boxCounts: [pages[index].boxes.count]).isEmpty {
                         Text("Nothing hidden on this page — check it before sending.").textStyle(.caption, color: Palette.loss)
+                    }
+                    if pages.count > 1 && viewed.count < pages.count {
+                        Text("Viewed \(viewed.count) of \(pages.count) pages").textStyle(.caption, color: Palette.secondaryText)
                     }
                     if dropped > 0 {
                         Text("Only the first \(PageBudget.maxPages) pages are read.").textStyle(.caption, color: Palette.secondaryText)
@@ -86,7 +91,7 @@ struct RedactionPreview: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(reading) }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Send") { confirmSend() }.disabled(pages.isEmpty || reading)
+                    Button("Send") { confirmSend() }.disabled(pages.isEmpty || reading || viewed.count < pages.count)
                 }
             }
         }
