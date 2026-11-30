@@ -75,7 +75,7 @@ const KINDS: Record<ProfileKind, [label: string, hints: string]> = {
     + 'allowances: the regular withholding allowances (state form line 1a, Worksheet A); when only a total is filled in (state form line 1c), use it here. '
     + 'additionalAllowances: allowances for estimated deductions (state form line 1b, Worksheet B). A box left blank is null; a written 0 is 0. '
     + 'extraWithholdingCents: the additional amount withheld each pay period (state form line 2). exempt: true when exemption is claimed. employer: the employer name, if filled in.'],
-  offer: ['offer letter', 'baseCents: the annual base salary as stated, null for monthly or hourly pay or any letter without a yearly figure (never work one out). monthlyCents: the monthly salary as stated (internship offers often give one). hourlyCents: the hourly rate as stated. hoursPerWeek: the weekly hours as stated (20 for 40 hours every 2 weeks). bonusTargetPct: a percent (15 for 15%). grants: each equity grant; vestMonths is the whole vesting length, vestEveryMonths the interval after the cliff.'],
+  offer: ['offer letter', 'baseCents: the annual base salary as stated, null for monthly or hourly pay or any letter without a yearly figure (never work one out). monthlyCents: the monthly salary as stated (internship offers often give one). hourlyCents: the hourly rate as stated. hoursPerWeek: the weekly hours as stated (20 for 40 hours every 2 weeks). bonusTargetPct: a percent (15 for 15%). state: the 2-letter code of the state of the work location, null when remote or not stated. grants: each equity grant; vestMonths is the whole vesting length, vestEveryMonths the interval after the cliff.'],
 };
 
 type MessagesReply = { content?: { type: string; name?: string; input?: unknown }[] };

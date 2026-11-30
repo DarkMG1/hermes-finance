@@ -13,6 +13,7 @@
   "signingBonusCents": null,
   "relocationCents": null,
   "note": null,
+  "state": null,
   "createdAt": "seed",
   "updatedAt": "seed",
   "grants": [

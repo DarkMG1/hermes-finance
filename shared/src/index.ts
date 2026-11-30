@@ -479,6 +479,8 @@ const JobFields = z.object({
   /** annual base pay; monthlyCents and hourlyCents are the pay as stated when it's monthly or hourly */
   baseCents: Money.nullable(), monthlyCents: Money.nullable(), hourlyCents: Money.nullable(), hoursPerWeek: z.number().gt(0).max(168).nullable(), bonusTargetPct: z.number().min(0).max(1000).nullable(),
   signingBonusCents: Money.nullable(), relocationCents: Money.nullable(), note: z.string().max(2000).nullable(),
+  /** the state it's worked in; null: where the owner lives */
+  state: StateCode.nullable(),
 });
 const datesInOrder = (j: { startDate?: string | null; endDate?: string | null }) => !j.startDate || !j.endDate || j.startDate <= j.endDate;
 export const Job = JobFields.extend({ id: Id, createdAt: z.string(), updatedAt: z.string() });

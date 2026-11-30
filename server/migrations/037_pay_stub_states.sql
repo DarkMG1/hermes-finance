@@ -8,3 +8,5 @@ CREATE TABLE pay_stub_states (
   PRIMARY KEY (stub_id, state)
 );
 INSERT INTO pay_stub_states (stub_id, state, withheld_cents) SELECT id, state, state_cents FROM pay_stubs WHERE state IS NOT NULL;
+-- the state a job is worked in (null: where the owner lives)
+ALTER TABLE jobs ADD COLUMN state TEXT;

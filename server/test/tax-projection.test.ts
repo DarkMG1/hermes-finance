@@ -571,3 +571,15 @@ test('two nonresident state lines without wages both tax the whole pay, and the 
   assert.deepEqual([line(ret(p, 'XA'), 'stateIncome'), line(ret(p, 'XB'), 'stateIncome')], [$(2_000), $(2_000)]);
   assert.ok(p.assumptions.includes('XA and XB both tax the same pay (no XB wages on the stub); no credit between two nonresident returns is counted'));
 });
+
+test('a job worked in another state with no stubs yet: its pay is projected there, on its own return', async () => {
+  const { deps, send } = await setup();
+  const job = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'accepted', startDate: '2026-04-03', endDate: '2026-05-31', baseCents: $(52_000), state: 'XB' });
+  assert.equal(job.state, 'XB');
+  const p = project(deps, 2026, TODAY);
+  assert.deepEqual(p.returns.map((r) => r.jurisdiction), ['federal', 'XA', 'XB']);
+  const wages = line(ret(p, 'federal'), 'wages')!;
+  assert.ok(wages > 0);
+  assert.deepEqual([line(ret(p, 'XB'), 'stateIncome'), line(ret(p, 'XA'), 'stateIncome')], [wages, wages]);
+  assert.ok(ret(p, 'XB').withheldCents > 0 && line(ret(p, 'XA'), 'otherStateCredit')! > 0);
+});

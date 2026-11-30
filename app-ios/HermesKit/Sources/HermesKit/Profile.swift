@@ -39,6 +39,8 @@ public struct CreateJobBody: Codable, Sendable, Equatable {
     public var signingBonusCents: Int?
     public var relocationCents: Int?
     public var note: String?
+    /// the state it's worked in; nil: where the owner lives (and from a server before it)
+    public var state: String?
     public init() {}
 }
 

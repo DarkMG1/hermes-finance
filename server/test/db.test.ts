@@ -125,7 +125,7 @@ test('migration 027 copies the bank date into bank_date for bank rows, and an ow
 test('migration 037 gives every pay stub with a state one state line', () => {
   const db = tempDb();
   migrate(db);
-  db.exec('DROP TABLE pay_stub_states; DELETE FROM migrations WHERE version = 37');
+  db.exec('DROP TABLE pay_stub_states; ALTER TABLE jobs DROP COLUMN state; DELETE FROM migrations WHERE version = 37');
   const ins = db.prepare(`INSERT INTO pay_stubs (id, pay_date, gross_cents, federal_cents, state_cents, social_security_cents, medicare_cents, retirement_cents,
     other_deductions_cents, other_pay_cents, net_cents, state, created_at) VALUES (?, '2026-01-09', 100, 0, ?, 0, 0, 0, 0, 0, ?, ?, 'x')`);
   ins.run('s1', 5, 95, 'XA');

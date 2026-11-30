@@ -75,9 +75,10 @@ export function futurePaychecks(job: JobDetail, stubs: PayStub[], year: number, 
   const gross = last ? median(onCycle.slice(-3).map((s) => s.grossCents)) : (job.baseCents !== null ? Math.round(job.baseCents / 26) : job.monthlyCents
     ?? (job.hourlyCents !== null && job.hoursPerWeek !== null ? Math.round(job.hourlyCents * job.hoursPerWeek * 2) : 0));
   const annual = gross * periods;
-  // a job with stubs keeps its latest stub's state lines (each state's wages as the same share of gross); a new job pays where the owner lives
+  // a job with stubs keeps its latest stub's state lines (each state's wages as the same share of gross); a new job pays in its work state,
+  // else where the owner lives
   const linesOn = (date: string) => (last ? stubLines(last).map((l) => ({ state: l.state, wages: l.wagesCents === null || !last.grossCents ? null : l.wagesCents / last.grossCents }))
-    : [{ state: ctx.stateOn(date), wages: null }]);
+    : [{ state: job.state ?? ctx.stateOn(date), wages: null }]);
 
   const recent = onCycle.filter((s) => s.grossCents > 0).slice(-3);
   const avg = (part: (s: PayStub) => number) => recent.reduce((a, s) => a + part(s) / s.grossCents, 0) / recent.length;

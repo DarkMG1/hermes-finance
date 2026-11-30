@@ -344,3 +344,10 @@ import Testing
     old.stateLines = [StubStateLine(state: "XA", withheldCents: 9000), StubStateLine(state: "XB", withheldCents: 1000, wagesCents: 50000)]
     #expect(old.state == "XA" && old.stateCents == 10000 && old.states?.count == 2)
 }
+
+@Test func aJobsWorkStateIsOptionalFromAnOlderServer() throws {
+    var json = try #require(JSONSerialization.jsonObject(with: fixture("job")) as? [String: Any])
+    #expect(json.keys.contains("state"))
+    json.removeValue(forKey: "state")
+    #expect(try JSONDecoder().decode(JobDetail.self, from: JSONSerialization.data(withJSONObject: json)).job.fields.state == nil)
+}

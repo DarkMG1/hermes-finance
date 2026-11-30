@@ -268,6 +268,14 @@ const stub = { payDate: '2026-03-13', periodStart: '2026-02-28', periodEnd: '202
 /** another stub with the same pay date and net, so not a duplicate */
 const twinStub = { ...stub, grossCents: 400001, federalCents: 50001 };
 
+test('a job keeps the state it is worked in', async () => {
+  const { send } = setup();
+  const job = (await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'offered', state: 'XB' })).json();
+  assert.equal(job.state, 'XB');
+  assert.equal((await send('PATCH', `/v1/jobs/${job.id}`, { state: null })).json().state, null);
+  assert.equal((await send('PATCH', `/v1/jobs/${job.id}`, { state: 'xb' })).json().field, 'state');
+});
+
 test('pay stub state lines: several states, the single fields from them, and older apps writing the single fields', async () => {
   const { send } = setup();
   const lines = [{ state: 'XA', withheldCents: 10000, wagesCents: null }, { state: 'XB', withheldCents: 5000, wagesCents: 150000 }];
