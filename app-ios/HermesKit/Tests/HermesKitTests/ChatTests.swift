@@ -187,8 +187,8 @@ private let points: JSONValue = .array([.object(["label": .string("2026-09"), "v
     #expect(rename.body.flatMap { String(data: $0, encoding: .utf8) } == #"{"title":"Taxes 2026"}"#)
 }
 
-@Test func streamRequestCarriesTokenAndAcceptsEventStream() {
-    let (url, headers) = APIClient(baseURL: testBase, token: "t", transport: FakeTransport([])).streamRequest(path: "/v1/chats/c1/messages")
+@Test func streamRequestCarriesTokenAndAcceptsEventStream() async throws {
+    let (url, headers) = try await APIClient(baseURL: testBase, token: "t", transport: FakeTransport([])).streamRequest(path: "/v1/chats/c1/messages")
     #expect(url.path() == "/v1/chats/c1/messages" && headers["Authorization"] == "Bearer t" && headers["Accept"] == "text/event-stream")
 }
 

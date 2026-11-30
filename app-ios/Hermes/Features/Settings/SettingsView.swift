@@ -7,7 +7,7 @@ struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.webAuthenticationSession) private var webAuth
     @AppStorage("appearance") private var appearance = Appearance.system
-    @AppStorage("requireFaceID") private var requireFaceID = true
+    @State private var requireFaceID = AppLock.requireFaceID
     @State private var banks: LoadState<[Bank]> = .loading
     @State private var linker = BankLinker()
     @State private var syncWrites = WriteGuard()
@@ -119,11 +119,14 @@ struct SettingsView: View {
                     get: { requireFaceID },
                     set: { on in
                         if on {
+                            AppLock.requireFaceID = true
                             requireFaceID = true
                         } else {
                             Task {
-                                switch await AppLock.confirmOwner(reason: "Turn off Face ID for Hermes", allowNewBaseline: false) {
-                                case .confirmed: requireFaceID = false
+                                switch await AppLock.confirmOwner(reason: "Turn off Face ID for Hermes") {
+                                case .confirmed:
+                                    AppLock.requireFaceID = false
+                                    requireFaceID = AppLock.requireFaceID
                                 case .failed: break
                                 case .facesChanged:
                                     UserDefaults.standard.set(true, forKey: "faceIDChanged")

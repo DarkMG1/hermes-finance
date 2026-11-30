@@ -5,7 +5,7 @@ import HermesKit
 @MainActor
 enum ChatStream {
     static func send(client: APIClient, chatId: String, body: SendChatBody, onEvent: (ChatEvent) -> Void) async throws {
-        let (url, headers) = client.streamRequest(path: "/v1/chats/\(chatId)/messages")
+        let (url, headers) = try await client.streamRequest(path: "/v1/chats/\(chatId)/messages")
         var request = URLRequest(url: url, timeoutInterval: 300)
         request.httpMethod = "POST"
         request.httpBody = try JSONEncoder().encode(body)

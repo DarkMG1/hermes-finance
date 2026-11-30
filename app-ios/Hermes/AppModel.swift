@@ -36,7 +36,8 @@ final class AppModel {
     var askDraft: String?
     private var importWrites = WriteGuard()
 
-    private let keychain = KeychainStore(service: "dev.darkmg1.hermesfinance")
+    private let keychain = KeychainStore.hermes
+    private var token: SessionToken?
     private let cache: ResponseCache
     // bumped on disconnect/reconnect so reads still in flight from the old connection are discarded
     private var session = 0
@@ -50,8 +51,9 @@ final class AppModel {
         loadStoredConnection()
     }
 
-    // The keychain token and UserDefaults can't be read while the phone is locked (a prewarmed launch), so this
+    // The keychain and UserDefaults can't be read while the phone is locked (a prewarmed launch), so this
     // no-ops until protected data is available and is retried when the app becomes active.
+    // With Face ID the token stays in the keychain until AppLock's unlock reads it; requests wait for it.
     func loadStoredConnection() {
         guard reader == nil, UIApplication.shared.isProtectedDataAvailable else { return }
         // files written before this release lack the stronger protection class
@@ -59,13 +61,24 @@ final class AppModel {
             cache.clear()
             UserDefaults.standard.set(true, forKey: "cacheProtectedV2")
         }
+        if UserDefaults.standard.object(forKey: "requireFaceID") as? Bool == false { AppLock.requireFaceID = false }
+        UserDefaults.standard.removeObject(forKey: "requireFaceID")
         guard let url = URL(string: serverURL), !serverURL.isEmpty else {
-            keychain.delete("apiToken")
+            forgetToken()
             return
         }
+        if AppLock.hasBiometricHardware { return configure(url: url, token: nil) }
         guard let token = keychain.read("apiToken") else { return }
         try? keychain.write("apiToken", token)
         configure(url: url, token: token)
+    }
+
+    /// The token AppLock read at an unlock, or nil when it locks.
+    func setToken(_ value: String?) { token?.set(value) }
+
+    private func forgetToken() {
+        keychain.delete("apiToken")
+        keychain.delete(KeychainStore.faceIDToken)
     }
 
     var serverURL: String { UserDefaults.standard.string(forKey: "serverURL") ?? "" }
@@ -76,7 +89,12 @@ final class AppModel {
         }
         let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         _ = try await APIClient(baseURL: url, token: trimmedToken, transport: URLSessionTransport()).accounts()
-        try keychain.write("apiToken", trimmedToken)
+        if AppLock.hasBiometricHardware {
+            try keychain.writeProtected(KeychainStore.faceIDToken, trimmedToken)
+            keychain.delete("apiToken")
+        } else {
+            try keychain.write("apiToken", trimmedToken)
+        }
         UserDefaults.standard.set(url.absoluteString, forKey: "serverURL")
         configure(url: url, token: trimmedToken)
         await refreshReferenceData()
@@ -94,9 +112,11 @@ final class AppModel {
         referenceRefresh.invalidate()
         receiptQueue.selectServer(nil)
         URLCache.shared.removeAllCachedResponses()
-        keychain.delete("apiToken")
+        forgetToken()
         UserDefaults.standard.removeObject(forKey: "serverURL")
         cache.clear()
+        token?.end()
+        token = nil
         client = nil
         reader = nil
         categories = []
@@ -234,11 +254,14 @@ final class AppModel {
         TransactionLabel.tag(personName: personId.map(personName), categoryName: categoryName(categoryId), amountCents: amountCents)
     }
 
-    private func configure(url: URL, token: String) {
+    private func configure(url: URL, token: String?) {
         session += 1
         referenceRefresh.invalidate()
         receiptQueue.selectServer(url)
-        let client = APIClient(baseURL: url, token: token, transport: URLSessionTransport())
+        self.token?.end()
+        let sessionToken = SessionToken(token)
+        self.token = sessionToken
+        let client = APIClient(baseURL: url, session: sessionToken, transport: URLSessionTransport())
         self.client = client
         reader = Reader(client: client, cache: cache)
     }

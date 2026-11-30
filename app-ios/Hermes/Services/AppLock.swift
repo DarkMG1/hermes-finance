@@ -3,6 +3,7 @@ import LocalAuthentication
 import SwiftUI
 
 /// Face ID on a cold launch and after `LockPolicy.grace` seconds away; the privacy cover whenever the app isn't active.
+/// The server token is in memory only between an unlock and the next lock: that Face ID check is what reads it from the keychain.
 @MainActor @Observable
 final class AppLock {
     private let cover = PrivacyCover()
@@ -10,14 +11,14 @@ final class AppLock {
     private var launched = false
     private var backgroundedAt: ContinuousClock.Instant?
     private var authenticating = false
-    /// True only between entering the server token and the next background: only then may the current enrollment become the baseline.
-    private var trustNewBaseline = false
+    private var hasToken = false
     private var isActive = false
     /// Bumped on every background and every new lock, so a Face ID result that arrives later can't unlock.
     private var generation = 0
     /// `generation` when Connect was tapped: a background before the connection completes voids the baseline trust.
     private var connectGeneration: Int?
     private var failure: String?
+    private let onToken: @MainActor (String?) -> Void
     private let onFacesChanged: @MainActor () -> Void
 
     /// The financial profile is unlocked: any return from the background asks for Face ID, so it can keep what's open.
@@ -30,8 +31,15 @@ final class AppLock {
     /// Face ID opened the app a moment ago, for something sent to it: what that opens needn't ask again.
     var justUnlocked: Bool { unlockedAt.map { ContinuousClock.now - $0 < .seconds(5) } ?? false }
 
-    init(onFacesChanged: @escaping @MainActor () -> Void) {
+    init(onToken: @escaping @MainActor (String?) -> Void, onFacesChanged: @escaping @MainActor () -> Void) {
+        self.onToken = onToken
         self.onFacesChanged = onFacesChanged
+    }
+
+    /// In this iPhone's keychain, so an edited backup can't turn the lock off. On unless turned off behind Face ID.
+    static var requireFaceID: Bool {
+        get { KeychainStore.hermes.read("requireFaceID") != "off" }
+        set { if newValue { KeychainStore.hermes.delete("requireFaceID") } else { try? KeychainStore.hermes.write("requireFaceID", "off") } }
     }
 
     /// False when no Face ID is enrolled or available, so there is nothing to unlock with. No passcode fallback.
@@ -42,21 +50,22 @@ final class AppLock {
     static var hasBiometricHardware: Bool {
         let context = LAContext()
         _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
-        let seen = UserDefaults.standard.bool(forKey: "biometricHardwareSeen")
-        guard context.biometryType != .none else { return seen }
-        UserDefaults.standard.set(true, forKey: "biometricHardwareSeen")
+        // the keychain copy can't be cleared by an edited backup; the old UserDefaults one can only add locking
+        let seen = KeychainStore.hermes.read("biometricHardwareSeen") != nil
+        guard context.biometryType != .none else { return seen || UserDefaults.standard.bool(forKey: "biometricHardwareSeen") }
+        if !seen { try? KeychainStore.hermes.write("biometricHardwareSeen", "1") }
         return true
     }
 
     /// `failed` carries a one-line reason when Face ID can't run at all; nil after a cancel.
-    enum OwnerCheck { case confirmed, failed(String?), facesChanged }
+    enum OwnerCheck { case confirmed(token: String), failed(String?), facesChanged }
 
-    /// Someone who knows the passcode can add a face in iOS Settings; a changed enrolled-face state means Face ID no longer proves the owner.
-    /// With `allowNewBaseline` (the server token was just entered) the current state replaces any saved one;
-    /// otherwise a missing or different saved state counts as changed and signs out.
-    static func confirmOwner(reason: String, allowNewBaseline: Bool) async -> OwnerCheck {
+    /// Someone who knows the passcode can add a face in iOS Settings; a changed enrolled-face set means Face ID no longer proves the owner.
+    /// The token is bound to the faces enrolled when it was saved, so a token Face ID can no longer open means they changed: sign out.
+    static func confirmOwner(reason: String) async -> OwnerCheck {
         let context = LAContext()
         context.localizedFallbackTitle = ""
+        defer { context.invalidate() }
         var unavailable: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &unavailable) else {
             return .failed(failureMessage(unavailable))
@@ -66,31 +75,28 @@ final class AppLock {
         } catch {
             return .failed(failureMessage(error))
         }
-        guard let current = context.domainState.biometry.stateHash else { return .failed(nil) }
-        let saved = UserDefaults.standard.data(forKey: baselineKey)
-        // right after the server token was entered, the faces enrolled now become the baseline, replacing a stale one
-        if allowNewBaseline || saved == current {
-            UserDefaults.standard.set(current, forKey: baselineKey)
-            return .confirmed
+        // the check just passed opens the token: one prompt, and never a second one
+        context.interactionNotAllowed = true
+        let keychain = KeychainStore.hermes
+        let (token, status) = keychain.lookup(KeychainStore.faceIDToken, context: context)
+        if let token { return .confirmed(token: token) }
+        guard status == errSecItemNotFound || status == errSecAuthFailed else { return .failed(nil) }
+        // first unlock after the update: the old token moves behind Face ID if the faces are still those saved when it was entered
+        let legacyBaseline = "faceIDDomainState"
+        guard let plain = keychain.read("apiToken"), let saved = UserDefaults.standard.data(forKey: legacyBaseline),
+              saved == context.domainState.biometry.stateHash, (try? keychain.writeProtected(KeychainStore.faceIDToken, plain)) != nil else {
+            return .facesChanged
         }
-        UserDefaults.standard.removeObject(forKey: baselineKey)
-        return .facesChanged
-    }
-
-    private static let baselineKey = "faceIDDomainState"
-
-    /// The server token was just entered, so the faces enrolled now are the owner's: the same moment the lock trusts.
-    private static func saveBaselineWithoutPrompt() {
-        let context = LAContext()
-        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
-        if let current = context.domainState.biometry.stateHash { UserDefaults.standard.set(current, forKey: baselineKey) }
+        keychain.delete("apiToken")
+        UserDefaults.standard.removeObject(forKey: legacyBaseline)
+        return .confirmed(token: plain)
     }
 
     /// A Face ID check started inside the app (Show balances). The prompt makes the scene inactive, which shows the privacy cover;
     /// hide it as soon as Face ID answers, as an unlock does, instead of after the prompt's dismiss animation.
     func confirmOwnerInApp(reason: String) async -> OwnerCheck {
         let started = generation
-        let result = await Self.confirmOwner(reason: reason, allowNewBaseline: false)
+        let result = await Self.confirmOwner(reason: reason)
         // backgrounded or locked since the prompt: phaseChanged owns the cover, and a late success must not show balances again
         guard generation == started else { return .failed(nil) }
         if !locked { cover.hide() }
@@ -126,28 +132,33 @@ final class AppLock {
         guard connectGeneration != nil else { return }
         launched = true
         backgroundedAt = nil
-        // a face added in iOS Settings while connecting must not become the baseline: that needs no background since the tap
-        trustNewBaseline = connectGeneration == generation && isActive
+        // the token was just bound to the faces enrolled now; one added in iOS Settings while connecting needs a background since the tap
+        let trusted = connectGeneration == generation && isActive
         connectGeneration = nil
-        if enabled && Self.hasBiometricHardware {
-            generation += 1
-            locked = true
-            failure = nil
-            showLocked()
-            authenticate()
-        } else if trustNewBaseline {
-            Self.saveBaselineWithoutPrompt()
-            trustNewBaseline = false
+        guard Self.hasBiometricHardware else { return }
+        if !trusted {
+            onFacesChanged()
+        } else if enabled {
+            lock()
+        } else {
+            hasToken = true
         }
+    }
+
+    /// Drops the token as well: only the Face ID check that ends this lock reads it again.
+    private func lock() {
+        generation += 1
+        locked = true
+        failure = nil
+        hasToken = false
+        onToken(nil)
+        showLocked()
+        authenticate()
     }
 
     func phaseChanged(to phase: ScenePhase, enabled: Bool, connected: Bool) {
         isActive = phase == .active
-        if phase == .background {
-            // adding a face needs iOS Settings, which backgrounds Hermes
-            trustNewBaseline = false
-            generation += 1
-        }
+        if phase == .background { generation += 1 }
         guard connected else {
             // not connected: nothing to lock; didConnect locks once the Connect screen succeeds.
             // `launched` stays as is: a connection loaded at a later .active (prewarm while locked) still gets the launch lock
@@ -166,16 +177,13 @@ final class AppLock {
             // the Face ID prompt itself makes the app inactive then active again: that return has no backgroundedAt, so it never re-prompts
             let due = !launched || backgroundedAt != nil
             let awayFor = launched ? backgroundedAt.map { Self.seconds(ContinuousClock.now - $0) } : nil
-            let shouldLock = due && Self.hasBiometricHardware && LockPolicy.shouldLock(enabled: enabled, awayFor: awayFor, profileOpen: keepsOpen)
+            let shouldLock = due && Self.hasBiometricHardware
+                && LockPolicy.shouldLock(enabled: enabled, awayFor: awayFor, profileOpen: keepsOpen, hasToken: hasToken)
             launched = true
             backgroundedAt = nil
             if shouldLock {
-                generation += 1
-                locked = true
-                failure = nil
-                showLocked()
-                authenticate()
-            } else if locked && (enabled || keepsOpen) {
+                lock()
+            } else if locked && (enabled || keepsOpen || !hasToken) {
                 showLocked()
             } else {
                 locked = false
@@ -196,13 +204,14 @@ final class AppLock {
         let started = generation
         Task {
             defer { authenticating = false }
-            switch await Self.confirmOwner(reason: "Unlock Hermes", allowNewBaseline: trustNewBaseline) {
-            case .confirmed:
-                trustNewBaseline = false
+            switch await Self.confirmOwner(reason: "Unlock Hermes") {
+            case .confirmed(let token):
                 // backgrounded or locked again since the prompt: ignore the success
                 guard generation == started else { return }
                 locked = false
                 failure = nil
+                hasToken = true
+                onToken(token)
                 unlockedAt = ContinuousClock.now
                 // the scene is still inactive while the prompt dismisses; the unchanged generation proves no background since
                 cover.hide()

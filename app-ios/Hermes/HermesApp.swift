@@ -17,7 +17,6 @@ enum Appearance: String, CaseIterable, Identifiable {
 struct HermesApp: App {
     @State private var model: AppModel
     @AppStorage("appearance") private var appearance = Appearance.system
-    @AppStorage("requireFaceID") private var requireFaceID = true
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
     @State private var lock: AppLock
@@ -27,7 +26,7 @@ struct HermesApp: App {
     init() {
         let model = AppModel()
         _model = State(initialValue: model)
-        _lock = State(initialValue: AppLock {
+        _lock = State(initialValue: AppLock(onToken: model.setToken) {
             UserDefaults.standard.set(true, forKey: "faceIDChanged")
             model.disconnect()
         })
@@ -62,7 +61,7 @@ struct HermesApp: App {
                 await model.refreshReferenceData(coalescing: true)
             }
             .onChange(of: model.reader != nil) { _, connected in
-                if connected { lock.didConnect(enabled: requireFaceID) }
+                if connected { lock.didConnect(enabled: AppLock.requireFaceID) }
             }
             .onChange(of: scenePhase, initial: true) { _, phase in
                 // balances hide whenever Hermes leaves the screen; showing them again needs Face ID
@@ -80,7 +79,7 @@ struct HermesApp: App {
                     }
                 }
                 if phase == .active { Task { await model.receiptQueue.retryAll(client: model.client) } }
-                lock.phaseChanged(to: phase, enabled: requireFaceID, connected: model.reader != nil)
+                lock.phaseChanged(to: phase, enabled: AppLock.requireFaceID, connected: model.reader != nil)
             }
         }
     }
