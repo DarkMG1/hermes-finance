@@ -1,5 +1,10 @@
+import { z } from 'zod';
 import { tiingoTicker } from '../prices.ts';
 import { PriceError, type DailyPrice, type PricePort } from './port.ts';
+
+const Row = z.object({
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}(?:T|$)/), close: z.number().positive(), splitFactor: z.number().positive().optional(),
+});
 
 export function createTiingoClient(apiKey: string): PricePort {
   return {
@@ -10,7 +15,12 @@ export function createTiingoClient(apiKey: string): PricePort {
       if (!res.ok) throw new PriceError(`HTTP_${res.status}`);
       const rows: unknown = await res.json();
       if (!Array.isArray(rows)) throw new PriceError('NOT_FOUND');
-      return (rows as { date: string; close: number; splitFactor?: number }[]).map((r) => ({ date: r.date.slice(0, 10), close: r.close, splitFactor: r.splitFactor ?? 1 }));
+      // a malformed or out-of-range row is dropped, never stored
+      return rows.flatMap((raw) => {
+        const r = Row.safeParse(raw);
+        const date = r.success ? r.data.date.slice(0, 10) : '';
+        return r.success && date >= from && date <= to ? [{ date, close: r.data.close, splitFactor: r.data.splitFactor ?? 1 }] : [];
+      });
     },
   };
 }

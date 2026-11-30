@@ -11,6 +11,8 @@ export function openDb(path: string): Db {
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
   db.pragma('busy_timeout = 5000');
+  // deleted receipt photos and document pages are zeroed, not left in free pages
+  db.pragma('secure_delete = ON');
   return db;
 }
 

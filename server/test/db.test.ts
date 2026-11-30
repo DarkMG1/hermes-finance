@@ -20,10 +20,11 @@ test('migrate creates the schema and is idempotent', () => {
   assert.ok(db.prepare('PRAGMA table_info(accounts)').all().some((c) => (c as { name: string }).name === 'cutover_date'));
 });
 
-test('foreign keys and WAL are on', () => {
+test('foreign keys, WAL and secure delete are on', () => {
   const db = tempDb();
   assert.equal(db.pragma('foreign_keys', { simple: true }), 1);
   assert.equal(db.pragma('journal_mode', { simple: true }), 'wal');
+  assert.equal(db.pragma('secure_delete', { simple: true }), 1);
 });
 
 test('transactions are unique per source id but manual rows may repeat null', () => {
