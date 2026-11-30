@@ -9,7 +9,7 @@ public enum TransactionLabel {
             return "\(personName) repaid"
         }
         guard let left = iou?.leftCents else { return "\(personName) owes" }
-        if left == 0 { return "\(personName) repaid" }
+        if left == 0 { return "Settled with \(personName)" }
         return left < -amountCents ? "\(personName) owes · \(Money.format(left)) left" : "\(personName) owes"
     }
 

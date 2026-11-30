@@ -84,7 +84,7 @@ private func item(_ id: String, left: Int, total: Int? = nil, date: String = "20
     }
     #expect(tag(-6000, TransactionIOU(leftCents: 6000, paidBack: [])) == "Synthetic Quill owes")
     #expect(tag(-6000, TransactionIOU(leftCents: 2000, paidBack: [])) == "Synthetic Quill owes · \(Money.format(2000)) left")
-    #expect(tag(-6000, TransactionIOU(leftCents: 0, paidBack: [])) == "Synthetic Quill repaid")
+    #expect(tag(-6000, TransactionIOU(leftCents: 0, paidBack: [])) == "Settled with Synthetic Quill")
     let one = [PaidBack(transactionId: "c", lineId: nil, amountCents: 6000, payee: "SYNTHETIC CONCERT")]
     #expect(tag(6000, TransactionIOU(leftCents: nil, paidBack: one)) == "Synthetic Quill repaid · SYNTHETIC CONCERT")
     #expect(tag(6000, TransactionIOU(leftCents: nil, paidBack: one + one)) == "Synthetic Quill repaid · 2 items")
