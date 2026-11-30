@@ -46,6 +46,7 @@ func json(_ value: some Encodable) throws -> String {
     #expect(banks.contains { $0.status == "login_required" })
     #expect(try decode(SyncStatus.self, "sync-status").items.first?.added == 2)
     #expect(try decode(LinkSession.self, "link-session").sessionId == "fixture-session")
+    #expect(try decode(PlaidItems.self, "plaid-items") == PlaidItems(used: 2, limit: 10))
     #expect(try decode(Bank.self, "link-complete").status == "ok")
     #expect(try decode(AppleCardImportResult.self, "apple-card-import").added == 1)
     #expect(try decode(APIErrorBody.self, "error-not-found").code == "NOT_FOUND")

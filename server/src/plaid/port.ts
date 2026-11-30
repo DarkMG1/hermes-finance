@@ -36,6 +36,7 @@ export interface PlaidPort {
   createLinkToken(opts: LinkTokenOpts): Promise<{ linkToken: string; hostedLinkUrl: string; expiration: string }>;
   getLinkResult(linkToken: string): Promise<LinkResult>;
   exchangePublicToken(publicToken: string): Promise<{ accessToken: string; itemId: string }>;
+  itemRemove(accessToken: string): Promise<void>;
 }
 
 export class PlaidError extends Error {

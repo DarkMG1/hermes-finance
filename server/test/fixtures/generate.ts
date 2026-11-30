@@ -68,6 +68,7 @@ export async function buildFixtures(): Promise<Record<string, string>> {
     banks: await get('/v1/banks'),
     'sync-status': { items: [{ itemId: 'item-1', institutionName: 'Synthetic Bank', result: 'ok', added: 2, modified: 1, removed: 0 }] },
     'link-session': { ...linkSession, sessionId: 'fixture-session' },
+    'plaid-items': await get('/v1/plaid/items'),
     'apple-card-import': await post('/v1/imports/apple-card', {
       csv: 'Transaction Date,Clearing Date,Description,Merchant,Category,Type,Amount (USD),Purchased By\n03/01/2026,03/02/2026,SYNTHETIC SHOP,Synthetic Shop,Shopping,Purchase,9.99,Synthetic Person',
     }),

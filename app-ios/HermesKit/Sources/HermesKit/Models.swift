@@ -391,6 +391,12 @@ public struct Bank: Codable, Sendable, Identifiable, Hashable {
     public var id: String { itemId }
 }
 
+/// Plaid Items linked so far (removed ones count) and Plaid's lifetime limit.
+public struct PlaidItems: Codable, Sendable, Equatable {
+    public let used: Int
+    public let limit: Int
+}
+
 public struct LinkSession: Codable, Sendable {
     public let sessionId: String
     public let url: String

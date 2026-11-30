@@ -166,7 +166,7 @@ export function getInvestments(db: Db, accountIds?: string[]): Investments {
   const costBasisCents = holdings.length === 0 ? null : sumKnown(holdings.map((h) => h.costBasisCents));
   const totalCents = holdings.reduce((a, h) => a + h.valueCents, 0);
   const asOf = rows.reduce<string | null>((a, r) => (a === null || r.updatedAt > a ? r.updatedAt : a), null);
-  const reconnect = (db.prepare("SELECT id, institution_name FROM items WHERE investments_status = 'consent_required' ORDER BY institution_name").all() as
+  const reconnect = (db.prepare("SELECT id, institution_name FROM items WHERE investments_status = 'consent_required' AND removed_at IS NULL ORDER BY institution_name").all() as
     { id: string; institution_name: string }[]).map((i) => ({ itemId: i.id, institutionName: i.institution_name }));
   return { totalCents, costBasisCents, gainCents: costBasisCents === null ? null : totalCents - costBasisCents, asOf, holdings, reconnect };
 }

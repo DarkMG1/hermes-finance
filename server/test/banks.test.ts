@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import { buildApp } from '../src/app.ts';
 import { decryptToken } from '../src/crypto.ts';
-import { makeTestDeps, AUTH, seedItem } from './helpers.ts';
+import { makeTestDeps, AUTH, seedAccount, seedItem, seedTxn } from './helpers.ts';
 
 const w = (key: string) => ({ ...AUTH, 'idempotency-key': key });
 
@@ -175,4 +175,39 @@ test('completing an update link clears consent_required even when holdings are n
   assert.equal(plaid.holdingsCalls, 1);
   assert.equal((deps.db.prepare("SELECT investments_status AS s FROM items WHERE id = 'i1'").get() as { s: string | null }).s, null);
   assert.deepEqual((await app.inject({ method: 'GET', url: '/v1/investments', headers: AUTH })).json().reconnect, []);
+});
+
+test('removing a bank calls Plaid once, hides its accounts, keeps its transactions and drops it from banks and sync', async () => {
+  const { deps, plaid } = makeTestDeps();
+  const app = buildApp(deps);
+  seedItem(deps, { id: 'item-1', plaidItemId: 'p-1', institutionName: 'Synthetic Bank', accessToken: 'tok-1', status: 'login_required' });
+  seedAccount(deps.db, { id: 'acct-1', itemId: 'item-1' });
+  seedTxn(deps.db, { id: 'txn-1', accountId: 'acct-1', date: '2026-03-01', amountCents: -500 });
+  const del = (key: string, id = 'item-1') => app.inject({ method: 'DELETE', url: `/v1/banks/${id}`, headers: w(key) });
+  assert.deepEqual([(await del('r-1')).statusCode, (await del('r-1')).statusCode, (await del('r-2')).statusCode], [200, 200, 200]);
+  assert.deepEqual(plaid.removed, ['tok-1']);
+  assert.equal(deps.db.prepare('SELECT hidden FROM accounts WHERE id = ?').pluck().get('acct-1'), 1);
+  assert.equal(deps.db.prepare('SELECT COUNT(*) FROM transactions').pluck().get(), 1);
+  assert.deepEqual((await app.inject({ method: 'GET', url: '/v1/banks', headers: AUTH })).json(), []);
+  assert.deepEqual((await app.inject({ method: 'GET', url: '/v1/home', headers: AUTH })).json().reconnect, []);
+  assert.deepEqual((await app.inject({ method: 'POST', url: '/v1/sync', headers: w('s-1') })).json().items, []);
+  const update = await app.inject({ method: 'POST', url: '/v1/plaid/link-sessions', headers: w('u-1'), payload: { mode: 'update', itemId: 'item-1' } });
+  assert.equal(update.statusCode, 404);
+  assert.equal((await del('r-3', 'missing')).statusCode, 404);
+});
+
+test('a new link is refused once the lifetime Item limit is used, removed Items included; reconnecting still works', async () => {
+  const { deps } = makeTestDeps();
+  deps.config.plaidItemLimit = 2;
+  const app = buildApp(deps);
+  const items = async () => (await app.inject({ method: 'GET', url: '/v1/plaid/items', headers: AUTH })).json();
+  assert.deepEqual(await items(), { used: 0, limit: 2 });
+  seedItem(deps, { id: 'item-1', plaidItemId: 'p-1', institutionName: 'Synthetic Bank', accessToken: 'tok-1' });
+  seedItem(deps, { id: 'item-2', plaidItemId: 'p-2', institutionName: 'Synthetic Union', accessToken: 'tok-2' });
+  await app.inject({ method: 'DELETE', url: '/v1/banks/item-2', headers: w('r-1') });
+  assert.deepEqual(await items(), { used: 2, limit: 2 });
+  const create = await app.inject({ method: 'POST', url: '/v1/plaid/link-sessions', headers: w('l-1'), payload: { mode: 'create' } });
+  assert.deepEqual([create.statusCode, create.json().code], [409, 'ITEM_LIMIT_REACHED']);
+  const update = await app.inject({ method: 'POST', url: '/v1/plaid/link-sessions', headers: w('l-2'), payload: { mode: 'update', itemId: 'item-1' } });
+  assert.equal(update.statusCode, 201);
 });

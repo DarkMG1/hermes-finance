@@ -329,6 +329,9 @@ export type CreateLinkSessionBody = z.infer<typeof CreateLinkSessionBody>;
 
 export const LinkSession = z.object({ sessionId: Id, url: z.string().url(), expiresAt: z.string() });
 export type LinkSession = z.infer<typeof LinkSession>;
+/** Plaid Items linked so far (removed ones count) and the lifetime limit. */
+export const PlaidItems = z.object({ used: z.number().int(), limit: z.number().int() });
+export type PlaidItems = z.infer<typeof PlaidItems>;
 
 export const SyncStatus = z.object({
   items: z.array(z.object({

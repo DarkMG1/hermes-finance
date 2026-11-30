@@ -15,6 +15,9 @@ struct SettingsView: View {
     @State private var syncNote: String?
     @State private var importing = false
     @State private var confirmDisconnect = false
+    @State private var confirmLink = false
+    @State private var plaidItems: PlaidItems?
+    @State private var removing: Bank?
     @State private var serverSha: String?
     @State private var aiUsage: AiUsage?
     @State private var hasProfile = false
@@ -44,18 +47,46 @@ struct SettingsView: View {
                                 .buttonStyle(.borderless)
                                 .disabled(linker.busy)
                             }
+                            Button("Remove bank…", systemImage: "trash", role: .destructive) { removing = bank }
+                                .labelStyle(.iconOnly)
+                                .buttonStyle(.borderless)
+                                .disabled(linker.busy)
+                                .confirmationDialog("Remove \(bank.institutionName)?", isPresented: Binding(
+                                    get: { removing == bank }, set: { if !$0 { removing = nil } }
+                                ), titleVisibility: .visible) {
+                                    Button("Remove bank", role: .destructive) {
+                                        Task {
+                                            await linker.remove(bank, model: model)
+                                            await loadBanks()
+                                        }
+                                    }
+                                } message: {
+                                    Text("Hermes stops syncing it and hides its accounts; its transactions stay. Plaid still counts it toward the limit.")
+                                }
                         }
                     }
                 }
                 Button {
                     Task {
-                        await linker.add(model: model, authenticate: authenticate)
-                        await loadBanks()
+                        plaidItems = try? await model.client?.plaidItems()
+                        confirmLink = true
                     }
                 } label: {
                     HStack { Label("Add bank", systemImage: "plus"); Spacer(); if linker.busy { ProgressView() } }
                 }
                 .disabled(linker.busy)
+                .confirmationDialog("Link a new bank?", isPresented: $confirmLink, titleVisibility: .visible) {
+                    if plaidItems.map({ $0.used < $0.limit }) ?? true {
+                        Button("Link bank") {
+                            Task {
+                                await linker.add(model: model, authenticate: authenticate)
+                                await loadBanks()
+                            }
+                        }
+                    }
+                } message: {
+                    Text(BankLinker.linkMessage(plaidItems))
+                }
                 InlineError(message: linker.error)
                 if let note = linker.note { Text(note).textStyle(.caption, color: Palette.secondaryText) }
             }

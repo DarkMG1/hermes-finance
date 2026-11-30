@@ -85,4 +85,7 @@ export class FakePlaid implements PlaidPort {
     this.exchanged.push(publicToken);
     return { accessToken: `access-${publicToken}`, itemId: `plaid-item-${publicToken}` };
   }
+
+  removed: string[] = [];
+  async itemRemove(accessToken: string) { this.removed.push(accessToken); }
 }

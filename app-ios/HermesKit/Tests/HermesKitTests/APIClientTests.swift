@@ -36,6 +36,13 @@ import Testing
     #expect(error?.isOutcomeUnknown == true)
 }
 
+@Test func removeBankDeletesWithTheKey() async throws {
+    let transport = FakeTransport([FakeTransport.json(200, #"{"ok":true}"#)])
+    try await APIClient(baseURL: testBase, token: "t", transport: transport).removeBank(itemId: "item-1", idempotencyKey: "k-2")
+    let request = try #require(transport.requests.first)
+    #expect(request.method == "DELETE" && request.url.path == "/v1/banks/item-1" && request.headers["Idempotency-Key"] == "k-2")
+}
+
 @Test func linkCompletion202IsPending() async throws {
     let transport = FakeTransport([FakeTransport.json(202, #"{"code":"LINK_PENDING","message":"bank linking not finished yet"}"#)])
     let client = APIClient(baseURL: testBase, token: "t", transport: transport)

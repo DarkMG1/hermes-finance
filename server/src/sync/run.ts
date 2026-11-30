@@ -90,7 +90,7 @@ export async function syncItem(deps: Deps, itemId: string): Promise<ItemResult> 
 }
 
 export async function syncAll(deps: Deps): Promise<ItemResult[]> {
-  const ids = (deps.db.prepare('SELECT id FROM items ORDER BY institution_name').all() as { id: string }[]).map((r) => r.id);
+  const ids = (deps.db.prepare('SELECT id FROM items WHERE removed_at IS NULL ORDER BY institution_name').all() as { id: string }[]).map((r) => r.id);
   const results: ItemResult[] = [];
   for (const id of ids) results.push(await syncItem(deps, id));
   return results;

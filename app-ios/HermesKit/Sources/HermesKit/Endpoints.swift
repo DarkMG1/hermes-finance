@@ -103,6 +103,13 @@ extension APIClient {
         try await write("POST", "/v1/plaid/link-sessions", body: body, key: idempotencyKey)
     }
 
+    public func plaidItems() async throws -> PlaidItems { try decode(try await getData("/v1/plaid/items")) }
+
+    /// Plaid forgets the bank; its accounts are hidden and its transactions stay.
+    public func removeBank(itemId: String, idempotencyKey: String) async throws {
+        try await send("DELETE", "/v1/banks/\(itemId)", body: nil, idempotencyKey: idempotencyKey, timeout: 60)
+    }
+
     public func completeLinkSession(id: String, idempotencyKey: String) async throws -> LinkCompletion {
         let response = try await send("POST", "/v1/plaid/link-sessions/\(id)/complete", body: nil, idempotencyKey: idempotencyKey, timeout: 150)
         return response.status == 202 ? .pending : .done(try decode(response.body))

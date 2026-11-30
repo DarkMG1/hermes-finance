@@ -158,5 +158,9 @@ export function createPlaidClient(config: Config): PlaidPort {
         return { accessToken: data.access_token, itemId: data.item_id };
       } catch (e) { return rethrow(e); }
     },
+
+    async itemRemove(accessToken) {
+      try { await api.itemRemove({ access_token: accessToken }); } catch (e) { rethrow(e); }
+    },
   };
 }
