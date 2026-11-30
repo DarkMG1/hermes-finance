@@ -76,6 +76,18 @@
       "transactionIds": [
         "txn-2"
       ],
+      "states": [
+        {
+          "state": "XA",
+          "withheldCents": 10000,
+          "wagesCents": null
+        },
+        {
+          "state": "XB",
+          "withheldCents": 5000,
+          "wagesCents": 300000
+        }
+      ],
       "createdAt": "seed"
     }
   ],

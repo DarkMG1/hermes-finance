@@ -83,7 +83,7 @@ test("this year = stubs to date + future paychecks through each job's end", asyn
   });
   // every 14 days after the last stub (03-06) through the job's end (06-30), at the latest gross and the recent withholding rates
   assert.deepEqual(pay.map((p) => p.date), ['2026-03-20', '2026-04-03', '2026-04-17', '2026-05-01', '2026-05-15', '2026-05-29', '2026-06-12', '2026-06-26']);
-  assert.ok(pay.every((p) => p.grossCents === $(2_000) && p.federalCents === $(200) && p.stateCents === $(80) && p.state === 'XA' && p.estimated));
+  assert.ok(pay.every((p) => p.grossCents === $(2_000) && p.federalCents === $(200) && p.states[0]!.withheldCents === $(80) && p.states[0]!.state === 'XA' && p.estimated));
 
   const p = project(deps, 2026, TODAY);
   assert.deepEqual([p.year, p.asOf, p.openYears, p.figures], [2026, TODAY, [2025, 2026, 2027], { federalYear: 2026, fallback: false }]);
@@ -144,7 +144,7 @@ test('next year uses the scenario (move date splits residency; relocation overri
     stateOn: (d) => (d < '2027-03-01' ? 'XA' : 'XB'), stateTax: () => 0, stateSupplementalRate: (c) => (c === 'XB' ? 0.05 : null),
   });
   assert.equal(pay.filter((c) => c.grossCents === $(1_000)).length, 21);
-  assert.deepEqual(pay.filter((c) => c.grossCents !== $(1_000)).map((c) => [c.date, c.grossCents, c.federalCents, c.stateCents, c.state]),
+  assert.deepEqual(pay.filter((c) => c.grossCents !== $(1_000)).map((c) => [c.date, c.grossCents, c.federalCents, c.states[0]!.withheldCents, c.states[0]!.state]),
     [['2027-03-01', $(3_000), $(660), $(150), 'XB'], ['2027-12-15', $(2_000), $(440), $(100), 'XB']]);
   // all pay came after the move: XA taxes nothing, XB everything; carryover is what the 2026 projection left (5,000 − 3,000)
   assert.equal(line(ret(p, 'XA'), 'stateIncome'), 0);
@@ -540,4 +540,34 @@ test('an off-cycle stub just before a regular one is not the anchor, and its wit
   });
   assert.equal(pay[0]!.date, '2026-04-03');
   assert.ok(pay.every((p) => p.grossCents === $(2_000) && p.federalCents === $(200)), JSON.stringify(pay[0]));
+});
+
+test('a pay stub withholding for two states: each return gets its own withholding, wages and future lines', async () => {
+  const { deps, send } = await setup();
+  const job = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'current', startDate: '2025-01-01', endDate: '2026-03-31' });
+  const states = [{ state: 'XA', withheldCents: $(50), wagesCents: null }, { state: 'XB', withheldCents: $(30), wagesCents: $(1_000) }];
+  for (const payDate of ['2026-01-09', '2026-01-23', '2026-02-06', '2026-02-20', '2026-03-06']) {
+    await send('POST', '/v1/pay-stubs', { jobId: job.id, payDate, grossCents: $(2_000), federalCents: $(200), stateCents: $(80), netCents: $(1_720), states });
+  }
+  const pay = futurePaychecks(getJob(deps.db, job.id, TODAY)!, getJob(deps.db, job.id, TODAY)!.stubs, 2026, TODAY, {
+    figures: federalFigures(2026).figures, scenario: null, stateOn: () => 'XA', stateTax: () => null, stateSupplementalRate: () => null,
+  });
+  assert.deepEqual(pay.map((c) => [c.date, c.states]), [['2026-03-20', states]]);
+  const p = project(deps, 2026, TODAY);
+  assert.deepEqual([ret(p, 'XA').withheldCents, ret(p, 'XB').withheldCents], [$(300), $(180)]);
+  // XB taxes its printed wages; XA, the home state, all of them less a credit for XB's tax on the same pay
+  assert.deepEqual([line(ret(p, 'XB'), 'stateIncome'), line(ret(p, 'XA'), 'stateIncome'), line(ret(p, 'XA'), 'totalIncome')], [$(6_000), $(12_000), $(12_000)]);
+  assert.ok(line(ret(p, 'XA'), 'otherStateCredit')! > 0);
+  assert.equal(line(ret(p, 'federal'), 'wages'), $(12_000));
+});
+
+test('two nonresident state lines without wages both tax the whole pay, and the projection says no credit is counted', async () => {
+  const { deps, send } = await setup();
+  await send('PUT', '/v1/profile', { state: null });
+  const job = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'past', startDate: '2025-01-01', endDate: '2026-01-31' });
+  await send('POST', '/v1/pay-stubs', { jobId: job.id, payDate: '2026-01-09', grossCents: $(2_000), federalCents: $(200), stateCents: $(80), netCents: $(1_720),
+    states: [{ state: 'XA', withheldCents: $(40) }, { state: 'XB', withheldCents: $(40) }] });
+  const p = project(deps, 2026, TODAY);
+  assert.deepEqual([line(ret(p, 'XA'), 'stateIncome'), line(ret(p, 'XB'), 'stateIncome')], [$(2_000), $(2_000)]);
+  assert.ok(p.assumptions.includes('XA and XB both tax the same pay (no XB wages on the stub); no credit between two nonresident returns is counted'));
 });

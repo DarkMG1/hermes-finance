@@ -204,7 +204,7 @@ test('028 keeps AI usage rows, lets the profile reader record, and allows one pr
   const ins = db.prepare("INSERT INTO ai_usage (at, month, key, feature, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_microdollars) VALUES ('x', '2026-03', 'main', ?, 'm', 1, 1, 0, 0, 7)");
   ins.run('receipt');
   ins.run('chat');
-  assert.equal(migrate(db), 36);
+  assert.equal(migrate(db), 37);
   assert.deepEqual(db.prepare('SELECT id, feature, cost_microdollars AS c FROM ai_usage ORDER BY id').all(), [{ id: 1, feature: 'receipt', c: 7 }, { id: 2, feature: 'chat', c: 7 }]);
   ins.run('profile');
   assert.throws(() => ins.run('other'), /CHECK/);
@@ -268,13 +268,30 @@ const stub = { payDate: '2026-03-13', periodStart: '2026-02-28', periodEnd: '202
 /** another stub with the same pay date and net, so not a duplicate */
 const twinStub = { ...stub, grossCents: 400001, federalCents: 50001 };
 
+test('pay stub state lines: several states, the single fields from them, and older apps writing the single fields', async () => {
+  const { send } = setup();
+  const lines = [{ state: 'XA', withheldCents: 10000, wagesCents: null }, { state: 'XB', withheldCents: 5000, wagesCents: 150000 }];
+  const made = (await send('POST', '/v1/pay-stubs', { ...stub, state: 'XB', states: lines })).json();
+  assert.deepEqual([made.states, made.state, made.stateCents], [lines, 'XA', 15000], 'the first line is the single state; stateCents their total');
+  // an older app's edit leaves the lines alone, unless it changes the single state fields
+  assert.deepEqual((await send('PATCH', `/v1/pay-stubs/${made.id}`, { netCents: 280001 })).json().states, lines);
+  const old = (await send('PATCH', `/v1/pay-stubs/${made.id}`, { stateCents: 14000, otherDeductionsCents: 1400 })).json();
+  assert.deepEqual([old.state, old.states], ['XA', [{ state: 'XA', withheldCents: 14000, wagesCents: null }]]);
+  const legacy = (await send('POST', '/v1/pay-stubs', { ...stub, payDate: '2026-02-27', state: 'XB' })).json();
+  assert.deepEqual(legacy.states, [{ state: 'XB', withheldCents: 15000, wagesCents: null }], 'a write without lines saves one');
+  assert.deepEqual((await send('PATCH', `/v1/pay-stubs/${legacy.id}`, { states: lines.toReversed() })).json().states, lines.toReversed());
+  for (const states of [[{ ...lines[0], withheldCents: 9000 }, lines[1]], [lines[0], { ...lines[1], state: 'XA' }]]) {
+    assert.equal((await send('POST', '/v1/pay-stubs', { ...stub, payDate: '2026-01-30', states })).statusCode, 400);
+  }
+});
+
 test('pay stubs: create, validate the parts against net, patch, delete; the job detail lists them newest first', async () => {
   const { get, send } = setup();
   const job = (await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'current' })).json();
   const made = await send('POST', '/v1/pay-stubs', { ...stub, jobId: job.id }, 'stub');
   assert.equal(made.statusCode, 201);
   const s = made.json();
-  assert.deepEqual(s, { ...stub, id: s.id, jobId: job.id, otherPayCents: 0, ytdGrossCents: null, state: null, transactionIds: [], createdAt: '2026-03-15T12:00:00.000Z' });
+  assert.deepEqual(s, { ...stub, id: s.id, jobId: job.id, otherPayCents: 0, ytdGrossCents: null, state: null, transactionIds: [], states: [], createdAt: '2026-03-15T12:00:00.000Z' });
   const withState = await send('POST', '/v1/pay-stubs', { ...stub, payDate: '2026-02-27', state: 'XA' });
   assert.equal(withState.json().state, 'XA', 'the state its income tax went to');
   assert.equal((await send('PATCH', `/v1/pay-stubs/${withState.json().id}`, { state: 'ca' })).json().field, 'state');

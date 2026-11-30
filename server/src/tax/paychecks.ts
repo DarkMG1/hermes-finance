@@ -5,8 +5,10 @@ import { addInterval } from '../recurring.ts';
 import { bracketTax } from './federal.ts';
 import type { FederalFigures } from './figures.ts';
 
+/** One state's line on a paycheck; wagesCents: that state's wages when the stub prints them (null: the whole gross). */
+export type PayLine = { state: string | null; withheldCents: number; wagesCents: number | null };
 export type Paycheck = {
-  date: string; grossCents: number; federalCents: number; stateCents: number; state: string | null; estimated: true;
+  date: string; grossCents: number; federalCents: number; states: PayLine[]; estimated: true;
   /** what was assumed to get this check (same text on every check it applies to) */
   assumption: string;
 };
@@ -25,6 +27,8 @@ export type PayContext = {
 
 const days = (from: string, to: string) => Math.round((Date.parse(to) - Date.parse(from)) / 86_400_000);
 const median = (xs: number[]) => xs.toSorted((a, b) => a - b)[Math.floor((xs.length - 1) / 2)]!;
+/** A stub's state lines; a stub saved before them has its single state as one. */
+export const stubLines = (s: PayStub): PayLine[] => (s.states?.length ? s.states : [{ state: s.state, withheldCents: s.stateCents, wagesCents: null }]);
 
 /** IRS percentage method (Pub 15-T, 2020+ W-4) on a year of wages: the W-4's steps, or a standard W-4 without one. */
 function w4Tax(job: JobDetail, annualCents: number, periods: number, f: FederalFigures): number {
@@ -71,16 +75,20 @@ export function futurePaychecks(job: JobDetail, stubs: PayStub[], year: number, 
   const gross = last ? median(onCycle.slice(-3).map((s) => s.grossCents)) : (job.baseCents !== null ? Math.round(job.baseCents / 26) : job.monthlyCents
     ?? (job.hourlyCents !== null && job.hoursPerWeek !== null ? Math.round(job.hourlyCents * job.hoursPerWeek * 2) : 0));
   const annual = gross * periods;
-  // a job with stubs keeps its stubs' state; a new job pays where the owner lives
-  const stateOf = (date: string) => (last ? last.state : ctx.stateOn(date));
+  // a job with stubs keeps its latest stub's state lines (each state's wages as the same share of gross); a new job pays where the owner lives
+  const linesOn = (date: string) => (last ? stubLines(last).map((l) => ({ state: l.state, wages: l.wagesCents === null || !last.grossCents ? null : l.wagesCents / last.grossCents }))
+    : [{ state: ctx.stateOn(date), wages: null }]);
 
   const recent = onCycle.filter((s) => s.grossCents > 0).slice(-3);
   const avg = (part: (s: PayStub) => number) => recent.reduce((a, s) => a + part(s) / s.grossCents, 0) / recent.length;
   const fedRate = recent.length ? avg((s) => s.federalCents)
     : annual ? w4Tax(job, Math.round(annual * (1 - (ctx.deferralShare ?? 0))), periods, ctx.figures) / annual : 0;
-  const stateRate = (code: string | null) => (recent.length ? avg((s) => s.stateCents) : code && annual ? (ctx.stateTax(code, annual) ?? 0) / annual : 0);
-  const check = (date: string, grossCents: number, fed: number, state: number, assumption: string): Paycheck =>
-    ({ date, grossCents, federalCents: Math.round(grossCents * fed), stateCents: Math.round(grossCents * state), state: stateOf(date), estimated: true, assumption });
+  const stateRate = (code: string | null) => (recent.length ? avg((s) => stubLines(s).find((l) => l.state === code)?.withheldCents ?? 0)
+    : code && annual ? (ctx.stateTax(code, annual) ?? 0) / annual : 0);
+  const check = (date: string, grossCents: number, fed: number, rate: (code: string | null) => number, assumption: string): Paycheck => ({
+    date, grossCents, federalCents: Math.round(grossCents * fed), estimated: true, assumption,
+    states: linesOn(date).map((l) => ({ state: l.state, withheldCents: Math.round(grossCents * rate(l.state)), wagesCents: l.wages === null ? null : Math.round(grossCents * l.wages) })),
+  });
 
   const notes = [`${name}: future paychecks ${last ? 'at the median gross of the last 3 stubs' : 'from the recorded pay'}, every ${monthly ? 'month' : semi ? 'half month' : `${gap} days`}${gaps.length ? '' : ' (assumed)'} through ${end}`];
   if (!recent.length) notes.push(`Estimated withholding: ${job.w4 ? 'from its W-4' : 'a standard W-4'} by the IRS percentage method${ctx.deferralShare ? ', after pre-tax 401(k)' : ''}`);
@@ -101,20 +109,18 @@ export function futurePaychecks(job: JobDetail, stubs: PayStub[], year: number, 
       if (semi && date <= anchor) continue;
       if (date > end || k > 1000) break;
       if (date < start) continue;
-      const code = stateOf(date);
-      if (!recent.length && code && ctx.stateTax(code, annual) === null) notes.push(`No ${code} figures: state withholding not estimated`);
-      out.push(check(date, gross, fedRate, stateRate(code), ''));
+      for (const { state: code } of linesOn(date)) if (!recent.length && code && ctx.stateTax(code, annual) === null) notes.push(`No ${code} figures: state withholding not estimated`);
+      out.push(check(date, gross, fedRate, stateRate, ''));
     }
   } else if (!last) {
-    out.push(check(end, 0, 0, 0, `${name}: no pay recorded, so no paychecks counted`));
+    out.push(check(end, 0, 0, () => 0, `${name}: no pay recorded, so no paychecks counted`));
   }
   const regular = [...new Set(notes)].join('; ');
   for (const c of out) c.assumption ||= regular;
 
   const supplemental = (date: string, cents: number | null, what: string) => {
     if (!cents || date <= today || date < start || date > end) return;
-    const code = stateOf(date);
-    out.push(check(date, cents, ctx.figures.supplementalRate, code ? ctx.stateSupplementalRate(code) ?? stateRate(code) : 0,
+    out.push(check(date, cents, ctx.figures.supplementalRate, (code) => (code ? ctx.stateSupplementalRate(code) ?? stateRate(code) : 0),
       `${name}: ${what}, withheld at the supplemental rate`));
   };
   if (job.startDate) {
@@ -129,7 +135,7 @@ export function futurePaychecks(job: JobDetail, stubs: PayStub[], year: number, 
   }
   for (const g of job.grants.filter((x) => x.kind === 'rsu')) {
     for (const v of vestEvents(g, today > `${year - 1}-12-31` ? today : `${year - 1}-12-31`, 1000)) {
-      if (v.valueCents === null && v.date <= end) out.push(check(v.date, 0, 0, 0, `${name}: an RSU vest on ${v.date} has no value recorded, so it isn't counted`));
+      if (v.valueCents === null && v.date <= end) out.push(check(v.date, 0, 0, () => 0, `${name}: an RSU vest on ${v.date} has no value recorded, so it isn't counted`));
       else supplemental(v.date, v.valueCents, "RSU vests valued at the grant's value");
     }
   }

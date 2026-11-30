@@ -167,6 +167,7 @@ export async function buildFixtures(): Promise<Record<string, string>> {
   stubRow.run('stub-1', 'job-1', '2026-03-13', '2026-02-28', '2026-03-13', 0, 300000);
   stubRow.run('stub-2', null, '2026-02-27', null, null, 2500, 302500);
   db.prepare("INSERT INTO pay_stub_deposits VALUES ('stub-1', 'txn-2')").run();
+  db.prepare("INSERT INTO pay_stub_states VALUES ('stub-1', 'XA', 10000, NULL), ('stub-1', 'XB', 5000, 300000)").run();
   db.prepare("INSERT INTO tax_forms VALUES ('form-1', 'job-1', 2025, 'w2', 'SYNTHETIC EMPLOYER', 6500000, 800000, 'XA', 270000, 7000000, 7000000, 'seed')").run();
   db.prepare(`INSERT INTO tax_returns VALUES ('return-1', 2025, 'federal', 'single', 6500000, 6520000, 6520000, 'standard', 1500000, 5020000, 650000, 0,
     800000, 150000, 20000, 0, 'seed', 'seed', 0, 5000, 15000)`).run();

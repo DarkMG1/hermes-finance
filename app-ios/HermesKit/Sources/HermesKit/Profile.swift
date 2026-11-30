@@ -73,9 +73,24 @@ public struct PayStubBody: Codable, Sendable, Equatable {
     public var otherPayCents: Int?
     public var netCents: Int?
     public var ytdGrossCents: Int?
-    /// the state its income tax went to
+    /// the first state line's code; stateCents is the lines' total
     public var state: String?
+    /// every state income tax line, first first; nil from a server before them
+    public var states: [StubStateLine]?
     public init() {}
+
+    /// The lines an edit starts from (a stub from before them has its single state as one). Setting them sets state and stateCents too;
+    /// one line with no state keeps the single fields alone, as a stub without a state was saved.
+    public var stateLines: [StubStateLine] {
+        get { states.flatMap { $0.isEmpty ? nil : $0 } ?? (state == nil && stateCents == nil ? [] : [StubStateLine(state: state, withheldCents: stateCents)]) }
+        set {
+            guard newValue != stateLines else { return }
+            let single = newValue.count == 1 && newValue[0].state == nil
+            states = single ? nil : newValue
+            state = newValue.first?.state
+            stateCents = single ? newValue[0].withheldCents : newValue.reduce(0) { $0 + ($1.withheldCents ?? 0) }
+        }
+    }
 
     /// What net would need to change by for the stub to balance (the server allows a cent either way); nil until gross and net are set.
     public var imbalanceCents: Int? {
@@ -91,6 +106,18 @@ public struct PayStubBody: Codable, Sendable, Equatable {
         }
         if let ytd = ytdGrossCents, let gross = grossCents, ytd < gross { return "Gross year to date is less than gross pay" }
         return nil
+    }
+}
+
+/// One state income tax line on a pay stub: this period's withholding and, when printed, that state's taxable wages.
+public struct StubStateLine: Codable, Sendable, Equatable {
+    public var state: String?
+    public var withheldCents: Int?
+    public var wagesCents: Int?
+    public init(state: String? = nil, withheldCents: Int? = nil, wagesCents: Int? = nil) {
+        self.state = state
+        self.withheldCents = withheldCents
+        self.wagesCents = wagesCents
     }
 }
 

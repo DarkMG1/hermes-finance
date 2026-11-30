@@ -438,10 +438,12 @@ private struct PayStubSection: View {
     var body: some View {
         Section("Pay stub") {
             if let stub {
-                let lines = [("Gross pay", stub.grossCents), ("Federal tax", stub.federalCents.map { -$0 }), ("State tax", stub.stateCents.map { -$0 }),
+                let states = stub.fields.stateLines.map { ("\($0.state ?? "State") tax", $0.withheldCents.map { -$0 }) }
+                let lines = [("Gross pay", stub.grossCents), ("Federal tax", stub.federalCents.map { -$0 })] + states + [
                              ("Social Security", stub.socialSecurityCents.map { -$0 }), ("Medicare", stub.medicareCents.map { -$0 }),
                              ("Retirement", stub.retirementCents.map { -$0 }), ("Other deductions", stub.otherDeductionsCents.map { -$0 }),
-                             ("Other pay", stub.otherPayCents), ("Net pay", stub.netCents)]
+                             ("Other pay", stub.otherPayCents), ("Net pay", stub.netCents),
+                ]
                 ForEach(lines, id: \.0) { line in
                     LabeledContent(line.0) { MoneyText(cents: line.1 ?? 0, colored: false) }
                 }

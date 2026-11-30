@@ -7,7 +7,7 @@ import { computeFederal } from './federal.ts';
 import { federalFigures, stateFigures } from './figures.ts';
 import { getScenario, getTaxInputs } from './inputs.ts';
 import { buildLots, planSales, SHELTERED, type Sale } from './lots.ts';
-import { futurePaychecks, type Paycheck } from './paychecks.ts';
+import { futurePaychecks, stubLines, type Paycheck } from './paychecks.ts';
 import { computeState, type Residency, type StateInput } from './state.ts';
 import type { ReturnResult, TaxProjection, WhatIf } from './types.ts';
 
@@ -79,7 +79,7 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
     return models.get(code)!;
   };
   const stateInput = (code: string, items: StateInput['incomeByPeriod'], withheldCents: number, otherStateTaxCents: number): StateInput =>
-    ({ code, residency, incomeByPeriod: items, totalIncomeCents: sum(items, (i) => i.wagesCents + i.investmentCents), claimable, withheldCents, otherStateTaxCents });
+    ({ code, residency, incomeByPeriod: items, totalIncomeCents: sum(items.filter((i) => !i.extra), (i) => i.wagesCents + i.investmentCents), claimable, withheldCents, otherStateTaxCents });
 
   // Owner inputs: blank is 0, said so
   const inputs = getTaxInputs(db, year);
@@ -102,7 +102,8 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
     const last = mine.at(-1);
     const gap = (last?.ytdGrossCents ?? 0) - sum(mine, (s) => s.grossCents);
     if (!last || gap <= 0) continue;
-    earlier.push({ date: mine[0]!.payDate, grossCents: gap, federalCents: 0, stateCents: 0, state: last.state, earlier: true,
+    earlier.push({ date: mine[0]!.payDate, grossCents: gap, federalCents: 0, earlier: true,
+      states: stubLines(last).map((l) => ({ state: l.state, withheldCents: 0, wagesCents: l.wagesCents === null || !last.grossCents ? null : Math.round(l.wagesCents * gap / last.grossCents) })),
       assumption: `${j.employer}: ${usd(gap)} earlier pay not in Hermes (from the stub's year-to-date); its withholding isn't counted` });
   }
   for (const e of earlier) note(e.assumption);
@@ -122,10 +123,10 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
   if (k401) projected = paychecks(k401 / gross);
   for (const p of projected) note(p.assumption);
   if (!future && jobs.some((j) => j.bonusTargetPct)) note('Bonuses not paid yet this year are not projected');
-  const pay = [...assigned.map((s) => ({ ...s, date: s.payDate })), ...earlier, ...projected].map((p) => {
-    if (p.state || p.grossCents === 0) return p;
+  const pay = [...assigned.map((s) => ({ ...s, date: s.payDate, states: stubLines(s) })), ...earlier, ...projected].map((p) => {
+    if (p.states.every((l) => l.state) || p.grossCents === 0) return p;
     note(home ? `Pay stub state not recorded; counted as ${home}` : 'Pay with no state recorded and no home state: its state tax is not counted');
-    return { ...p, state: home };
+    return { ...p, states: p.states.map((l) => ({ ...l, state: l.state ?? home })) };
   });
   if (!gross) note(`No pay stubs or jobs paying in ${year}: no wages counted`);
   else note('Other pre-tax deductions (health insurance, HSA) are not taken off wages');
@@ -222,8 +223,25 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
     .map((g) => ({ wagesCents: 0, investmentCents: g.cents, sourceState: null, date: g.date }));
   // each check's share rounded on the running total, so the wages add up to the adjusted gross to the cent
   let paid = 0;
+  const resident = (code: string | null, date: string) => residency.some((r) => r.code === code && r.from <= date && date <= r.to);
+  const payItems = (p: (typeof pay)[number]): StateInput['incomeByPeriod'] => {
+    const wagesCents = -Math.round(paid * share) + Math.round((paid += p.grossCents) * share);
+    const of = (cents: number) => (p.grossCents ? Math.round(cents * wagesCents / p.grossCents) : 0);
+    const [first, ...rest] = p.states;
+    const item = (cents: number, sourceState: string | null) => ({ wagesCents: cents, investmentCents: 0, sourceState, date: p.date });
+    // the first line's state taxes its printed wages (else all of them), the rest of the pay only where lived; each further line taxes its own
+    // printed wages, else all of them (a resident state's line taxes all wages)
+    const own = first?.wagesCents != null && first.wagesCents < p.grossCents ? of(first.wagesCents) : wagesCents;
+    for (const l of rest) {
+      if (first?.state && !resident(first.state, p.date) && !resident(l.state, p.date) && l.wagesCents === null) {
+        note(`${first.state} and ${l.state} both tax the same pay (no ${l.state} wages on the stub); no credit between two nonresident returns is counted`);
+      }
+    }
+    return [item(own, first?.state ?? null), ...(own === wagesCents ? [] : [item(wagesCents - own, null)]),
+      ...rest.map((l) => ({ ...item(of(l.wagesCents ?? p.grossCents), l.state), extra: true as const }))];
+  };
   const items: StateInput['incomeByPeriod'] = [
-    ...pay.map((p) => ({ wagesCents: -Math.round(paid * share) + Math.round((paid += p.grossCents) * share), investmentCents: 0, sourceState: p.state, date: p.date })),
+    ...pay.flatMap(payItems),
     ...cash.filter((d) => !longDist.includes(d)).map((d) => ({ wagesCents: 0, investmentCents: d.cents, sourceState: null, date: d.date })),
     ...gains,
   ];
@@ -240,12 +258,12 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
     adjust -= part;
     g.investmentCents += part;
   }
-  const codes = [...new Set([...residency.map((p) => p.code), ...pay.map((p) => p.state).filter((c): c is string => !!c).sort()])];
+  const codes = [...new Set([...residency.map((p) => p.code), ...pay.flatMap((p) => p.states.map((l) => l.state)).filter((c): c is string => !!c).sort()])];
   if (adjustments && codes.length) note('State follows the federal adjustments (401(k), student loan interest)');
   if (scholarshipsCents > tuitionCents && codes.length) note('Taxable scholarships not included in state income');
-  const projectedIn = (code: string) => pay.some((p) => 'estimated' in p && p.state === code && p.grossCents);
+  const projectedIn = (code: string) => pay.some((p) => 'estimated' in p && p.grossCents && p.states.some((l) => l.state === code));
   const state = (code: string, other: number) =>
-    computeState({ ...stateInput(code, items, sum(pay.filter((p) => p.state === code), (p) => p.stateCents), other),
+    computeState({ ...stateInput(code, items, sum(pay, (p) => sum(p.states.filter((l) => l.state === code), (l) => l.withheldCents)), other),
       withheldSource: projectedIn(code) ? 'pay stubs and projected paychecks' : 'pay stubs',
       withheldAssumption: projectedIn(code) ? 'Includes withholding on projected paychecks (estimated)' : undefined },
     modelOf(code)?.model ?? null);
@@ -253,7 +271,7 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
   const first = new Map(codes.map((c) => [c, state(c, 0)]));
   const states = codes.map((code) => {
     const other = sum(codes.filter((c) => c !== code), (c) => {
-      const doubled = sum(items.filter((i) => i.sourceState === c && residency.some((p) => p.code === code && p.from <= i.date && i.date <= p.to)),
+      const doubled = sum(items.filter((i) => i.sourceState === c && resident(code, i.date)),
         (i) => i.wagesCents + i.investmentCents);
       const taxed = first.get(c)!.lines.find((l) => l.key === 'stateIncome')?.cents ?? 0;
       return doubled > 0 && taxed > 0 ? Math.round(first.get(c)!.taxCents * doubled / taxed) : 0;

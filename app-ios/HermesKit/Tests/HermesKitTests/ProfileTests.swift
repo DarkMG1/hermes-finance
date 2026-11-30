@@ -330,3 +330,17 @@ import Testing
     #expect(String(data: transport.requests[0].body ?? Data(), encoding: .utf8) == #"{"payDate":"2026-03-13"}"#)
     #expect(transport.requests.map(\.method) == ["POST", "DELETE"])
 }
+
+@Test func aStubListsItsStateLinesAndAnOlderServerStubReadsAsOne() throws {
+    let stub = try decode(JobDetail.self, "job").stubs[0].fields
+    #expect(stub.stateLines == [StubStateLine(state: "XA", withheldCents: 10000), StubStateLine(state: "XB", withheldCents: 5000, wagesCents: 300000)])
+    var json = try #require((JSONSerialization.jsonObject(with: fixture("job")) as? [String: Any])?["stubs"] as? [[String: Any]])[0]
+    json.removeValue(forKey: "states")
+    var old = try JSONDecoder().decode(PayStub.self, from: JSONSerialization.data(withJSONObject: json)).fields
+    #expect(old.states == nil && old.stateLines == [StubStateLine(state: "XA", withheldCents: 15000)])
+    let unchanged = old
+    old.stateLines = old.stateLines
+    #expect(old == unchanged, "an edit that keeps the line sends nothing new to an older server")
+    old.stateLines = [StubStateLine(state: "XA", withheldCents: 9000), StubStateLine(state: "XB", withheldCents: 1000, wagesCents: 50000)]
+    #expect(old.state == "XA" && old.stateCents == 10000 && old.states?.count == 2)
+}

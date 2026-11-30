@@ -515,14 +515,19 @@ export const PatchGrantBody = GrantFields.partial().extend({ cliffMonths: GrantF
 export type PatchGrantBody = z.infer<typeof PatchGrantBody>;
 export const VestEvent = z.object({ date: DateStr, shares: z.number().nullable(), valueCents: Cents.nullable(), grantId: Id });
 export type VestEvent = z.infer<typeof VestEvent>;
+/** One state income tax line on a pay stub: this period's withholding and, when the stub prints it, that state's taxable wages. */
+export const StubState = z.object({ state: StateCode, withheldCents: Money, wagesCents: Money.nullable().default(null) });
+export type StubState = z.infer<typeof StubState>;
 const PayStubFields = z.object({
   jobId: Id.nullable(), payDate: DateInput, periodStart: DateInput.nullable(), periodEnd: DateInput.nullable(),
   grossCents: Money, federalCents: Money, stateCents: Money, socialSecurityCents: Money, medicareCents: Money, retirementCents: Money,
   otherDeductionsCents: Money,
   /** after-tax additions (reimbursements, stipends) */
   otherPayCents: Money, netCents: Money, ytdGrossCents: Money.nullable(),
-  /** the state its income tax went to */
+  /** the first state line's code; stateCents is the lines' total (older apps read these two alone) */
   state: StateCode.nullable(),
+  /** every state line, first first; a write that leaves it out (or empty) saves one line from state and stateCents */
+  states: z.array(StubState).max(10).nullish(),
 });
 /** transactionIds: the linked deposits Plaid still has, oldest first (a paycheck split across accounts has several). */
 export const PayStub = PayStubFields.extend({ id: Id, transactionIds: z.array(Id), createdAt: z.string() });
@@ -535,6 +540,8 @@ export const stubNet = (s: Partial<Record<(typeof STUB_PARTS)[number], number | 
 export const PayStubBody = PayStubFields.partial().required({ payDate: true, grossCents: true, netCents: true }).extend(DocRef).strict()
   .refine((s) => Math.abs(stubNet(s) - s.netCents) <= 1, { message: 'gross minus deductions plus other pay must equal net', path: ['netCents'] })
   .refine((s) => s.ytdGrossCents == null || s.ytdGrossCents >= s.grossCents, { message: 'must be at least grossCents', path: ['ytdGrossCents'] })
+  .refine((s) => !s.states?.length || s.states.reduce((n, l) => n + l.withheldCents, 0) === (s.stateCents ?? 0), { message: 'must equal the state lines\' total', path: ['stateCents'] })
+  .refine((s) => new Set(s.states?.map((l) => l.state)).size === (s.states?.length ?? 0), { message: 'a state is listed twice', path: ['states'] })
   .refine((s) => !s.periodStart || !s.periodEnd || s.periodStart <= s.periodEnd, { message: 'must be on or after periodStart', path: ['periodEnd'] });
 export type PayStubBody = z.infer<typeof PayStubBody>;
 /** a cleared deduction line (null) is 0, as when a create leaves it out */

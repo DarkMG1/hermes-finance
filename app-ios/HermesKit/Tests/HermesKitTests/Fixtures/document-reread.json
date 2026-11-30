@@ -15,6 +15,7 @@
     "netCents": 370000,
     "ytdGrossCents": null,
     "state": null,
+    "states": null,
     "employer": "SYNTHETIC EMPLOYER"
   },
   "uncertain": [
@@ -37,6 +38,7 @@
         "netCents": 370000,
         "ytdGrossCents": null,
         "state": null,
+        "states": null,
         "employer": "SYNTHETIC EMPLOYER"
       },
       "uncertain": [
@@ -61,6 +63,7 @@
         "netCents": 360000,
         "ytdGrossCents": null,
         "state": null,
+        "states": null,
         "employer": "SYNTHETIC EMPLOYER"
       },
       "uncertain": [],

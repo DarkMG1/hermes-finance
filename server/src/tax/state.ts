@@ -6,8 +6,10 @@ import type { Line, ReturnResult } from './types.ts';
 export type Residency = { code: string; from: string; to: string }[];
 export type StateInput = {
   code: string; residency: Residency;
-  /** Income items by date received; `sourceState` is where it was earned (null: no particular state). */
-  incomeByPeriod: { wagesCents: number; investmentCents: number; sourceState: string | null; date: string }[];
+  /** Income items by date received; `sourceState` is where it was earned (null: no particular state). An `extra` item is pay another item
+   *  already counts, also taxed by the state on a further line of its pay stub: it counts only toward that state's share (or, while resident
+   *  elsewhere, toward that state's credit), never toward the total. */
+  incomeByPeriod: { wagesCents: number; investmentCents: number; sourceState: string | null; date: string; extra?: true }[];
   totalIncomeCents: number; claimable: boolean; withheldCents: number; otherStateTaxCents: number;
   /** Where the withholding came from and what was assumed to get it (default: pay stubs, nothing assumed). */
   withheldSource?: string; withheldAssumption?: string;
@@ -31,6 +33,11 @@ export function computeState(input: StateInput, model: StateModel | null): Retur
   for (const i of input.incomeByPeriod) {
     const resident = input.residency.some((p) => p.code === code && p.from <= i.date && i.date <= p.to);
     const amount = i.wagesCents + i.investmentCents;
+    if (i.extra) {
+      if (!resident && i.sourceState === code) taxed += amount;
+      if (resident && i.sourceState !== code) doubled += amount;
+      continue;
+    }
     if (resident || i.sourceState === code) taxed += amount;
     if (resident && i.sourceState && i.sourceState !== code) doubled += amount;
   }

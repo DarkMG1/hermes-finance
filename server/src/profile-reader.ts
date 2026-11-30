@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ProfileDrafts, ProfileUncertain, type ProfileKind, type ProfileReadResult } from '@hermes/shared';
+import { ProfileDrafts, ProfileUncertain, type ProfileKind, type ProfileReadResult, type StubState } from '@hermes/shared';
 import type { Deps } from './deps.ts';
 import { ApiError } from './errors.ts';
 import { ReaderError } from './receipt-reader.ts';
@@ -64,7 +64,9 @@ const KINDS: Record<ProfileKind, [label: string, hints: string]> = {
   pay_stub: ['pay stub', 'The pages may hold several pay stubs: put each in stubs, in page order, once each (a stub over two pages is one entry). '
     + 'Amounts are for that stub\'s pay period; ytdGrossCents is the year-to-date gross. otherDeductionsCents: the sum of every deduction and tax '
     + 'without its own field (local tax, disability, insurance, HSA and the rest). otherPayCents: after-tax additions such as reimbursements. '
-    + 'Gross minus all deductions plus otherPayCents must equal netCents. state: the 2-letter code of the state whose income tax was withheld. employer: the employer name.'],
+    + 'Gross minus all deductions plus otherPayCents must equal netCents. states: every state income tax line on the stub, '
+    + 'each with its 2-letter state code, withheldCents for this pay period (not year to date) and wagesCents: that state\'s taxable wages for this period when '
+    + 'the stub prints them, else null. stateCents: the lines\' total; state: the first line\'s code. employer: the employer name.'],
   w4: ['W-4 form', "signedOn: the date signed. filingStatus: step 1(c), 'single' for single or married filing separately. multipleJobs: true when step 2(c) is checked. "
     + 'dependentsCents: the step 3 total. otherIncomeCents, deductionsCents, extraWithholdingCents: steps 4(a), 4(b) and 4(c). exempt: true when Exempt is written below step 4(c). '
     + 'employer: the employer name in the employers only section, if filled in.'],
@@ -108,7 +110,9 @@ Never return SSNs, ITINs, EINs or account numbers. List field names you are unsu
       const parsed = schema.safeParse(call?.input);
       if (!parsed.success) throw new ReaderError('INVALID_OUTPUT');
       if (kind === 'pay_stub') {
-        const stubs = (parsed.data as { stubs: ({ uncertain: string[] } & Record<string, unknown>)[] }).stubs.map(({ uncertain, ...draft }) => ({ draft, uncertain, saved: false }));
+        const stubs = (parsed.data as { stubs: ({ uncertain: string[]; states: StubState[] | null } & Record<string, unknown>)[] }).stubs.map(({ uncertain, ...draft }) =>
+          // the lines decide the single fields, so the stub balances on what was read per state
+          ({ draft: draft.states?.length ? { ...draft, stateCents: draft.states.reduce((n, l) => n + l.withheldCents, 0), state: draft.states[0]!.state } : draft, uncertain, saved: false }));
         if (!stubs.length) throw new ReaderError('INVALID_OUTPUT');
         return { kind, draft: stubs[0]!.draft, uncertain: stubs[0]!.uncertain, stubs, model } as ProfileReadOutput;
       }
