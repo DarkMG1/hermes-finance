@@ -668,6 +668,8 @@ export type TaxAdvice = z.infer<typeof TaxAdvice>;
 export const TaxProjection = z.object({
   /** complete false: a state return has no figures, so its tax is left out of combinedBalanceCents */
   year: z.number().int(), openYears: z.array(z.number().int()), asOf: DateStr, complete: z.boolean(), combinedBalanceCents: Cents, returns: z.array(TaxReturnResult), assumptions: z.array(z.string()),
+  /** the assumptions again, each marked when the owner can clear it by entering something */
+  notes: z.array(z.object({ text: z.string(), needsInput: z.boolean() })).optional(),
   figures: z.object({ federalYear: z.number().int(), fallback: z.boolean() }), waysToSave: z.array(TaxAdvice), headsUp: z.array(TaxAdvice),
 });
 export type TaxProjection = z.infer<typeof TaxProjection>;

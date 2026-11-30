@@ -583,3 +583,14 @@ test('a job worked in another state with no stubs yet: its pay is projected ther
   assert.deepEqual([line(ret(p, 'XB'), 'stateIncome'), line(ret(p, 'XA'), 'stateIncome')], [wages, wages]);
   assert.ok(ret(p, 'XB').withheldCents > 0 && line(ret(p, 'XA'), 'otherStateCredit')! > 0);
 });
+
+test('each assumption says whether an entry would clear it; the plain list carries the same text for older apps', async () => {
+  const { deps, send } = await setup();
+  await send('PUT', '/v1/profile', { filingStatus: null });
+  await currentJob(send, null);
+  const p = project(deps, 2026, TODAY);
+  assert.deepEqual(p.assumptions, p.notes.map((n) => n.text));
+  const needs = (text: string) => p.notes.find((n) => n.text === text)?.needsInput;
+  assert.deepEqual([needs('No filing status in the profile: single assumed'), needs('No tuition entered: education credit not counted'),
+    needs('Pay stub state not recorded; counted as XA'), needs('Bank interest not included')], [true, true, true, false]);
+});

@@ -229,6 +229,76 @@
     "Safe harbor uses the 2026 projected tax until its return is filed",
     "2026 XB figures used for 2027 until published"
   ],
+  "notes": [
+    {
+      "text": "Student and dependent status: assumes the same as this year",
+      "needsInput": false
+    },
+    {
+      "text": "Scenario: moving to XB on 2027-07-01",
+      "needsInput": false
+    },
+    {
+      "text": "2027 IRA limit: 2026 amounts used until published",
+      "needsInput": false
+    },
+    {
+      "text": "2027 Roth income limits: 2026 amounts used until published",
+      "needsInput": false
+    },
+    {
+      "text": "2027 401(k) limit: 2026 amounts used until published",
+      "needsInput": false
+    },
+    {
+      "text": "2026 XA figures used for 2027 until published",
+      "needsInput": false
+    },
+    {
+      "text": "No 401(k) contributions entered for 2027",
+      "needsInput": true
+    },
+    {
+      "text": "SYNTHETIC EMPLOYER: future paychecks at the median gross of the last 3 stubs, every 14 days through 2027-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions)",
+      "needsInput": false
+    },
+    {
+      "text": "SYNTHETIC EMPLOYER: bonus from the scenario paid in December, withheld at the supplemental rate",
+      "needsInput": false
+    },
+    {
+      "text": "Other pre-tax deductions (health insurance, HSA) are not taken off wages",
+      "needsInput": false
+    },
+    {
+      "text": "No tuition entered: education credit not counted",
+      "needsInput": true
+    },
+    {
+      "text": "No scholarships entered",
+      "needsInput": true
+    },
+    {
+      "text": "No student loan interest entered",
+      "needsInput": true
+    },
+    {
+      "text": "Next year's dividends = this year's so far ($0.00 through 2026-03-15)",
+      "needsInput": false
+    },
+    {
+      "text": "Bank interest not included",
+      "needsInput": false
+    },
+    {
+      "text": "Safe harbor uses the 2026 projected tax until its return is filed",
+      "needsInput": false
+    },
+    {
+      "text": "2026 XB figures used for 2027 until published",
+      "needsInput": false
+    }
+  ],
   "figures": {
     "federalYear": 2027,
     "fallback": false

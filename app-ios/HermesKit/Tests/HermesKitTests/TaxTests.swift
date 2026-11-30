@@ -118,6 +118,16 @@ private func json(_ data: Data?) throws -> [String: JSONValue] { try JSONDecoder
     #expect(old.returns[0].safeHarborCents == nil && old.returns[0].unusedCarryover == nil)
 }
 
+@Test func notesMarkWhatNeedsInputAndAnOlderServersAreAllInformational() throws {
+    let projection = try decode(TaxProjection.self, "tax-projection")
+    #expect(projection.notes.map(\.text) == projection.assumptions)
+    #expect(projection.notes.contains { $0.needsInput } && projection.notes.contains { !$0.needsInput })
+    var json = try #require(JSONSerialization.jsonObject(with: fixture("tax-projection")) as? [String: Any])
+    json.removeValue(forKey: "notes")
+    let old = try JSONDecoder().decode(TaxProjection.self, from: JSONSerialization.data(withJSONObject: json))
+    #expect(old.notes.map(\.text) == projection.assumptions && old.notes.allSatisfy { !$0.needsInput })
+}
+
 @Test func olderServerTaxV23FieldsDecode() throws {
     var json = try #require(JSONSerialization.jsonObject(with: fixture("tax-projection")) as? [String: Any])
     json.removeValue(forKey: "complete")

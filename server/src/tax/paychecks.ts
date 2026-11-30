@@ -9,8 +9,8 @@ import type { FederalFigures } from './figures.ts';
 export type PayLine = { state: string | null; withheldCents: number; wagesCents: number | null };
 export type Paycheck = {
   date: string; grossCents: number; federalCents: number; states: PayLine[]; estimated: true;
-  /** what was assumed to get this check (same text on every check it applies to) */
-  assumption: string;
+  /** what was assumed to get this check (same text on every check it applies to); needsInput: an entry the owner is missing */
+  assumption: string; needsInput: boolean;
 };
 export type PayContext = {
   figures: FederalFigures;
@@ -86,8 +86,8 @@ export function futurePaychecks(job: JobDetail, stubs: PayStub[], year: number, 
     : annual ? w4Tax(job, Math.round(annual * (1 - (ctx.deferralShare ?? 0))), periods, ctx.figures) / annual : 0;
   const stateRate = (code: string | null) => (recent.length ? avg((s) => stubLines(s).find((l) => l.state === code)?.withheldCents ?? 0)
     : code && annual ? (ctx.stateTax(code, annual) ?? 0) / annual : 0);
-  const check = (date: string, grossCents: number, fed: number, rate: (code: string | null) => number, assumption: string): Paycheck => ({
-    date, grossCents, federalCents: Math.round(grossCents * fed), estimated: true, assumption,
+  const check = (date: string, grossCents: number, fed: number, rate: (code: string | null) => number, assumption: string, needsInput = false): Paycheck => ({
+    date, grossCents, federalCents: Math.round(grossCents * fed), estimated: true, assumption, needsInput,
     states: linesOn(date).map((l) => ({ state: l.state, withheldCents: Math.round(grossCents * rate(l.state)), wagesCents: l.wages === null ? null : Math.round(grossCents * l.wages) })),
   });
 
@@ -114,10 +114,10 @@ export function futurePaychecks(job: JobDetail, stubs: PayStub[], year: number, 
       out.push(check(date, gross, fedRate, stateRate, ''));
     }
   } else if (!last) {
-    out.push(check(end, 0, 0, () => 0, `${name}: no pay recorded, so no paychecks counted`));
+    out.push(check(end, 0, 0, () => 0, `${name}: no pay recorded, so no paychecks counted`, true));
   }
   const regular = [...new Set(notes)].join('; ');
-  for (const c of out) c.assumption ||= regular;
+  for (const c of out) if (!c.assumption) Object.assign(c, { assumption: regular, needsInput: !last && !job.startDate });
 
   const supplemental = (date: string, cents: number | null, what: string) => {
     if (!cents || date <= today || date < start || date > end) return;
@@ -136,7 +136,7 @@ export function futurePaychecks(job: JobDetail, stubs: PayStub[], year: number, 
   }
   for (const g of job.grants.filter((x) => x.kind === 'rsu')) {
     for (const v of vestEvents(g, today > `${year - 1}-12-31` ? today : `${year - 1}-12-31`, 1000)) {
-      if (v.valueCents === null && v.date <= end) out.push(check(v.date, 0, 0, () => 0, `${name}: an RSU vest on ${v.date} has no value recorded, so it isn't counted`));
+      if (v.valueCents === null && v.date <= end) out.push(check(v.date, 0, 0, () => 0, `${name}: an RSU vest on ${v.date} has no value recorded, so it isn't counted`, true));
       else supplemental(v.date, v.valueCents, "RSU vests valued at the grant's value");
     }
   }

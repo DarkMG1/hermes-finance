@@ -9,7 +9,7 @@ import { getScenario, getTaxInputs } from './inputs.ts';
 import { buildLots, planSales, SHELTERED, type Sale } from './lots.ts';
 import { futurePaychecks, stubLines, type Paycheck } from './paychecks.ts';
 import { computeState, type Residency, type StateInput } from './state.ts';
-import type { ReturnResult, TaxProjection, WhatIf } from './types.ts';
+import type { ReturnResult, TaxNote, TaxProjection, WhatIf } from './types.ts';
 
 export type { TaxProjection, WhatIf };
 
@@ -32,8 +32,10 @@ const METHOD = { fifo: 'FIFO', hifo: 'highest cost first', specific: 'specific l
 /** Advice is computed only for the plain projection (no change), and never inside its own what-ifs; `harvest: false` skips the sale what-ifs. */
 function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, opts: Options = {}) {
   const { db } = deps;
-  const notes: string[] = [];
-  const note = (s: string) => { if (!notes.includes(s)) notes.push(s); };
+  // needsInput: the owner can clear it by entering something
+  const notes: TaxNote[] = [];
+  const note = (text: string, needsInput = false) => { if (!notes.some((n) => n.text === text)) notes.push({ text, needsInput }); };
+  const ask = (text: string) => note(text, true);
   const thisYear = Number(today.slice(0, 4));
   const future = year > thisYear;
   const start = `${year}-01-01`, end = `${year}-12-31`;
@@ -42,9 +44,9 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
   const profile = getProfile(db);
   const home = profile.state;
   const filingStatus = profile.filingStatus ?? 'single';
-  if (!profile.filingStatus) note('No filing status in the profile: single assumed');
-  if (profile.claimedAsDependent === null) note('Dependent status not set: assumes no one can claim you');
-  if (profile.fullTimeStudent === null) note('Student status not set: assumes not a full-time student');
+  if (!profile.filingStatus) ask('No filing status in the profile: single assumed');
+  if (profile.claimedAsDependent === null) ask('Dependent status not set: assumes no one can claim you');
+  if (profile.fullTimeStudent === null) ask('Student status not set: assumes not a full-time student');
   if (future) note('Student and dependent status: assumes the same as this year');
   const claimable = profile.claimedAsDependent ?? false;
   const stored = getScenario(db, year);
@@ -57,7 +59,7 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
     ...(move ? [{ code: move.to, from: move.date, to: end }] : []),
   ];
   if (move) note(`Scenario: moving to ${move.to} on ${move.date}`);
-  if (!home) note(move ? 'No home state in the profile: no resident state return before the move'
+  if (!home) ask(move ? 'No home state in the profile: no resident state return before the move'
     : 'No home state in the profile: no resident state return; pay is taxed only where it was earned');
   const others = (o: object) => Object.entries(o).some(([k, v]) => k !== 'moveDate' && k !== 'moveTo' && k !== 'year' && k !== 'updatedAt' && v !== null && v !== undefined);
   if (!future && (others(stored) || (change.scenario && others(change.scenario)))) {
@@ -83,7 +85,7 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
 
   // Owner inputs: blank is 0, said so
   const inputs = getTaxInputs(db, year);
-  const blank = (v: number | null, msg: string) => { if (v === null) note(msg); return v ?? 0; };
+  const blank = (v: number | null, msg: string) => { if (v === null) ask(msg); return v ?? 0; };
 
   // Pay: stubs so far (with any earlier pay their year-to-date shows), then the future paychecks of current and accepted jobs (and any job paid
   // this year); the scenario's bonus and relocation go to the job starting latest
@@ -95,14 +97,14 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
   const scenarioJob = jobs.filter((j) => j.status !== 'declined' && j.status !== 'past').sort((a, b) => (b.startDate ?? '').localeCompare(a.startDate ?? ''))[0];
   const stubs = payStubs(db, { from: start, to: end }).stubs;
   const assigned = stubs.filter((s) => s.jobId !== null);
-  if (stubs.length > assigned.length) note(`${plural(stubs.length - assigned.length, 'pay stub')} not assigned to a job: not counted`);
+  if (stubs.length > assigned.length) ask(`${plural(stubs.length - assigned.length, 'pay stub')} not assigned to a job: not counted`);
   const earlier: (Omit<Paycheck, 'estimated'> & { earlier: true })[] = [];
   for (const j of jobs) {
     const mine = assigned.filter((s) => s.jobId === j.id).sort((a, b) => a.payDate.localeCompare(b.payDate));
     const last = mine.at(-1);
     const gap = (last?.ytdGrossCents ?? 0) - sum(mine, (s) => s.grossCents);
     if (!last || gap <= 0) continue;
-    earlier.push({ date: mine[0]!.payDate, grossCents: gap, federalCents: 0, earlier: true,
+    earlier.push({ date: mine[0]!.payDate, grossCents: gap, federalCents: 0, earlier: true, needsInput: false,
       states: stubLines(last).map((l) => ({ state: l.state, withheldCents: 0, wagesCents: l.wagesCents === null || !last.grossCents ? null : Math.round(l.wagesCents * gap / last.grossCents) })),
       assumption: `${j.employer}: ${usd(gap)} earlier pay not in Hermes (from the stub's year-to-date); its withholding isn't counted` });
   }
@@ -121,14 +123,14 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
   const k401 = Math.min(gross, blank(future ? scenario!.k401Cents : inputs.k401Cents, `No 401(k) contributions entered for ${year}`));
   // pre-tax 401(k) lowers the wages a W-4 withholds on
   if (k401) projected = paychecks(k401 / gross);
-  for (const p of projected) note(p.assumption);
+  for (const p of projected) note(p.assumption, p.needsInput);
   if (!future && jobs.some((j) => j.bonusTargetPct)) note('Bonuses not paid yet this year are not projected');
   const pay = [...assigned.map((s) => ({ ...s, date: s.payDate, states: stubLines(s) })), ...earlier, ...projected].map((p) => {
     if (p.states.every((l) => l.state) || p.grossCents === 0) return p;
-    note(home ? `Pay stub state not recorded; counted as ${home}` : 'Pay with no state recorded and no home state: its state tax is not counted');
+    ask(home ? `Pay stub state not recorded; counted as ${home}` : 'Pay with no state recorded and no home state: its state tax is not counted');
     return { ...p, states: p.states.map((l) => ({ ...l, state: l.state ?? home })) };
   });
-  if (!gross) note(`No pay stubs or jobs paying in ${year}: no wages counted`);
+  if (!gross) ask(`No pay stubs or jobs paying in ${year}: no wages counted`);
   else note('Other pre-tax deductions (health insurance, HSA) are not taken off wages');
 
   const tuitionCents = blank(inputs.tuitionCents, 'No tuition entered: education credit not counted');
@@ -156,7 +158,7 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
   note('Bank interest not included');
 
   const lots = buildLots(db, today);
-  for (const m of lots.mismatched) note(`${m.ticker ?? m.securityId}: the trade history adds up to more shares than are held, so its lots are unverified`);
+  for (const m of lots.mismatched) ask(`${m.ticker ?? m.securityId}: the trade history adds up to more shares than are held, so its lots are unverified`);
   const planned = change.sell?.length
     ? year < thisYear ? { sales: [], blocked: `${year} is over: a sale now counts in ${thisYear}`, washedBySold: false } : planSales(db, lots, change.sell, future ? start : today)
     : { sales: [], blocked: null, washedBySold: false };
@@ -172,7 +174,7 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
   }
   const sales = [...lots.sales.filter((s) => s.date >= start && s.date <= end), ...planned.sales];
   const unknown = sales.filter((s) => s.taxable && s.term === 'unknown').length;
-  if (unknown) note(`${plural(unknown, 'sale')} of shares bought before the trade history: cost unknown — enter their cost on the Tax screen`);
+  if (unknown) ask(`${plural(unknown, 'sale')} of shares bought before the trade history: cost unknown — enter their cost on the Tax screen`);
 
   // last year: its return, else its projection while it hasn't happened yet (carryover, and the safe harbor's prior-year tax)
   const prior = getReturn(db, year - 1, 'federal');
@@ -182,11 +184,11 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
     carryover = { shortCents: prior.capitalLossCarryoverShortCents ?? 0, longCents: prior.capitalLossCarryoverLongCents ?? 0 };
   } else if (prior?.capitalLossCarryoverCents) {
     carryover = { shortCents: 0, longCents: prior.capitalLossCarryoverCents };
-    note('Prior-year carryover total treated as long-term');
+    ask('Prior-year carryover total treated as long-term');
   } else if (priorProjection) {
     carryover = priorProjection.unusedCarryover;
     if (carryover.shortCents || carryover.longCents) note(`Capital loss carryover from the ${year - 1} projection (its assumptions apply)`);
-  } else if (!prior) note(`No ${year - 1} federal return: no capital loss carryover counted`);
+  } else if (!prior) ask(`No ${year - 1} federal return: no capital loss carryover counted`);
   const priorTax = prior ? prior.totalTaxCents : priorProjection?.federal.taxCents ?? null;
   const priorAgi = prior ? prior.agiCents : priorProjection?.federal.lines.find((l) => l.key === 'agi')?.cents ?? null;
   if (priorProjection) note(`Safe harbor uses the ${year - 1} projected tax until its return is filed`);
@@ -234,7 +236,7 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
     const own = first?.wagesCents != null && first.wagesCents < p.grossCents ? of(first.wagesCents) : wagesCents;
     for (const l of rest) {
       if (first?.state && !resident(first.state, p.date) && !resident(l.state, p.date) && l.wagesCents === null) {
-        note(`${first.state} and ${l.state} both tax the same pay (no ${l.state} wages on the stub); no credit between two nonresident returns is counted`);
+        ask(`${first.state} and ${l.state} both tax the same pay (no ${l.state} wages on the stub); no credit between two nonresident returns is counted`);
       }
     }
     return [item(own, first?.state ?? null), ...(own === wagesCents ? [] : [item(wagesCents - own, null)]),
@@ -285,7 +287,7 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
   for (const c of missing) note(`${c} not supported: its tax isn't in the total`);
   const projection: TaxProjection = {
     year, openYears: openYears(today), asOf: today, complete: !missing.length,
-    combinedBalanceCents: sum(returns.filter((r) => r.supported), (r) => r.balanceCents), returns, assumptions: notes,
+    combinedBalanceCents: sum(returns.filter((r) => r.supported), (r) => r.balanceCents), returns, assumptions: [], notes,
     figures: { federalYear: fed.year, fallback: fed.fallback }, waysToSave: [], headsUp: [],
   };
   if ((opts.advice ?? true) && !Object.keys(change).length) {
@@ -300,6 +302,7 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
     }, today));
     for (const c of missing) note(`Withholding alerts skip ${c}: its tax isn't known`);
   }
+  projection.assumptions = notes.map((n) => n.text);
   return { projection, unusedCarryover: federal.unusedCarryover, planned, federal };
 }
 

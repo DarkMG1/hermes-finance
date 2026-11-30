@@ -10,6 +10,8 @@ export type ReturnResult = {
   safeHarborCents?: number; unusedCarryover?: { shortCents: number; longCents: number };
 };
 
+/** needsInput: the owner can clear it by entering something (a profile field, a blank input, a stub's job or state, a lot's cost) */
+export type TaxNote = { text: string; needsInput: boolean };
 export type Advice = {
   kind: 'harvest_loss' | 'roth_room' | 'k401_room' | 'education_credit' | 'student_loan_interest' | 'moving_expenses' | 'estimated_payment'
     | 'withholding_short' | 'over_limit';
@@ -20,7 +22,9 @@ export type TaxProjection = {
   /** false: a return isn't supported (no figures), so its tax is missing from the total */
   complete: boolean;
   /** the supported returns' balances added up: + refund, − owed */
-  combinedBalanceCents: number; returns: ReturnResult[]; assumptions: string[];
+  combinedBalanceCents: number; returns: ReturnResult[];
+  /** assumptions: the notes' text, for older apps */
+  assumptions: string[]; notes: TaxNote[];
   figures: { federalYear: number; fallback: boolean }; waysToSave: Advice[]; headsUp: Advice[];
 };
 /** A change to try: shares to sell now (at the last synced price), extra federal withholding for the year, scenario inputs over the stored ones. */

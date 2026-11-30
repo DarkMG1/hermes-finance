@@ -114,7 +114,7 @@ test('harvest_loss guards: unverified lots, gains and recent buys never reach th
     const l = lots.map((x): Lot => ({ id: 'l', accountId: 'brk', securityId: 'sx', ticker: 'SYNA', acquiredOn: '2025-06-01', quantity: 10, costCents: $(1_500), status: 'known', ...x }));
     const ctx: AdviceCtx = {
       db, year: 2026, fed: LIMIT, safeHarborCents: 0, claimable: false, filingStatus: 'single', birthYear: null,
-      projection: { year: 2026, openYears: [2026, 2027], asOf: TODAY, complete: true, combinedBalanceCents: 0, assumptions: [], figures: { federalYear: 2026, fallback: false },
+      projection: { year: 2026, openYears: [2026, 2027], asOf: TODAY, complete: true, combinedBalanceCents: 0, assumptions: [], notes: [], figures: { federalYear: 2026, fallback: false },
         returns: [{ jurisdiction: 'federal', supported: true, lines: [], taxCents: 0, withheldCents: 0, balanceCents: 0 }], waysToSave: [], headsUp: [] },
       inputs: { year: 2026, tuitionCents: 0, scholarshipsCents: 0, studentLoanInterestCents: 0, k401Cents: null, updatedAt: null }, scenario: null, move: null,
       lots: l, remainingPaychecks: 0, stateModel: () => null, harvest,
