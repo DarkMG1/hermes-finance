@@ -58,7 +58,8 @@ struct RedactionPreview: View {
                     if !pages[index].drawn.isEmpty {
                         Button("Undo last box") { pages[index].drawn.removeLast() }.disabled(reading)
                     }
-                    Text("Black boxes hide ID and account numbers. Drag across anything else you want hidden; pinch to zoom, two fingers to move.")
+                    Text("Black boxes hide ID and account numbers. Drag across anything else you want hidden; pinch to zoom, two fingers to move. "
+                         + "Sent pages are read by Claude and kept on your server as shown here, where Ask can view them, until you delete the document.")
                         .textStyle(.caption, color: Palette.secondaryText)
                     if !Redaction.pagesToCheck(kind: kind, boxCounts: [pages[index].boxes.count]).isEmpty {
                         Text("Nothing hidden on this page — check it before sending.").textStyle(.caption, color: Palette.loss)

@@ -23,6 +23,21 @@ public struct CSVImportQueue: Sendable {
         return csv
     }
 
+    /// Data rows: non-blank lines outside quotes, less the header.
+    public static func rowCount(_ csv: String) -> Int {
+        var rows = 0, quoted = false, blank = true
+        for c in csv {
+            if c == "\"" { quoted.toggle() }
+            if c.isNewline, !quoted {
+                if !blank { rows += 1 }
+                blank = true
+            } else if !c.isWhitespace {
+                blank = false
+            }
+        }
+        return max(rows + (blank ? 0 : 1) - 1, 0)
+    }
+
     public mutating func add(_ url: URL, fileExists: Bool = true) {
         guard !files.contains(url), fileExists || !completed.contains(url) else { return }
         completed.remove(url)

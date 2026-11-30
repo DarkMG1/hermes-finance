@@ -1,5 +1,6 @@
 import HermesKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ConversationView: View {
     @Environment(AppModel.self) private var model
@@ -411,7 +412,13 @@ private struct AnswerRow: View, Equatable {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contextMenu {
-            if !message.text.isEmpty { Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = message.text } }
+            if !message.text.isEmpty {
+                // financial text: this device only, gone after 10 minutes
+                Button("Copy", systemImage: "doc.on.doc") {
+                    UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: message.text]],
+                                                  options: [.localOnly: true, .expirationDate: Date.now.addingTimeInterval(600)])
+                }
+            }
         }
     }
 

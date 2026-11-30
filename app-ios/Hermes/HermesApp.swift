@@ -57,6 +57,7 @@ struct HermesApp: App {
                 if ready { Task { await model.importCSV(ready: lock.canImportDocuments) } }
             }
             .task(id: lock.canImportDocuments ? model.importNote : nil) { await presentImportNote() }
+            .task(id: lock.canImportDocuments ? model.csvConfirmation?.name : nil) { await presentCSVConfirmation() }
             .task {
                 await model.refreshReferenceData(coalescing: true)
             }
@@ -96,12 +97,7 @@ struct HermesApp: App {
         while !Task.isCancelled && lock.canImportDocuments && model.importNote == note {
             if importAlert?.presentingViewController == nil {
                 importAlert = nil
-                let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-                    .first { $0.activationState == .foregroundActive }
-                var presenter = scene?.windows.first { $0.isKeyWindow && $0.windowLevel == .normal }?.rootViewController
-                while let presented = presenter?.presentedViewController { presenter = presented }
-                if let presenter, !(presenter is UIAlertController), !presenter.isBeingPresented,
-                   !presenter.isBeingDismissed, presenter.transitionCoordinator == nil, presenter.viewIfLoaded?.window != nil {
+                if let presenter = alertPresenter() {
                     let alert = UIAlertController(title: "Apple Card import", message: note, preferredStyle: .alert)
                     alert.addAction(UIAlertAction(title: "OK", style: .cancel) { _ in
                         importAlert = nil
@@ -113,6 +109,33 @@ struct HermesApp: App {
             }
             try? await Task.sleep(for: .milliseconds(100))
         }
+    }
+
+    /// Asks before a CSV posts, over whatever sheet is open; locking takes the alert down until the next unlock.
+    private func presentCSVConfirmation() async {
+        var alert: UIAlertController?
+        defer { alert?.dismiss(animated: false) }
+        while !Task.isCancelled && lock.canImportDocuments, let pending = model.csvConfirmation {
+            if alert?.presentingViewController == nil, let presenter = alertPresenter() {
+                let ask = UIAlertController(title: "Import \(pending.rows) \(pending.rows == 1 ? "row" : "rows")?",
+                                            message: "From \(pending.name), into Apple Card.", preferredStyle: .alert)
+                ask.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in pending.answer(false) })
+                ask.addAction(UIAlertAction(title: "Import", style: .default) { _ in pending.answer(true) })
+                alert = ask
+                presenter.present(ask, animated: true)
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    /// The top view controller, when it can present an alert now.
+    private func alertPresenter() -> UIViewController? {
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive }
+        var presenter = scene?.windows.first { $0.isKeyWindow && $0.windowLevel == .normal }?.rootViewController
+        while let presented = presenter?.presentedViewController { presenter = presented }
+        guard let presenter, !(presenter is UIAlertController), !presenter.isBeingPresented, !presenter.isBeingDismissed,
+              presenter.transitionCoordinator == nil, presenter.viewIfLoaded?.window != nil else { return nil }
+        return presenter
     }
 }
 

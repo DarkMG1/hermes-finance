@@ -6,6 +6,12 @@ import struct HermesKit.Category
 import Observation
 import UniformTypeIdentifiers
 
+struct CSVConfirmation {
+    let name: String
+    let rows: Int
+    let answer: (Bool) -> Void
+}
+
 enum ConnectError: LocalizedError {
     case badURL
     var errorDescription: String? { "Enter the server address, starting with https://" }
@@ -22,6 +28,8 @@ final class AppModel {
     let receiptQueue = ReceiptQueue()
     private(set) var csvImports = CSVImportQueue()
     var importNote: String?
+    /// A CSV waiting for the owner to confirm it; `answer` imports it (true) or drops it.
+    private(set) var csvConfirmation: CSVConfirmation?
     var openedPDF: OpenedPDF?
     var profileGateOpen = false
     /// A question to start a new Ask chat with, unsent: the open sheet closes, Ask opens and takes it once.
@@ -76,6 +84,7 @@ final class AppModel {
 
     func disconnect() {
         session += 1
+        csvConfirmation?.answer(false)
         let hadImports = !csvImports.files.isEmpty
         importNote = hadImports ? "Connect to a server before importing an Apple Card CSV." : nil
         for url in csvImports.files { removeInboxCSV(url) }
@@ -145,6 +154,17 @@ final class AppModel {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             let csv = try CSVImportQueue.read(url)
+            // a file shared or opened into Hermes never posts until the owner sees what it is
+            let confirmed = await withCheckedContinuation { done in
+                var answered = false
+                csvConfirmation = CSVConfirmation(name: url.lastPathComponent, rows: CSVImportQueue.rowCount(csv)) { ok in
+                    guard !answered else { return }
+                    answered = true
+                    self.csvConfirmation = nil
+                    done.resume(returning: ok)
+                }
+            }
+            guard confirmed, current == session else { return }
             let imported = try await client.importAppleCard(csv: csv, idempotencyKey: importWrites.key)
             guard current == session else { return }
             importWrites.didSucceed()

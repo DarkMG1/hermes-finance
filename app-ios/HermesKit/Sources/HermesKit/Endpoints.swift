@@ -183,7 +183,8 @@ extension APIClient {
         try await write("PUT", "/v1/profile", body: edit(body, from: original, keepUnchanged: true), key: idempotencyKey)
     }
 
-    /// Claude reads the pages (JPEGs the phone already blacked out); nothing is stored, so no idempotency key.
+    /// Claude reads the pages (JPEGs the phone already blacked out). The server keeps them as a document Ask can view, purged after a day
+    /// unless a save links it; a retry only keeps a second copy, so no idempotency key.
     public func readProfileDocument(kind: ProfileKind, pages: [Data]) async throws -> ProfileReadResult {
         let body: [String: JSONValue] = ["kind": .string(kind.rawValue), "pages": .array(pages.map { .string($0.base64EncodedString()) })]
         return try decode(try await send("POST", "/v1/profile/read", body: JSONEncoder().encode(body), idempotencyKey: nil, timeout: 120).body)

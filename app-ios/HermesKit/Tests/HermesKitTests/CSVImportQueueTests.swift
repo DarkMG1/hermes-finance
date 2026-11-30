@@ -144,3 +144,9 @@ import UniformTypeIdentifiers
     let file = inbox.appending(path: "Synthetic Quill.csv")
     #expect(CSVImportQueue().staleInboxCopies([file], documents: documents).isEmpty)
 }
+
+@Test func csvRowCountSkipsTheHeaderBlankLinesAndNewlinesInQuotes() {
+    #expect(CSVImportQueue.rowCount("Date,Description\r\n09/01/2026,\"SYNTHETIC\nCAFE\"\r\n\r\n09/02/2026,SYNTHETIC GROCER") == 2)
+    #expect(CSVImportQueue.rowCount("Date,Description\n09/01/2026,SYNTHETIC CAFE\n") == 1)
+    #expect(CSVImportQueue.rowCount("") == 0)
+}
