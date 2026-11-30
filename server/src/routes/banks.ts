@@ -14,6 +14,9 @@ const SESSION_TTL_MS = 30 * 60 * 1000;
 // Plaid's lifetime limit counts removed Items too
 const itemsUsed = (deps: Deps) => deps.db.prepare('SELECT COUNT(*) FROM items').pluck().get() as number;
 
+const itemLimitReached = (deps: Deps) =>
+  new ApiError(409, 'ITEM_LIMIT_REACHED', `all ${deps.config.plaidItemLimit} Plaid bank links are used`);
+
 function bankById(deps: Deps, itemId: string) {
   const b = listBanks(deps).find((x) => x.itemId === itemId);
   if (!b) throw new Error('item vanished');
@@ -35,6 +38,8 @@ export function bankRoutes(app: FastifyInstance, deps: Deps): void {
         db.transaction(() => {
           db.prepare('UPDATE items SET removed_at = ? WHERE id = ?').run(deps.now().toISOString(), req.params.id);
           db.prepare('UPDATE accounts SET hidden = 1 WHERE item_id = ?').run(req.params.id);
+          // its bills end now, as a stream Plaid stopped does, instead of lingering until they miss two charges
+          db.prepare('UPDATE recurring_streams SET is_active = 0 WHERE item_id = ?').run(req.params.id);
         })();
       }
       return { status: 200, body: { ok: true } };
@@ -46,9 +51,7 @@ export function bankRoutes(app: FastifyInstance, deps: Deps): void {
     const body = parseBody(CreateLinkSessionBody, req.body);
     const r = await idempotentAsync(deps, req, async () => {
       let opts: LinkTokenOpts = { mode: 'create' };
-      if (body.mode === 'create' && itemsUsed(deps) >= deps.config.plaidItemLimit) {
-        throw new ApiError(409, 'ITEM_LIMIT_REACHED', `all ${deps.config.plaidItemLimit} Plaid bank links are used`);
-      }
+      if (body.mode === 'create' && itemsUsed(deps) >= deps.config.plaidItemLimit) throw itemLimitReached(deps);
       if (body.mode === 'update') {
         const item = db.prepare('SELECT access_token_enc, investments_status FROM items WHERE id = ? AND removed_at IS NULL').get(body.itemId) as
           { access_token_enc: string; investments_status: string | null } | undefined;
@@ -89,12 +92,18 @@ export function bankRoutes(app: FastifyInstance, deps: Deps): void {
         const enc = encryptToken(ex.accessToken, deps.config.tokenKey);
         itemId = db.transaction(() => {
           const existing = db.prepare('SELECT id FROM items WHERE plaid_item_id = ?').get(ex.itemId) as { id: string } | undefined;
+          // checked again here, atomically: two links started below the limit can't both add an Item
+          if (!existing && itemsUsed(deps) >= deps.config.plaidItemLimit) return null;
           const id = existing?.id ?? randomUUID();
           if (existing) db.prepare("UPDATE items SET access_token_enc = ?, status = 'ok', last_error_code = NULL WHERE id = ?").run(enc, id);
           else db.prepare('INSERT INTO items (id, plaid_item_id, institution_name, access_token_enc) VALUES (?, ?, ?, ?)').run(id, ex.itemId, result.institutionName ?? 'Bank', enc);
           db.prepare('UPDATE link_sessions SET item_id = ?, completed_at = ? WHERE id = ?').run(id, deps.now().toISOString(), s.id);
           return id;
         })();
+        if (!itemId) {
+          await deps.plaid.itemRemove(ex.accessToken);
+          throw itemLimitReached(deps);
+        }
       } else {
         if (!itemId) throw new Error('update session without item');
         db.transaction(() => {

@@ -211,3 +211,38 @@ test('a new link is refused once the lifetime Item limit is used, removed Items 
   const update = await app.inject({ method: 'POST', url: '/v1/plaid/link-sessions', headers: w('l-2'), payload: { mode: 'update', itemId: 'item-1' } });
   assert.equal(update.statusCode, 201);
 });
+
+test('two links started below the Item limit cannot both finish: the second is refused and its new Plaid Item removed', async () => {
+  const { deps, plaid } = makeTestDeps();
+  deps.config.plaidItemLimit = 1;
+  const app = buildApp(deps);
+  const start = async (key: string) => {
+    const s = (await app.inject({ method: 'POST', url: '/v1/plaid/link-sessions', headers: w(key), payload: { mode: 'create' } })).json();
+    const linkToken = deps.db.prepare('SELECT link_token FROM link_sessions WHERE id = ?').pluck().get(s.sessionId) as string;
+    plaid.linkResults.set(linkToken, { status: 'complete', publicToken: `pub-${key}`, institutionName: 'Synthetic Bank' });
+    return s.sessionId as string;
+  };
+  const [a, b] = [await start('a'), await start('b')];
+  const complete = (id: string, key: string) => app.inject({ method: 'POST', url: `/v1/plaid/link-sessions/${id}/complete`, headers: w(key), payload: {} });
+  const [first, second] = await Promise.all([complete(a, 'ca'), complete(b, 'cb')]);
+  assert.equal(first.statusCode, 200);
+  assert.deepEqual([second.statusCode, second.json().code], [409, 'ITEM_LIMIT_REACHED']);
+  assert.equal(deps.db.prepare('SELECT COUNT(*) FROM items').pluck().get(), 1);
+  assert.deepEqual(plaid.removed, ['access-pub-b']);
+});
+
+test('removing a bank ends its Plaid bills at once', async () => {
+  const { deps } = makeTestDeps();
+  const app = buildApp(deps);
+  seedItem(deps, { id: 'item-1', plaidItemId: 'p-1', institutionName: 'Synthetic Bank', accessToken: 'tok-1' });
+  seedItem(deps, { id: 'item-2', plaidItemId: 'p-2', institutionName: 'Synthetic Union', accessToken: 'tok-2' });
+  const insert = deps.db.prepare("INSERT INTO recurring_streams VALUES (?, ?, 'Synthetic Wren', 'MONTHLY', 1400, 1400, ?, NULL, 1, 'mature', 'x', '[]')");
+  const today = deps.now().toISOString().slice(0, 10);
+  insert.run('s1', 'item-1', today);
+  insert.run('s2', 'item-2', today);
+  const bills = async () => (await app.inject({ method: 'GET', url: '/v1/recurring', headers: AUTH })).json().items as { ended: boolean; stopped: boolean }[];
+  assert.deepEqual((await bills()).map((b) => b.ended), [false, false]);
+  await app.inject({ method: 'DELETE', url: '/v1/banks/item-1', headers: w('r-1') });
+  assert.deepEqual(deps.db.prepare('SELECT stream_id FROM recurring_streams WHERE is_active = 0').pluck().all(), ['s1']);
+  assert.deepEqual((await bills()).map((b) => [b.ended, b.stopped]).sort(), [[false, false], [true, true]]);
+});
