@@ -236,6 +236,8 @@ public struct PersonDetail: Codable, Sendable {
     public let forgivenCents: Int?
     /// nil from servers before 2.1.0
     public let openItems: [OpenItem]?
+    /// what the owner still owes them; nil from servers before 2.4.0
+    public let owedItems: [OpenItem]?
 }
 
 /// Where repayments land; nil means every checking account.

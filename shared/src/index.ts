@@ -125,7 +125,9 @@ export const OpenItem = z.object({
 });
 export type OpenItem = z.infer<typeof OpenItem>;
 
-export const PersonDetail = z.object({ person: Person, history: z.array(HistoryEntry), spentOnThemCents: Cents, forgivenCents: Cents, openItems: z.array(OpenItem) });
+/** owedItems: what the owner still owes: rows they paid and paybacks larger than the cost, with the part no charge or write-off has used left. */
+export const PersonDetail = z.object({ person: Person, history: z.array(HistoryEntry), spentOnThemCents: Cents, forgivenCents: Cents, openItems: z.array(OpenItem),
+  owedItems: z.array(OpenItem) });
 export type PersonDetail = z.infer<typeof PersonDetail>;
 
 export const ReimbursementsCleanup = z.object({ rows: z.array(z.object({ transaction: Transaction, lineId: Id.nullable() })) });

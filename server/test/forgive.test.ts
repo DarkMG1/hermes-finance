@@ -105,13 +105,15 @@ test('calling it even on what the owner owes: settled, the spending nets, and a 
   seedTxn(deps.db, { id: 'dinner', accountId: 'manual', date: '2026-03-02', amountCents: -3150, categoryId: 'c-food', paidByPersonId: 'p2' });
   seedTxn(deps.db, { id: 'back', accountId: 'a1', date: '2026-03-03', amountCents: -3080, personId: 'p2', source: 'plaid', sourceId: 'b1' });
   const even = (body: object) => send('POST', '/v1/people/p2/forgive', body);
+  assert.deepEqual((await get('/v1/people/p2')).owedItems.map((i: { transactionId: string; totalCents: number; leftCents: number }) => [i.transactionId, i.totalCents, i.leftCents]),
+    [['dinner', 3150, 70]]);
   assert.equal((await even({ amountCents: 71, date: '2026-03-04' })).statusCode, 400);
   const t = (await even({ amountCents: 70, date: '2026-03-04' })).json();
   assert.equal(t.payee, 'Called it even with Synthetic Wren');
   assert.deepEqual(t.splitLines.map((l: { amountCents: number; personId: string | null; categoryId: string | null }) => [l.amountCents, l.personId, l.categoryId]),
     [[-70, 'p2', null], [70, null, 'c-food']]);
   const p = await get('/v1/people/p2');
-  assert.deepEqual([p.person.balanceCents, p.history[0].kind, p.history[0].settled, p.openItems, p.forgivenCents], [0, 'forgiven', true, [], 0]);
+  assert.deepEqual([p.person.balanceCents, p.history[0].kind, p.history[0].settled, p.openItems, p.owedItems, p.forgivenCents], [0, 'forgiven', true, [], [], 0]);
   const food = (await get('/v1/spending?period=month&date=2026-03')).categories.find((c: { name: string }) => c.name === 'Synthetic Food');
   assert.equal(food.spentCents, 3080);
   assert.equal((await even({ amountCents: 1, date: '2026-03-04' })).json().code, 'NOTHING_OWED');
@@ -160,4 +162,15 @@ test('calling it even goes to Gifts when part of the leftover is an overpayment,
   seedTxn(deps.db, { id: 'snack', accountId: 'manual', date: '2026-03-04', amountCents: -30, categoryId: 'c-food', paidByPersonId: 'p2' });
   const t = (await send('POST', '/v1/people/p2/forgive', { amountCents: 130, date: '2026-03-05' })).json();
   assert.equal(t.splitLines[1].categoryId, deps.db.prepare("SELECT id FROM categories WHERE name = 'Gifts'").pluck().get());
+});
+
+test('a payback that arrives after a forgiveness of the same charge is what the owner owes, not the forgiveness', async () => {
+  const { get, send, deps } = setup();
+  seedPerson(deps.db, { id: 'p3', name: 'Synthetic Fern' });
+  seedTxn(deps.db, { id: 'fern-lunch', accountId: 'a1', date: '2026-03-01', amountCents: -5000, personId: 'p3', source: 'plaid', sourceId: 'fern-1' });
+  assert.equal((await send('POST', '/v1/people/p3/forgive', { amountCents: 5000, date: '2026-03-04' })).statusCode, 201);
+  seedTxn(deps.db, { id: 'fern-late', accountId: 'a1', date: '2026-03-03', amountCents: 5000, personId: 'p3', source: 'plaid', sourceId: 'fern-2' });
+  const p = await get('/v1/people/p3');
+  assert.deepEqual([p.person.balanceCents, p.openItems, p.owedItems.map((i: { transactionId: string; leftCents: number }) => [i.transactionId, i.leftCents])],
+    [-5000, [], [['fern-late', 5000]]]);
 });

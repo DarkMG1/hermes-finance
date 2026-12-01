@@ -313,9 +313,10 @@ private struct SummarySections: View {
                     LabeledContent("For \(String(c.taxYear))") { MoneyText(cents: c.amountCents, colored: false) }
                 }
             } header: {
-                Text("Roth contributions")
+                Text(will ? "Roth contributions it would add" : "Roth contributions added")
             } footer: {
-                if summary.rothAlreadyEntered > 0 { Text("\(summary.rothAlreadyEntered) you already entered by hand aren't counted again.") }
+                Text("Only what the report adds: contributions the bank sync already has stay as they are."
+                     + (summary.rothAlreadyEntered > 0 ? " \(summary.rothAlreadyEntered) you already entered by hand aren't counted again." : ""))
             }
         }
         if !summary.notImported.isEmpty {
