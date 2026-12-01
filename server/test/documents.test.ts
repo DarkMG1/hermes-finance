@@ -349,12 +349,22 @@ test('reading a single-record kind returns the record it updates: the linked one
   single('w4', { employer: 'SYNTHETIC EMPLOYER' });
   assert.equal((await freshRead('w4')).recordId, undefined);
 
-  // an offer: the linked job on a re-read; a fresh offer from a known employer can be a new job
-  single('offer', { employer: 'SYNTHETIC EMPLOYER', baseCents: 100 });
+  // an offer: the linked job on a re-read; a fresh one finds the employer's job with its start date, or the only one when a date is missing
+  single('offer', { employer: 'SYNTHETIC EMPLOYER', baseCents: 100, startDate: '2026-05-18' });
   const offerDoc = await read(1, 'offer');
-  assert.equal((await freshRead('offer')).recordId, undefined);
+  assert.equal((await freshRead('offer')).recordId, undefined, 'the employer\'s two jobs start on other days');
   const offer = (await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'offered', documentId: offerDoc })).json().id as string;
   assert.equal((await rereadOf(app, offerDoc)).json().recordId, offer);
+  await send('PATCH', `/v1/jobs/${offer}`, { startDate: '2026-05-18' });
+  assert.equal((await freshRead('offer')).recordId, offer, 'same employer and start date');
+  single('offer', { employer: 'SYNTHETIC EMPLOYER', startDate: '2027-07-26' });
+  assert.equal((await freshRead('offer')).recordId, undefined, 'another start date is a new job');
+  single('offer', { employer: ' synthetic other ' });
+  assert.equal((await freshRead('offer')).recordId, undefined);
+  const other = (await send('POST', '/v1/jobs', { employer: 'Synthetic Other', status: 'past', startDate: '2026-01-05' })).json().id as string;
+  assert.equal((await freshRead('offer')).recordId, other, 'no start date read: the employer\'s only job');
+  single('offer', { employer: 'Synthetic Other', startDate: '2026-02-02' });
+  assert.equal((await freshRead('offer')).recordId, undefined, 'the only job starts another day');
 });
 
 test('PATCH replaces a record\'s document (an old one linked nowhere else goes); a bad documentId saves nothing', async () => {

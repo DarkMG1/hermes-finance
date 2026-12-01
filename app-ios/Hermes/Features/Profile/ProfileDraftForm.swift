@@ -187,7 +187,7 @@ struct ProfileDraftForm: View {
         case .taxReturn: return "Updates the saved \([texts["year"], "return"].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " "))."
         case .w4: return jobId == recordId ? "Updates this job's saved W-4." : nil
         case .stateW4: return stateUpdate(recordId)
-        case .offer: return nil
+        case .offer: return record?.job.flatMap { $0.title ?? $0.employer }.map { "Updates the saved job: \($0)." } ?? "Updates a saved job."
         }
     }
 
