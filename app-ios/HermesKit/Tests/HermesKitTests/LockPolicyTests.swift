@@ -44,3 +44,13 @@ import Testing
     await #expect(throws: ClientError.transport("signed out")) { try await client.getData("/v1/accounts") }
     #expect(transport.requests.count == 1)
 }
+
+@Test func aCancelledWaitForTheTokenEndsWithNil() async throws {
+    let session = SessionToken()
+    let waiter = Task { await session.value() }
+    try await Task.sleep(for: .milliseconds(50))
+    waiter.cancel()
+    #expect(await waiter.value == nil)
+    session.set("t")
+    #expect(await session.value() == "t")
+}

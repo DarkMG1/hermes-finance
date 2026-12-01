@@ -170,16 +170,20 @@ struct DraftFields<B>: View {
 private struct StateLinesEditor: View {
     @Binding var text: String
     let error: String?
+    /// One per row, so removing a row never hands its fields to the next one
+    @State private var ids: [UUID] = []
 
     var body: some View {
         let rows = text.isEmpty ? [] : text.components(separatedBy: "\n").map { $0.components(separatedBy: "|") }
-        ForEach(rows.indices, id: \.self) { i in
+        let keys = ids.count == rows.count ? ids : rows.map { _ in UUID() }
+        ForEach(Array(zip(keys, rows.indices)), id: \.0) { _, i in
             Field(label: "State tax \(i + 1)") {
                 HStack {
                     TextField("State", text: cell(rows, i, 0)).textInputAutocapitalization(.characters)
                     TextField("Withheld", text: cell(rows, i, 1)).keyboardType(.decimalPad)
                     TextField("Wages if printed", text: cell(rows, i, 2)).keyboardType(.decimalPad)
                     Button("Remove state", systemImage: "minus.circle", role: .destructive) {
+                        ids = keys.enumerated().filter { $0.offset != i }.map(\.element)
                         text = join(rows.enumerated().filter { $0.offset != i }.map(\.element))
                     }
                     .labelStyle(.iconOnly).buttonStyle(.borderless)
@@ -187,7 +191,11 @@ private struct StateLinesEditor: View {
                 .autocorrectionDisabled()
             }
         }
-        Button("Add state") { text = join(rows + [["", "", ""]]) }
+        Button("Add state") {
+            ids = keys + [UUID()]
+            text = join(rows + [["", "", ""]])
+        }
+        .onChange(of: rows.count, initial: true) { _, count in if ids.count != count { ids = rows.map { _ in UUID() } } }
         if let error { InlineError(message: error) }
     }
 

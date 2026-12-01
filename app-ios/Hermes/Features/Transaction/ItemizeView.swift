@@ -165,6 +165,8 @@ struct ItemizeView: View {
             NavigationStack {
                 PersonPicker(picked: $splitPeople, noneTitle: "Me", title: "Split evenly", listed: Set(choices)) { splitAll(with: splitPeople) }
             }
+            // a choice made during a read or save would be dropped
+            .disabled(locked)
             .presentationDetents([.medium, .large])
         }
         .task { await load() }

@@ -137,7 +137,8 @@ export const PaybackBody = z.object({
   items: z.array(z.object({ transactionId: Id, lineId: Id.nullable().optional(), amountCents: z.number().int().min(1).max(MAX_AMOUNT_CENTS) }).strict()).max(200),
 }).strict();
 export type PaybackBody = z.infer<typeof PaybackBody>;
-export const PaybackChoices = z.object({ items: z.array(OpenItem), linked: z.array(PaidBack) });
+// capacityCents: what the payback can still link after a write-off took its leftover (absent from servers before 2.4)
+export const PaybackChoices = z.object({ items: z.array(OpenItem), linked: z.array(PaidBack), capacityCents: z.number().int().optional() });
 export type PaybackChoices = z.infer<typeof PaybackChoices>;
 
 export const ForgiveBody = z.object({

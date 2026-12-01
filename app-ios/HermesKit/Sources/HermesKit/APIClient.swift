@@ -67,7 +67,7 @@ public final class SessionToken: @unchecked Sendable {
     private let lock = NSLock()
     private var token: String?
     private var ended = false
-    private var waiting: [CheckedContinuation<String?, Never>] = []
+    private var waiting: [UUID: CheckedContinuation<String?, Never>] = [:]
 
     public init(_ token: String? = nil) { self.token = token }
 
@@ -77,8 +77,8 @@ public final class SessionToken: @unchecked Sendable {
             guard !ended else { return [] }
             self.token = token
             guard token != nil else { return [] }
-            defer { waiting = [] }
-            return waiting
+            defer { waiting = [:] }
+            return Array(waiting.values)
         }
         resumed.forEach { $0.resume(returning: token) }
     }
@@ -87,23 +87,29 @@ public final class SessionToken: @unchecked Sendable {
         let resumed = lock.withLock {
             ended = true
             token = nil
-            defer { waiting = [] }
-            return waiting
+            defer { waiting = [:] }
+            return Array(waiting.values)
         }
         resumed.forEach { $0.resume(returning: nil) }
     }
 
+    /// A cancelled wait ends with nil.
     func value() async -> String? {
-        await withCheckedContinuation { done in
-            lock.lock()
-            if token == nil && !ended {
-                waiting.append(done)
-                lock.unlock()
-            } else {
-                let token = token
-                lock.unlock()
-                done.resume(returning: token)
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { done in
+                lock.lock()
+                if token == nil && !ended && !Task.isCancelled {
+                    waiting[id] = done
+                    lock.unlock()
+                } else {
+                    let token = token
+                    lock.unlock()
+                    done.resume(returning: token)
+                }
             }
+        } onCancel: {
+            lock.withLock { waiting.removeValue(forKey: id) }?.resume(returning: nil)
         }
     }
 }

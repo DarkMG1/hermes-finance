@@ -351,3 +351,23 @@ import Testing
     json.removeValue(forKey: "state")
     #expect(try JSONDecoder().decode(JobDetail.self, from: JSONSerialization.data(withJSONObject: json)).job.fields.state == nil)
 }
+
+@Test func onePlainStateLineSavesAsTheLegacyFieldsAndNoLinesClearThem() throws {
+    var body = PayStubBody()
+    body.stateLines = [StubStateLine(state: "XB", withheldCents: 700)]
+    #expect(body.states == nil && body.state == "XB" && body.stateCents == 700)
+    let json = try #require(String(data: JSONEncoder().encode(body), encoding: .utf8))
+    #expect(!json.contains("states"), "a server before the lines takes it")
+    body.stateLines = [StubStateLine(state: "XB", withheldCents: 700, wagesCents: 5000)]
+    #expect(body.states?.count == 1)
+    body.stateLines = []
+    #expect(body.states == nil && body.state == nil && body.stateCents == nil)
+    var job = CreateJobBody()
+    job.employer = "SYNTHETIC EMPLOYER"
+    #expect(try #require(String(data: JSONEncoder().encode(job), encoding: .utf8)).contains("state") == false)
+}
+
+@Test func anOlderServerRefusingANewFieldSaysToUpdateTheServer() {
+    let refused = ClientError.api(status: 400, body: APIErrorBody(code: "INVALID_REQUEST", message: #"request: Unrecognized key: "states""#))
+    #expect(refused.message == "Update the server to save this")
+}

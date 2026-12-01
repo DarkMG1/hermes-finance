@@ -138,6 +138,10 @@ public struct OpenItem: Codable, Sendable, Hashable, Identifiable {
 public struct PaybackChoices: Codable, Sendable {
     public let items: [OpenItem]
     public let linked: [PaidBack]
+    /// What the payback can still link after a write-off took its leftover; nil from a server before 2.4.
+    public let capacityCents: Int?
+
+    public func cents(payback: Int) -> Int { min(capacityCents ?? payback, payback) }
 }
 
 public struct ReimbursementsCleanup: Codable, Sendable {

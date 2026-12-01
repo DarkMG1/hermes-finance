@@ -82,15 +82,15 @@ public struct PayStubBody: Codable, Sendable, Equatable {
     public init() {}
 
     /// The lines an edit starts from (a stub from before them has its single state as one). Setting them sets state and stateCents too;
-    /// one line with no state keeps the single fields alone, as a stub without a state was saved.
+    /// one line without printed wages keeps the single fields alone, so a server from before the lines takes it; no lines clear all three.
     public var stateLines: [StubStateLine] {
         get { states.flatMap { $0.isEmpty ? nil : $0 } ?? (state == nil && stateCents == nil ? [] : [StubStateLine(state: state, withheldCents: stateCents)]) }
         set {
             guard newValue != stateLines else { return }
-            let single = newValue.count == 1 && newValue[0].state == nil
-            states = single ? nil : newValue
+            let single = newValue.count == 1 && newValue[0].wagesCents == nil
+            states = single || newValue.isEmpty ? nil : newValue
             state = newValue.first?.state
-            stateCents = single ? newValue[0].withheldCents : newValue.reduce(0) { $0 + ($1.withheldCents ?? 0) }
+            stateCents = newValue.isEmpty ? nil : single ? newValue[0].withheldCents : newValue.reduce(0) { $0 + ($1.withheldCents ?? 0) }
         }
     }
 

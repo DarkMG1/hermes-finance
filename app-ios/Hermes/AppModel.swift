@@ -14,7 +14,13 @@ struct CSVConfirmation {
 
 enum ConnectError: LocalizedError {
     case badURL
-    var errorDescription: String? { "Enter the server address, starting with https://" }
+    case faceID(String)
+    var errorDescription: String? {
+        switch self {
+        case .badURL: "Enter the server address, starting with https://"
+        case .faceID(let problem): problem
+        }
+    }
 }
 
 @Observable
@@ -88,6 +94,8 @@ final class AppModel {
             throw ConnectError.badURL
         }
         let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        // the token is saved behind Face ID: with none to read it back, connecting would only sign out at the first unlock
+        if AppLock.hasBiometricHardware, let problem = AppLock.faceIDProblem { throw ConnectError.faceID(problem) }
         _ = try await APIClient(baseURL: url, token: trimmedToken, transport: URLSessionTransport()).accounts()
         if AppLock.hasBiometricHardware {
             try keychain.writeProtected(KeychainStore.faceIDToken, trimmedToken)
@@ -172,8 +180,7 @@ final class AppModel {
         }
         do {
             let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            let csv = try CSVImportQueue.read(url)
+            let csv = try { defer { if scoped { url.stopAccessingSecurityScopedResource() } }; return try CSVImportQueue.read(url) }()
             // a file shared or opened into Hermes never posts until the owner sees what it is
             let confirmed = await withCheckedContinuation { done in
                 var answered = false

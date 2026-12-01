@@ -1,6 +1,9 @@
 import HermesKit
 import LocalAuthentication
+import os
 import SwiftUI
+
+private let log = Logger(subsystem: "Hermes", category: "lock")
 
 /// Face ID on a cold launch and after `LockPolicy.grace` seconds away; the privacy cover whenever the app isn't active.
 /// The server token is in memory only between an unlock and the next lock: that Face ID check is what reads it from the keychain.
@@ -15,8 +18,9 @@ final class AppLock {
     private var isActive = false
     /// Bumped on every background and every new lock, so a Face ID result that arrives later can't unlock.
     private var generation = 0
-    /// `generation` when Connect was tapped: a background before the connection completes voids the baseline trust.
+    /// `generation` when Connect was tapped, and the enrolled faces then: a change to them before the connection completes voids it.
     private var connectGeneration: Int?
+    private var connectFaces: Data?
     private var failure: String?
     private let onToken: @MainActor (String?) -> Void
     private let onFacesChanged: @MainActor () -> Void
@@ -44,6 +48,19 @@ final class AppLock {
 
     /// False when no Face ID is enrolled or available, so there is nothing to unlock with. No passcode fallback.
     static var canUseFaceID: Bool { LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) }
+
+    /// Why Face ID can't run now; nil when it can.
+    static var faceIDProblem: String? {
+        var error: NSError?
+        guard !LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) else { return nil }
+        return failureMessage(error) ?? "Set up Face ID in iOS Settings, then try again."
+    }
+
+    private static var enrolledFaces: Data? {
+        let context = LAContext()
+        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+        return context.domainState.biometry.stateHash
+    }
 
     /// Locking depends on this, not `canUseFaceID`: lockout, a reset Face ID, or Face ID turned off for Hermes must not open it unlocked.
     /// Remembered once seen: with Face ID turned off for Hermes, iOS may report no biometry at all.
@@ -80,12 +97,22 @@ final class AppLock {
         let keychain = KeychainStore.hermes
         let (token, status) = keychain.lookup(KeychainStore.faceIDToken, context: context)
         if let token { return .confirmed(token: token) }
-        guard status == errSecItemNotFound || status == errSecAuthFailed else { return .failed(nil) }
+        // iOS deletes an item bound to .biometryCurrentSet when the enrolled faces change, so only "not found" means they changed
+        guard status == errSecItemNotFound else {
+            log.error("token read failed status=\(status)")
+            return .failed("Couldn't read the server token. Try again.")
+        }
         // first unlock after the update: the old token moves behind Face ID if the faces are still those saved when it was entered
         let legacyBaseline = "faceIDDomainState"
         guard let plain = keychain.read("apiToken"), let saved = UserDefaults.standard.data(forKey: legacyBaseline),
-              saved == context.domainState.biometry.stateHash, (try? keychain.writeProtected(KeychainStore.faceIDToken, plain)) != nil else {
+              saved == context.domainState.biometry.stateHash else {
             return .facesChanged
+        }
+        do {
+            try keychain.writeProtected(KeychainStore.faceIDToken, plain)
+        } catch {
+            log.error("token move failed: \(String(describing: error))")
+            return .failed("Couldn't save the server token behind Face ID. Try again.")
         }
         keychain.delete("apiToken")
         UserDefaults.standard.removeObject(forKey: legacyBaseline)
@@ -120,6 +147,7 @@ final class AppLock {
     /// Called right before the Connect screen sends the server token.
     func connectStarting() {
         connectGeneration = generation
+        connectFaces = Self.enrolledFaces
     }
 
     func connectFailed() {
@@ -132,8 +160,9 @@ final class AppLock {
         guard connectGeneration != nil else { return }
         launched = true
         backgroundedAt = nil
-        // the token was just bound to the faces enrolled now; one added in iOS Settings while connecting needs a background since the tap
-        let trusted = connectGeneration == generation && isActive
+        // the token was just bound to the faces enrolled now: trusted when they are still those enrolled at the tap. Leaving the app
+        // meanwhile (to copy the token) is fine; a face added in iOS Settings meanwhile is not
+        let trusted = connectFaces != nil && connectFaces == Self.enrolledFaces
         connectGeneration = nil
         guard Self.hasBiometricHardware else { return }
         if !trusted {

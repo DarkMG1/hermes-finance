@@ -61,7 +61,8 @@ struct SettingsView: View {
                                         }
                                     }
                                 } message: {
-                                    Text("Hermes stops syncing it and hides its accounts; its transactions stay. Plaid still counts it toward the limit.")
+                                    Text("Hermes stops syncing it and hides its accounts, and they leave your net worth history; its transactions stay. "
+                                         + "Plaid still counts it toward the limit.")
                                 }
                         }
                     }
