@@ -1,10 +1,13 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { BrokerImportResult } from '@hermes/shared';
 import { bad, cents, MAX_FIELD, MAX_ROWS, parseCsv, usDate } from './applecard.ts';
+import { PRICED_TYPES } from './backfill.ts';
+import { addDays } from './days.ts';
 import type { Db } from './db.ts';
+import type { PricePort } from './prices/port.ts';
 import { ApiError } from './errors.ts';
 import { oneToOne, sources } from './tax/inputs.ts';
-import { buildLots, DUST, load, TOLERANCE } from './tax/lots.ts';
+import { buildLots, DUST, load, preHistoryRemainder, TOLERANCE } from './tax/lots.ts';
 
 const HEADER = 'Activity Date,Process Date,Settle Date,Instrument,Description,Trans Code,Quantity,Price,Amount';
 /** Fees, cash moves and the IRA match: out of scope, skipped without a mention. */
@@ -207,6 +210,8 @@ export function importBrokerHistory(db: Db, accountId: string, file: BrokerFile,
       }
       relinkImported(db);
       const trimmed = trimImported(db, accountId);
+      // a lot for a received row the report no longer has (reworded, or Plaid's now) goes back to matching by its shares
+      db.prepare('UPDATE lot_entries SET received_id = NULL WHERE account_id = ? AND received_id NOT IN (SELECT id FROM investment_transactions)').run(accountId);
 
       const kept = db.prepare("SELECT id, security_id AS securityId, type, quantity FROM investment_transactions WHERE account_id = ? AND source = 'broker'")
         .all(accountId) as { id: string; securityId: string | null; type: string; quantity: number }[];
@@ -241,4 +246,32 @@ export function importBrokerHistory(db: Db, accountId: string, file: BrokerFile,
     if (!(e instanceof DryRun)) throw e;
   }
   return result!;
+}
+
+/**
+ * Enters a lot for the account's received shares that have none, at the closing price of the day they arrived (the last trading day's, up to a
+ * week back): right for a broker's reward share. The owner replaces it with their own (delete, then enter) for shares that kept an older cost.
+ * A ticker with no price that week stays without a cost, as before.
+ */
+export async function valueReceived(db: Db, prices: PricePort, accountId: string, today: string): Promise<void> {
+  const { received, tickerOf } = load(db, today);
+  const type = db.prepare('SELECT type FROM securities WHERE id = ?').pluck();
+  const closes = new Map<string, Promise<number | undefined>>();
+  for (const r of received) {
+    const ticker = tickerOf(r.securityId);
+    const kind = type.get(r.securityId) as string | null;
+    // a ticker with no type is priced only when the import made it (a sold-out stock); any other may name an unrelated one
+    const priced = kind === null ? r.securityId.startsWith('import:') : PRICED_TYPES.includes(kind);
+    if (r.accountId !== accountId || !r.imported || r.left < DUST || !ticker || !priced) continue;
+    const key = `${ticker} ${r.date}`;
+    if (!closes.has(key)) {
+      closes.set(key, prices.dailyPrices(ticker, addDays(r.date, -7), r.date).then((rows) => rows.sort((x, y) => x.date.localeCompare(y.date)).at(-1)?.close, () => undefined));
+    }
+    const close = await closes.get(key);
+    // read again after the wait: a repeated request or the owner may have entered the lot meanwhile
+    const left = preHistoryRemainder(db, accountId, r.securityId, today, r.id);
+    if (close === undefined || left < DUST) continue;
+    db.prepare('INSERT INTO lot_entries (id, account_id, security_id, acquired_on, quantity, cost_cents, received_id) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(randomUUID(), accountId, r.securityId, r.date, left, Math.round(left * close * 100), r.id);
+  }
 }

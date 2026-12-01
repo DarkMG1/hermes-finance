@@ -44,7 +44,7 @@ const ROTH = csv(
 );
 
 function setup() {
-  const { deps } = makeTestDeps();
+  const { deps, prices } = makeTestDeps();
   const { db } = deps;
   const app = buildApp(deps);
   let n = 0;
@@ -64,7 +64,7 @@ function setup() {
   plaid.run('p1', null, '2026-02-01', 'cash', 'dividend', 0, -100);
   // entered before the history existed: SYNA's is explained by it, SYNC's covered what turn out to be one bought and a quarter received share
   db.prepare("INSERT INTO lot_entries (id, account_id, security_id, acquired_on, quantity, cost_cents) VALUES ('e-a', 'brk', 'sa', '2020-01-02', 2.5, 1000), ('e-c', 'brk', 'sc', '2025-05-01', 0.25, 2500)").run();
-  return { deps, db, app, post, sec, hold, plaid };
+  return { deps, db, app, post, sec, hold, plaid, prices };
 }
 
 const imported = (db: ReturnType<typeof setup>['db']) => db.prepare("SELECT id, date, type, quantity, amount_cents AS amount FROM investment_transactions WHERE source = 'broker' ORDER BY id").all();
@@ -435,6 +435,38 @@ test('only an investment account takes a report; a bad file is a 400', async () 
   assert.equal((await post('chk', ROTH)).json().code, 'INVALID_REQUEST');
   const bad = await post('brk', 'not,a,report');
   assert.deepEqual([bad.statusCode, bad.json().code], [400, 'INVALID_CSV']);
+});
+
+test('received shares get a lot at the closing price of the last trading day up to the day they arrived; a lot the owner entered, a dry run or no price leaves them alone', async () => {
+  const { db, post, prices } = setup();
+  const file = csv(
+    row('5/1/2025', 'SYNR', 'Synthetic Arr', 'Sell', '0.0311', '$90.00', '$2.80'),
+    row('3/3/2025', 'SYNR', 'Synthetic Arr', 'REC', '0.0311', '', ''),
+    row('3/3/2025', 'SYNV', 'Synthetic Vee', 'REC', '2', '', ''),
+  );
+  // 3/1 and 3/2 are a weekend: Friday's close counts, not the next day's
+  prices.series.set('SYNR', [{ date: '2025-02-28', close: 80, splitFactor: 1 }, { date: '2025-03-04', close: 999, splitFactor: 1 }]);
+  const entries = () => db.prepare('SELECT security_id, acquired_on, quantity, cost_cents FROM lot_entries WHERE received_id IS NOT NULL ORDER BY security_id').raw().all();
+  await post('brk', file, true);
+  assert.deepEqual(entries(), []);
+  await post('brk', file);
+  assert.deepEqual(entries(), [['sr', '2025-03-03', 0.0311, 249]]);
+  const b = buildLots(db, TODAY);
+  assert.deepEqual(b.unresolved.filter((u) => u.securityId === 'sr'), []);
+  assert.deepEqual(b.sales.filter((s) => s.securityId === 'sr').map((s) => [s.costCents, s.proceedsCents]), [[249, 280]]);
+  // importing again adds nothing; the owner's own lot in its place is kept
+  await post('brk', file);
+  db.prepare('UPDATE lot_entries SET cost_cents = 150 WHERE received_id IS NOT NULL').run();
+  prices.series.set('SYNV', [{ date: '2025-03-03', close: 10, splitFactor: 1 }]);
+  await post('brk', file);
+  assert.deepEqual(entries(), [['sr', '2025-03-03', 0.0311, 150], ['sv', '2025-03-03', 2, 2000]]);
+  // two requests at once enter one lot; a re-export that rewords the quantity unlinks the old lot, which still covers the same shares
+  db.prepare("DELETE FROM lot_entries WHERE security_id = 'sv'").run();
+  await Promise.all([post('brk', file), post('brk', file)]);
+  assert.equal(entries().length, 2);
+  await post('brk', file.replace('"0.0311","",""', '"0.03110001","",""'));
+  assert.deepEqual(db.prepare("SELECT received_id, cost_cents FROM lot_entries WHERE security_id = 'sr'").raw().all(), [[null, 150]]);
+  assert.deepEqual(buildLots(db, TODAY).unresolved.filter((u) => u.securityId === 'sr'), []);
 });
 
 function synced() {
