@@ -41,7 +41,8 @@ is that account's home when moving an install that ran there as a user service. 
        rm -f ~/.config/systemd/user/hermes*
        systemctl --user daemon-reload
 
-4. Move the data and config, and point the env file and the `current` link at the new home.
+4. Move the data and config, and point the env file and the `current` link at the new home (the `sed` only finds paths written
+   in full, so every path in `hermes.env` must be absolute).
 
        mkdir -p /home/hermes/.config
        mv <old home>/hermes /home/hermes/hermes
@@ -77,13 +78,20 @@ is that account's home when moving an install that ran there as a user service. 
 
        install -m 644 /tmp/hermes.service /tmp/hermes-backup.service /tmp/hermes-backup.timer /etc/systemd/system/
        systemctl daemon-reload
-       systemctl enable hermes.service
 
-8. First deploy, from your machine (it backs up an existing database, then starts the service):
+8. Moving an existing install: start the moved release under the new unit and check it is healthy before the first deploy, so a
+   failed deploy leaves it running. On a fresh host, only `systemctl enable hermes.service` (there is no release yet).
+
+       systemctl enable --now hermes.service
+       sudo -u hermes -H bash -c 'set -a; . ~/.config/hermes/hermes.env; curl -fsS -H @- "http://127.0.0.1:${HERMES_PORT:-5010}/v1/health" <<<"authorization: Bearer $HERMES_API_TOKEN"'
+
+   If it is ever down after a failed step: `systemctl start hermes.service`.
+
+9. First deploy, from your machine (it backs up the database, then restarts the service on the new release):
 
        HERMES_DEPLOY_HOST=<ssh alias> scripts/deploy.sh
 
-9. Turn on the nightly backups.
+10. Turn on the nightly backups.
 
        systemctl enable --now hermes-backup.timer
 

@@ -26,7 +26,7 @@ struct HermesApp: App {
     init() {
         let model = AppModel()
         _model = State(initialValue: model)
-        _lock = State(initialValue: AppLock(onToken: model.setToken) {
+        _lock = State(initialValue: AppLock(onToken: model.setToken, onSignOut: model.disconnect) {
             UserDefaults.standard.set(true, forKey: "faceIDChanged")
             model.disconnect()
         })

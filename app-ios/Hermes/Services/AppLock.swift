@@ -22,8 +22,13 @@ final class AppLock {
     private var connectGeneration: Int?
     private var connectFaces: Data?
     private var failure: String?
+    /// Token reads that failed with the faces unchanged, this session: from 3 on, the lock cover also offers Sign out.
+    private var failedReads = 0
+    private static let readFailure = "Couldn't read the server token. Try again."
+    private static let tokenFaces = "faceIDTokenFaces"
     private let onToken: @MainActor (String?) -> Void
     private let onFacesChanged: @MainActor () -> Void
+    private let onSignOut: @MainActor () -> Void
 
     /// The financial profile is unlocked: any return from the background asks for Face ID, so it can keep what's open.
     var profileOpen = false
@@ -35,8 +40,10 @@ final class AppLock {
     /// Face ID opened the app a moment ago, for something sent to it: what that opens needn't ask again.
     var justUnlocked: Bool { unlockedAt.map { ContinuousClock.now - $0 < .seconds(5) } ?? false }
 
-    init(onToken: @escaping @MainActor (String?) -> Void, onFacesChanged: @escaping @MainActor () -> Void) {
+    init(onToken: @escaping @MainActor (String?) -> Void, onSignOut: @escaping @MainActor () -> Void,
+         onFacesChanged: @escaping @MainActor () -> Void) {
         self.onToken = onToken
+        self.onSignOut = onSignOut
         self.onFacesChanged = onFacesChanged
     }
 
@@ -54,6 +61,12 @@ final class AppLock {
         var error: NSError?
         guard !LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) else { return nil }
         return failureMessage(error) ?? "Set up Face ID in iOS Settings, then try again."
+    }
+
+    /// Saves the token behind Face ID with the enrolled faces it is bound to, so a failed read can tell a change from a glitch.
+    static func protect(_ token: String) throws {
+        try KeychainStore.hermes.writeProtected(KeychainStore.faceIDToken, token)
+        if let faces = enrolledFaces { try? KeychainStore.hermes.write(tokenFaces, faces.base64EncodedString()) }
     }
 
     private static var enrolledFaces: Data? {
@@ -100,7 +113,9 @@ final class AppLock {
         // iOS deletes an item bound to .biometryCurrentSet when the enrolled faces change, so only "not found" means they changed
         guard status == errSecItemNotFound else {
             log.error("token read failed status=\(status)")
-            return .failed("Couldn't read the server token. Try again.")
+            let saved = keychain.read(tokenFaces).flatMap { Data(base64Encoded: $0) }
+            if let saved, saved != context.domainState.biometry.stateHash { return .facesChanged }
+            return .failed(readFailure)
         }
         // first unlock after the update: the old token moves behind Face ID if the faces are still those saved when it was entered
         let legacyBaseline = "faceIDDomainState"
@@ -109,7 +124,7 @@ final class AppLock {
             return .facesChanged
         }
         do {
-            try keychain.writeProtected(KeychainStore.faceIDToken, plain)
+            try protect(plain)
         } catch {
             log.error("token move failed: \(String(describing: error))")
             return .failed("Couldn't save the server token behind Face ID. Try again.")
@@ -141,7 +156,20 @@ final class AppLock {
     }
 
     private func showLocked() {
-        cover.show(locked: true, message: failure) { [weak self] in self?.authenticate() }
+        cover.show(locked: true, message: failure, signOut: signOut) { [weak self] in self?.authenticate() }
+    }
+
+    /// Always a way forward when the token can't be read: the owner signs out and enters it again.
+    private var signOut: (() -> Void)? {
+        guard failedReads >= 3 else { return nil }
+        return { [weak self] in
+            guard let self else { return }
+            failedReads = 0
+            onSignOut()
+            locked = false
+            failure = nil
+            cover.hide()
+        }
     }
 
     /// Called right before the Connect screen sends the server token.
@@ -199,9 +227,9 @@ final class AppLock {
         switch phase {
         case .background:
             if backgroundedAt == nil { backgroundedAt = ContinuousClock.now }
-            cover.show(locked: locked, message: failure) { [weak self] in self?.authenticate() }
+            cover.show(locked: locked, message: failure, signOut: signOut) { [weak self] in self?.authenticate() }
         case .inactive:
-            cover.show(locked: locked, message: failure) { [weak self] in self?.authenticate() }
+            cover.show(locked: locked, message: failure, signOut: signOut) { [weak self] in self?.authenticate() }
         case .active:
             // the Face ID prompt itself makes the app inactive then active again: that return has no backgroundedAt, so it never re-prompts
             let due = !launched || backgroundedAt != nil
@@ -239,6 +267,7 @@ final class AppLock {
                 guard generation == started else { return }
                 locked = false
                 failure = nil
+                failedReads = 0
                 hasToken = true
                 onToken(token)
                 unlockedAt = ContinuousClock.now
@@ -246,6 +275,7 @@ final class AppLock {
                 cover.hide()
             case .failed(let message):
                 failure = message
+                if message == Self.readFailure { failedReads += 1 }
                 if locked { showLocked() }
             case .facesChanged:
                 onFacesChanged()

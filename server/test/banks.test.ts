@@ -5,6 +5,7 @@ import { buildApp } from '../src/app.ts';
 import { decryptToken } from '../src/crypto.ts';
 import { PlaidError } from '../src/plaid/port.ts';
 import { syncItem } from '../src/sync/run.ts';
+import { syncHoldings } from '../src/investments.ts';
 import { makeTestDeps, AUTH, seedAccount, seedItem, seedTxn } from './helpers.ts';
 
 const w = (key: string) => ({ ...AUTH, 'idempotency-key': key });
@@ -286,6 +287,8 @@ test('a bank Plaid no longer knows is removed here; an over-limit Item that Plai
   const { deps, plaid } = makeTestDeps();
   const app = buildApp(deps);
   seedItem(deps, { id: 'item-1', plaidItemId: 'p-1', institutionName: 'Synthetic Bank', accessToken: 'tok-1' });
+  seedAccount(deps.db, { id: 'shown', itemId: 'item-1' });
+  seedAccount(deps.db, { id: 'kept-hidden', itemId: 'item-1', hidden: true });
   plaid.itemRemove = async () => { throw new PlaidError('ITEM_NOT_FOUND'); };
   assert.equal((await app.inject({ method: 'DELETE', url: '/v1/banks/item-1', headers: w('r-1') })).statusCode, 200);
   assert.ok(deps.db.prepare("SELECT removed_at FROM items WHERE id = 'item-1'").pluck().get());
@@ -303,7 +306,23 @@ test('a bank Plaid no longer knows is removed here; an over-limit Item that Plai
   const [a, b] = [await start('a'), await start('b')];
   assert.equal((await a()).statusCode, 200);
   assert.equal(deps.db.prepare("SELECT removed_at FROM items WHERE id = 'item-1'").pluck().get(), null);
+  assert.deepEqual(deps.db.prepare("SELECT id, hidden FROM accounts WHERE id IN ('shown', 'kept-hidden') ORDER BY id").raw().all(), [['kept-hidden', 1], ['shown', 0]]);
   deps.config.plaidItemLimit = 2;
   const over = await b();
   assert.deepEqual([over.statusCode, over.json().code], [409, 'ITEM_LIMIT_REACHED']);
+});
+
+test('holdings fetched before a bank was removed are not stored', async () => {
+  const { deps, plaid } = makeTestDeps();
+  seedItem(deps, { id: 'item-1', plaidItemId: 'p-1', institutionName: 'Synthetic Bank', accessToken: 'tok-1' });
+  seedAccount(deps.db, { id: 'inv', itemId: 'item-1', plaidAccountId: 'pa-inv', type: 'investment' });
+  plaid.holdings = { holdings: [{ accountId: 'pa-inv', securityId: 'sec', quantity: 1, price: 10, value: 10, costBasis: 5 }],
+    securities: [{ securityId: 'sec', name: 'Synthetic Fund', ticker: 'SYNF', type: 'etf', isCash: false, closePrice: 10 }] };
+  const real = plaid.investmentsHoldingsGet.bind(plaid);
+  plaid.investmentsHoldingsGet = async () => {
+    deps.db.prepare("UPDATE items SET removed_at = 'x' WHERE id = 'item-1'").run();
+    return real();
+  };
+  await syncHoldings(deps, 'item-1', 'tok-1');
+  assert.equal(deps.db.prepare('SELECT COUNT(*) FROM holdings').pluck().get(), 0);
 });

@@ -376,6 +376,7 @@ test('only a payment-like debit matches, by bank dates; a pending card payment i
 test('an imported card payment counts from the day it reached Hermes: today, not its weeks-old date; an old matched one never', () => {
   const { db } = paidBefore();
   const seen = (id: string, at: string) => db.prepare('UPDATE transactions SET created_at = ? WHERE id = ?').run(at, id);
+  snap(db, 'card', '2026-03-01', 0);
   seedTxn(db, { id: 'old', accountId: 'card', date: '2026-02-20', amountCents: 400, ...PAYMENT });
   seedTxn(db, { id: 'old-debit', accountId: 'chk', date: '2026-02-21', amountCents: -400, ...PAYMENT });
   seedTxn(db, { id: 'pay', accountId: 'card', date: '2026-03-11', amountCents: 600, ...PAYMENT });
@@ -414,4 +415,39 @@ test('a card-payment debit with no card row yet is added back for 7 days only wh
   seedTxn(fresh, { id: 'debit', accountId: 'chk', date: '2026-03-10', amountCents: -800, ...PAYMENT });
   seedTxn(fresh, { id: 'pay', accountId: 'card', date: '2026-03-20', amountCents: 500, ...PAYMENT });
   assert.deepEqual(['2026-03-10', '2026-03-20'].map(inTransit(fresh)), [0, 0], 'no evidence either way: no adjustment');
+});
+
+test('payments already on the books when an account is linked or first imported count on their bank dates: history stays flat', () => {
+  for (const cardItem of ['it', undefined]) {
+    const { db } = paidBefore();
+    if (cardItem) db.prepare("UPDATE accounts SET item_id = ? WHERE id = 'card'").run(cardItem);
+    for (const [i, day] of ['2026-02-01', '2026-02-15', '2026-03-01'].entries()) {
+      seedTxn(db, { id: `p${i + 1}`, accountId: 'card', date: day, amountCents: 1000, ...PAYMENT });
+      seedTxn(db, { id: `d${i + 1}`, accountId: 'chk', date: addDays(day, 2), amountCents: -1000, ...PAYMENT });
+    }
+    db.prepare("UPDATE transactions SET created_at = '2026-03-14T12:00:00'").run();
+    snap(db, 'chk', '2026-03-14', 10000);
+    snap(db, 'card', '2026-03-14', 0);
+    const values = new Set(getNetWorth(db, 'all', '2026-03-14').points.map((p) => p.netWorthCents));
+    assert.deepEqual([...values], [10000], cardItem ?? 'statement');
+  }
+});
+
+test('a newly imported card payment older than 7 days with no debit yet is held 7 days from the import', () => {
+  const { db } = paidBefore();
+  snap(db, 'card', '2026-03-01', 0);
+  seedTxn(db, { id: 'pay', accountId: 'card', date: '2026-02-20', amountCents: 600, ...PAYMENT });
+  db.prepare("UPDATE transactions SET created_at = '2026-03-14T12:00:00' WHERE id = 'pay'").run();
+  assert.deepEqual(['2026-03-13', '2026-03-14', '2026-03-20', '2026-03-21'].map(inTransit(db)), [0, 600, 600, 0]);
+});
+
+test('a transfer to another linked account is never claimed as a card payment debit', () => {
+  const { db } = paidBefore();
+  seedAccount(db, { id: 'sav', itemId: 'it', balanceCents: 0 });
+  seedTxn(db, { id: 'pay', accountId: 'card', date: '2026-03-10', amountCents: 500, ...PAYMENT });
+  seedTxn(db, { id: 'out', accountId: 'chk', date: '2026-03-11', amountCents: -500, plaidCategory: 'TRANSFER_OUT_ACCOUNT_TRANSFER' });
+  seedTxn(db, { id: 'in', accountId: 'sav', date: '2026-03-11', amountCents: 500, plaidCategory: 'TRANSFER_IN_ACCOUNT_TRANSFER' });
+  assert.deepEqual(['2026-03-11', '2026-03-13'].map(inTransit(db)), [500, 500], 'unmatched: the transfer did not end it');
+  seedTxn(db, { id: 'debit', accountId: 'chk', date: '2026-03-13', amountCents: -500, ...PAYMENT });
+  assert.deepEqual(['2026-03-12', '2026-03-13'].map(inTransit(db)), [500, 0]);
 });

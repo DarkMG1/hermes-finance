@@ -81,6 +81,7 @@ export async function syncHoldings(deps: Deps, itemId: string, token: string): P
     const nowIso = deps.now().toISOString();
     const day = localDay(deps.now());
     db.transaction(() => {
+      if (db.prepare('SELECT removed_at FROM items WHERE id = ?').pluck().get(itemId)) return;
       upsertSecurities(db, data.securities, nowIso);
       // replace, so a position sold since the last sync disappears, from today's snapshot too
       for (const a of accounts) {

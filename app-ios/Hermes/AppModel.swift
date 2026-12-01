@@ -98,7 +98,7 @@ final class AppModel {
         if AppLock.hasBiometricHardware, let problem = AppLock.faceIDProblem { throw ConnectError.faceID(problem) }
         _ = try await APIClient(baseURL: url, token: trimmedToken, transport: URLSessionTransport()).accounts()
         if AppLock.hasBiometricHardware {
-            try keychain.writeProtected(KeychainStore.faceIDToken, trimmedToken)
+            try AppLock.protect(trimmedToken)
             keychain.delete("apiToken")
         } else {
             try keychain.write("apiToken", trimmedToken)
