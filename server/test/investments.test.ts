@@ -327,7 +327,7 @@ test('unpriced holding history omits estimates while priced and cash histories r
   db.prepare(`INSERT INTO holding_snapshots VALUES ('inv', 'fund', '2026-03-15', 2, 20000),
     ('inv', 'option', '2026-03-15', 1, 4000), ('inv', 'cash', '2026-03-15', 5000, 5000)`).run();
   db.prepare("INSERT INTO security_prices (ticker, date, close_cents) VALUES ('SYNA', '2026-03-09', 10000)").run();
-  db.prepare("INSERT INTO investment_transactions VALUES ('buy', 'inv', 'option', '2026-03-10', 'buy', 'buy', 1, 7000, 7000, 's')").run();
+  db.prepare("INSERT INTO investment_transactions VALUES ('buy', 'inv', 'option', '2026-03-10', 'buy', 'buy', 1, 7000, 7000, 's', NULL, NULL)").run();
   const option = getHoldingHistory(db, 'SYNX', 'all', '2026-03-16')!;
   assert.deepEqual(option.points, [{ date: '2026-03-15', netWorthCents: 4000 }, { date: '2026-03-16', netWorthCents: 4000 }]);
   assert.equal(option.changeCents, 0);

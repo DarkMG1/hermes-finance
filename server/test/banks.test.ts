@@ -227,7 +227,7 @@ test('two links started below the Item limit cannot both finish: the second is r
   };
   const [a, b] = [await start('a'), await start('b')];
   const complete = (id: string, key: string) => app.inject({ method: 'POST', url: `/v1/plaid/link-sessions/${id}/complete`, headers: w(key), payload: {} });
-  const [first, second] = await Promise.all([complete(a, 'ca'), complete(b, 'cb')]);
+  const [first, second] = await Promise.all([complete(a, 'ka'), complete(b, 'kb')]);
   assert.equal(first.statusCode, 200);
   assert.deepEqual([second.statusCode, second.json().code], [409, 'ITEM_LIMIT_REACHED']);
   assert.equal(deps.db.prepare('SELECT COUNT(*) FROM items').pluck().get(), 1);

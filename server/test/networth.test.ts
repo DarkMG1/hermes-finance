@@ -23,8 +23,8 @@ test('estimated totals exclude unpriced positions, retain sale cash, and agree a
     ('inv', 'fund', '2026-03-15', 3, 30000), ('inv', 'cash', '2026-03-15', 13000, 13000)`).run();
   db.prepare("INSERT INTO security_prices (ticker, date, close_cents) VALUES ('SYNA', '2026-03-09', 10000), ('SYNX', '2026-03-09', 99999)").run();
   db.prepare(`INSERT INTO investment_transactions VALUES
-    ('buy', 'inv', 'option', '2026-03-10', 'buy', 'buy', 2, 14000, 7000, 's'),
-    ('sell', 'inv', 'option', '2026-03-13', 'sell', 'sell', -2, -8000, 4000, 's')`).run();
+    ('buy', 'inv', 'option', '2026-03-10', 'buy', 'buy', 2, 14000, 7000, 's', NULL, NULL),
+    ('sell', 'inv', 'option', '2026-03-13', 'sell', 'sell', -2, -8000, 4000, 's', NULL, NULL)`).run();
   db.prepare("INSERT INTO balance_snapshots VALUES ('inv', '2026-03-15', 45000), ('chk', '2026-03-15', 1000)").run();
   const inv = getNetWorth(db, 'all', '2026-03-15', { type: 'investment' });
   assert.deepEqual(inv.points.map((p) => p.netWorthCents), [35000, 35000, 35000, 43000, 43000, 45000]);

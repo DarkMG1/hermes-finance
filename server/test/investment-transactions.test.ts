@@ -65,7 +65,7 @@ test('a complete refresh prunes only missing trades in its accounts and date win
   await syncItem(deps, 'i1');
   const db = deps.db;
   const account = db.prepare("SELECT id FROM accounts WHERE plaid_account_id = 'pinv'").pluck().get() as string;
-  const copy = db.prepare(`INSERT INTO investment_transactions SELECT ?, ?, security_id, ?, type, subtype, quantity, amount_cents, price_cents, updated_at
+  const copy = db.prepare(`INSERT INTO investment_transactions SELECT ?, ?, security_id, ?, type, subtype, quantity, amount_cents, price_cents, updated_at, source, settle_date
     FROM investment_transactions WHERE id = 'it1'`);
   seedAccount(db, { id: 'other', type: 'investment' });
   copy.run('old', account, '2024-03-14');
@@ -115,4 +115,15 @@ test('a failed transaction store rolls pruning back', async () => {
   plaid.investmentTxns.transactions = [plaid.investmentTxns.transactions[0]!];
   await syncItem(deps, 'i1');
   assert.deepEqual(rows(deps), before);
+});
+
+test("a sync keeps imported rows before Plaid's first day and drops the ones on or after it", async () => {
+  const { deps } = setup();
+  await syncItem(deps, 'i1');
+  const account = deps.db.prepare("SELECT id FROM accounts WHERE plaid_account_id = 'pinv'").pluck().get() as string;
+  const add = deps.db.prepare("INSERT INTO investment_transactions (id, account_id, security_id, date, type, subtype, quantity, amount_cents, updated_at, source) VALUES (?, ?, 'sa', ?, 'buy', 'buy', 1, 100, 'x', 'broker')");
+  add.run('bk:old', account, '2026-01-15');
+  add.run('bk:same', account, '2026-02-01');
+  await syncItem(deps, 'i1');
+  assert.deepEqual((rows(deps) as { id: string }[]).map((r) => r.id), ['bk:old', 'it1', 'it2']);
 });

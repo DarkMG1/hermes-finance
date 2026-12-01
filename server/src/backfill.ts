@@ -60,7 +60,7 @@ export function loadAccountEstimate(db: Db, accountId: string): AccountEstimate 
   }
 
   const txns = (db.prepare(`SELECT security_id AS securityId, date, type, quantity, amount_cents AS amountCents, price_cents AS priceCents, subtype
-    FROM investment_transactions WHERE account_id = ? AND date <= ? ORDER BY date`).all(accountId, anchor) as Txn[])
+    FROM investment_transactions WHERE account_id = ? AND date <= ? AND source IS NULL ORDER BY date`).all(accountId, anchor) as Txn[])
     // buys and sells of a cash security are sweeps between cash forms; its other rows (deposits, fees, distributions) move cash
     .filter((t) => !(t.securityId && isCashSec(secs.get(t.securityId)) && (t.type === 'buy' || t.type === 'sell')));
   const earliest = txns[0]?.date ?? anchor;
