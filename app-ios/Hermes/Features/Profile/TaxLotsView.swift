@@ -330,7 +330,7 @@ private struct SummarySections: View {
     }
 
     static let status = ["partly": "Some held shares still need their date and cost", "unmatched": "The report adds up to more shares than are held"]
-    static let kinds = ["buy": "Buys", "sell": "Sales", "split": "Splits", "received": "Shares received (no cost)", "optionOpen": "Options opened",
+    static let kinds = ["buy": "Buys", "sell": "Sales", "split": "Splits", "received": "Shares received", "optionOpen": "Options opened",
                         "optionClose": "Options closed", "optionExpire": "Options expired", "contribution": "IRA contributions", "dividend": "Dividends",
                         "interest": "Interest", "lending": "Stock lending income"]
 }

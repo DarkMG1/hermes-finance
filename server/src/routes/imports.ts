@@ -5,7 +5,7 @@ import { parseBody } from '../validate.ts';
 import { idempotentWrite } from '../idempotency.ts';
 import { importAppleCard, parseAppleCardCsv } from '../applecard.ts';
 import { localDay } from '../days.ts';
-import { importBrokerHistory, parseBrokerCsv } from '../broker-import.ts';
+import { importBrokerHistory, parseBrokerCsv, valueReceived } from '../broker-import.ts';
 
 export function importRoutes(app: FastifyInstance, deps: Deps): void {
   app.post('/v1/imports/apple-card', { bodyLimit: 2 * 1024 * 1024 }, async (req, reply) => {
@@ -23,6 +23,7 @@ export function importRoutes(app: FastifyInstance, deps: Deps): void {
     // a dry run leaves no trace, not even an idempotency key
     if (body.dryRun) return run();
     const r = idempotentWrite(deps, req, () => ({ status: 200, body: run() }));
+    if (deps.prices) await valueReceived(deps.db, deps.prices, body.accountId, today);
     return reply.code(r.status).send(r.body);
   });
 }
