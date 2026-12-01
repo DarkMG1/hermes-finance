@@ -434,6 +434,46 @@ public struct AppleCardImportResult: Codable, Sendable {
     public let skippedBeforeCutover: Int
 }
 
+/// A broker activity report's import (or its dry run): status is verified, partly or unmatched; rows counts imported rows by kind.
+public struct BrokerImportResult: Decodable, Sendable, Equatable {
+    public struct Security: Decodable, Sendable, Equatable {
+        public let securityId: String
+        public let label: String
+        public let importedShares: Double
+        public let heldShares: Double
+        public let status: String
+    }
+    public struct Contribution: Decodable, Sendable, Equatable {
+        public let taxYear: Int
+        public let amountCents: Int
+    }
+    public struct Skipped: Decodable, Sendable, Equatable {
+        public let code: String
+        public let count: Int
+    }
+    /// an entered lot the imported purchases explain: set aside, not deleted
+    public struct SetAside: Decodable, Sendable, Equatable {
+        public let ticker: String?
+        public let acquiredOn: String
+        public let quantity: Double
+        public let costCents: Int
+    }
+    public let dryRun: Bool
+    /// the first day of the account's Plaid history: the report's rows settling from then on come from the bank sync
+    public let plaidFrom: String?
+    public let securities: [Security]
+    public let rows: [String: Int]
+    public let contributions: [Contribution]
+    /// imported Roth contributions already entered by hand, not counted again
+    public let rothAlreadyEntered: Int
+    public let notImported: [Skipped]
+    /// rows settling from plaidFrom on: the bank sync has that period
+    public let coveredByPlaid: Int
+    /// rows matched one to one to Plaid's rows: contributions anywhere, others settling just before plaidFrom
+    public let boundaryMatched: Int
+    public let supersededLots: [SetAside]
+}
+
 public struct APIErrorBody: Codable, Sendable, Equatable {
     public let code: String
     public let message: String

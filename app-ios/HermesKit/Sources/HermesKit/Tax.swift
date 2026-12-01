@@ -96,11 +96,15 @@ public struct TaxSale: Decodable, Sendable, Equatable {
 }
 
 /// All shares held before the history that no entered lot covers, where past sales took some: those sales' date and cost are unknown.
-public struct TaxUnresolvedShares: Decodable, Sendable, Equatable {
+public struct TaxUnresolvedShares: Decodable, Sendable, Equatable, Identifiable {
     public let accountId: String
     public let securityId: String
     public let ticker: String?
     public let quantity: Double
+    /// one imported received row's shares, some sold (older servers: nil)
+    public let receivedId: String?
+    public let receivedOn: String?
+    public var id: String { "\(accountId)|\(securityId)|\(receivedId ?? "")" }
 }
 
 public struct TaxLots: Decodable, Sendable, Equatable {
@@ -134,8 +138,11 @@ public struct TaxLotBody: Codable, Sendable, Equatable {
     public var acquiredOn: String
     public var quantity: Double
     public var costCents: Int
-    public init(accountId: String, securityId: String, acquiredOn: String, quantity: Double, costCents: Int) {
-        (self.accountId, self.securityId, self.acquiredOn, self.quantity, self.costCents) = (accountId, securityId, acquiredOn, quantity, costCents)
+    /// the imported "received" row whose shares the lot is
+    public var receivedId: String?
+    public init(accountId: String, securityId: String, acquiredOn: String, quantity: Double, costCents: Int, receivedId: String? = nil) {
+        (self.accountId, self.securityId, self.acquiredOn) = (accountId, securityId, acquiredOn)
+        (self.quantity, self.costCents, self.receivedId) = (quantity, costCents, receivedId)
     }
 }
 

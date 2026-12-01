@@ -119,6 +119,11 @@ extension APIClient {
         try await write("POST", "/v1/imports/apple-card", body: AppleCardImportBody(csv: csv), key: idempotencyKey, timeout: 60)
     }
 
+    public func importBrokerHistory(accountId: String, csv: String, dryRun: Bool, idempotencyKey: String) async throws -> BrokerImportResult {
+        let body = BrokerImportBody(accountId: accountId, csv: csv, dryRun: dryRun)
+        return try await write("POST", "/v1/imports/broker-activity", body: body, key: idempotencyKey, timeout: 60)
+    }
+
     public func inbox() async throws -> InboxList { try decode(try await getData("/v1/receipts/inbox")) }
 
     /// The id comes from the phone, so a retry after a lost reply can't add the receipt twice.

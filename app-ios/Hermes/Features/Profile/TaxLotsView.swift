@@ -11,6 +11,7 @@ struct TaxLotsView: View {
     var body: some View {
         List {
             InlineError(message: error)
+            Section { BrokerImportRow { await load() } }
             if let lots {
                 let accounts = Array(Set(lots.lots.map(\.accountId)).union(lots.methods.keys).union(lots.unresolved.map(\.accountId)))
                     .sorted { model.accountName($0) < model.accountName($1) }
@@ -20,7 +21,7 @@ struct TaxLotsView: View {
                         LotMethodRow(accountId: account, method: lots.methods[account], inferred: lots.inferred[account] ?? true,
                                      matched: lots.basisMatched[account] ?? true) { await load() }
                         ForEach(lots.lots.filter { $0.accountId == account }) { LotRow(lot: $0) { await load() } }
-                        ForEach(lots.unresolved.filter { $0.accountId == account }, id: \.securityId) { UnresolvedRow(shares: $0) { await load() } }
+                        ForEach(lots.unresolved.filter { $0.accountId == account }) { UnresolvedRow(shares: $0) { await load() } }
                     }
                 }
             } else if error == nil {
@@ -95,7 +96,8 @@ private struct LotMethodRow: View {
     }
 }
 
-/// A lot; an unverified one offers "Enter date and cost", and one the owner entered swipes to delete.
+/// A lot; an unverified one offers "Enter date and cost" (for received shares, prefilled with the day they arrived), and one the owner entered
+/// swipes to delete.
 private struct LotRow: View {
     let lot: TaxLot
     let onChange: () async -> Void
@@ -103,17 +105,19 @@ private struct LotRow: View {
 
     var body: some View {
         let unverified = lot.status == "unverified"
+        let receivedId = lot.id.hasPrefix("received:") ? String(lot.id.dropFirst("received:".count)) : nil
         let row = VStack(alignment: .leading, spacing: Space.xs) {
             ListRow(title: "\(lot.ticker ?? "Security") · \(lot.quantity.formatted()) shares",
-                    subtitle: lot.acquiredOn.map { "Bought \(DayText.display($0))" } ?? "Date unknown") {
+                    subtitle: lot.acquiredOn.map { "\(receivedId == nil ? "Bought" : "Received") \(DayText.display($0))" } ?? "Date unknown") {
                 MoneyText(cents: lot.costCents, colored: false)
             }
-            if unverified, lot.id.hasPrefix("unverified:") { Button("Enter date and cost") { entering = true } }
+            if unverified, lot.id.hasPrefix("unverified:") || receivedId != nil { Button("Enter date and cost") { entering = true } }
             if unverified { Text("Unverified: sales that touch it are blocked").textStyle(.caption, color: Palette.loss) }
         }
         .listRowBackground(unverified ? Palette.loss.opacity(0.15) : nil)
         .sheet(isPresented: $entering) {
-            EnterLotForm(accountId: lot.accountId, securityId: lot.securityId, quantity: lot.quantity, onChange: onChange)
+            EnterLotForm(accountId: lot.accountId, securityId: lot.securityId, quantity: lot.quantity, acquiredOn: receivedId.flatMap { _ in lot.acquiredOn },
+                         receivedId: receivedId, onChange: onChange)
         }
         // only the owner's entries can be deleted; the seeded unverified lot and lots from the history can't
         if let entryId = lot.entryId {
@@ -127,7 +131,7 @@ private struct LotRow: View {
     }
 }
 
-/// Shares held before the history, some sold since: entering their date and cost settles those sales' cost.
+/// Shares held before the history (or received with no cost), some sold since: entering their date and cost settles those sales' cost.
 private struct UnresolvedRow: View {
     let shares: TaxUnresolvedShares
     let onChange: () async -> Void
@@ -135,31 +139,34 @@ private struct UnresolvedRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.xs) {
-            ListRow(title: "\(shares.ticker ?? "Security") · \(shares.quantity.formatted()) shares bought before the trade history",
-                    subtitle: "Date and cost unknown")
+            let what = shares.receivedOn.map { "received \(DayText.display($0))" } ?? "bought before the trade history"
+            ListRow(title: "\(shares.ticker ?? "Security") · \(shares.quantity.formatted()) shares \(what)", subtitle: "Date and cost unknown")
             Button("Enter date and cost") { entering = true }
             Text("Some were sold: those sales' cost is unknown").textStyle(.caption, color: Palette.loss)
         }
         .listRowBackground(Palette.loss.opacity(0.15))
         .sheet(isPresented: $entering) {
-            EnterLotForm(accountId: shares.accountId, securityId: shares.securityId, quantity: shares.quantity, onChange: onChange)
+            EnterLotForm(accountId: shares.accountId, securityId: shares.securityId, quantity: shares.quantity, acquiredOn: shares.receivedOn,
+                         receivedId: shares.receivedId, onChange: onChange)
         }
     }
 }
 
-/// A lot for shares held before the history.
+/// A lot for shares held before the history, or for one received row's shares.
 private struct EnterLotForm: View {
     @Environment(AppModel.self) private var model
     let accountId: String
     let securityId: String
     let quantity: Double
+    var acquiredOn: String?
+    var receivedId: String?
     let onChange: () async -> Void
 
     var body: some View {
-        EditForm(title: "Enter date and cost", fields: Self.fields, original: LotDraft(quantity: quantity)) { draft, key in
+        EditForm(title: "Enter date and cost", fields: Self.fields, original: LotDraft(acquiredOn: acquiredOn, quantity: quantity)) { draft, key in
             guard let date = draft.acquiredOn, let quantity = draft.quantity, let cost = draft.costCents else { return }
             try await model.client?.addTaxLot(TaxLotBody(accountId: accountId, securityId: securityId, acquiredOn: date,
-                                                         quantity: quantity, costCents: cost), idempotencyKey: key)
+                                                         quantity: quantity, costCents: cost, receivedId: receivedId), idempotencyKey: key)
             await onChange()
         }
     }
@@ -175,4 +182,155 @@ private struct EnterLotForm: View {
         .init(key: "quantity", label: "Shares", kind: .number(\.quantity), required: true),
         .init(key: "costCents", label: "Total cost", kind: .money(\.costCents), required: true),
     ]
+}
+
+/// A broker's account activity report fills in the history before the bank sync's: a dry run shows what it would do, and only Import writes.
+private struct BrokerImportRow: View {
+    let onChange: () async -> Void
+    @State private var importing = false
+
+    var body: some View {
+        Button("Import broker history…") { importing = true }
+            .sheet(isPresented: $importing) { BrokerImportSheet(onChange: onChange) }
+    }
+}
+
+private struct BrokerImportSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let onChange: () async -> Void
+    @State private var accountId: String?
+    @State private var choosing = false
+    @State private var csv: String?
+    @State private var summary: BrokerImportResult?
+    /// the account and file the summary is for: Import imports only what was previewed
+    @State private var previewed: [String]?
+    @State private var busy = false
+    @State private var error: String?
+    @State private var writes = WriteGuard()
+
+    var body: some View {
+        let ready = summary?.dryRun == true && previewed == [accountId, csv].compactMap { $0 }
+        Sheet(title: "Broker history", saveTitle: "Import", canSave: ready, busy: busy, unresolved: writes.unresolved, dirty: ready,
+              onCancel: { dismiss() }, onSave: { Task { await run(dryRun: false) } }) { // swiftlint:disable:this multiple_closures_with_trailing_closure
+            Section {
+                Picker("Account", selection: $accountId) {
+                    Text("Choose").tag(String?.none)
+                    ForEach(model.accounts.filter { $0.type == "investment" && !$0.hidden }) { Text(model.accountName($0.id)).tag(Optional($0.id)) }
+                }
+                Button("Choose the activity report…") { choosing = true }
+                    .disabled(accountId == nil)
+                    .fileImporter(isPresented: $choosing, allowedContentTypes: [.commaSeparatedText]) { pick($0) }
+            } footer: {
+                Text("The broker's account activity CSV for this account. Nothing is imported until you tap Import.")
+            }
+            InlineError(message: error)
+            if let summary { SummarySections(summary: summary) }
+        }
+        .onChange(of: accountId) { (csv, summary) = (nil, nil) }
+    }
+
+    private func pick(_ result: Result<URL, Error>) {
+        do {
+            let url = try result.get()
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            (csv, summary, error) = (nil, nil, nil)
+            csv = try CSVImportQueue.read(url)
+            writes = WriteGuard()
+            Task { await run(dryRun: true) }
+        } catch {
+            self.error = errorMessage(error)
+        }
+    }
+
+    private func run(dryRun: Bool) async {
+        guard let client = model.client, let accountId, let csv else { return }
+        busy = true
+        defer { busy = false }
+        error = nil
+        do {
+            let key = dryRun ? UUID().uuidString : writes.key
+            let result = try await client.importBrokerHistory(accountId: accountId, csv: csv, dryRun: dryRun, idempotencyKey: key)
+            // a preview of an account or file no longer chosen is dropped
+            guard !dryRun || (self.accountId == accountId && self.csv == csv) else { return }
+            (summary, previewed) = (result, [accountId, csv])
+            if !dryRun {
+                writes.didSucceed()
+                await onChange()
+            }
+        } catch ClientError.api(404, _) {
+            self.error = "Update the server to import broker history"
+        } catch {
+            if !dryRun { writes.didFail(error) }
+            self.error = writes.unresolved ? "Couldn't confirm the import. Tap Import again to finish; it won't be applied twice." : errorMessage(error)
+        }
+    }
+}
+
+private struct SummarySections: View {
+    let summary: BrokerImportResult
+
+    var body: some View {
+        let will = summary.dryRun
+        // the file's shares with nothing held here: likely another account's report
+        let foreign = summary.securities.filter { $0.status == "unmatched" && $0.heldShares == 0 && $0.importedShares > 0.0001 }.count
+        if foreign > 0 {
+            Text("This report doesn't match this account's holdings for \(foreign) securities — check the account").textStyle(.subhead, color: Palette.loss)
+        }
+        Section {
+            ForEach(summary.securities, id: \.securityId) { s in
+                VStack(alignment: .leading, spacing: Space.xs) {
+                    ListRow(title: s.label, subtitle: "\(s.importedShares.formatted()) shares from the report · \(s.heldShares.formatted()) held")
+                    if let note = Self.status[s.status] { Text(note).textStyle(.caption, color: Palette.loss) }
+                }
+            }
+        } header: {
+            Text(will ? "Would import" : "Imported")
+        } footer: {
+            let from = summary.plaidFrom.map { " settling from \(DayText.display($0)) on" } ?? ""
+            Text("Rows the bank sync already has: \(summary.coveredByPlaid)\(from), and \(summary.boundaryMatched) more matched one to one to its rows.")
+        }
+        if !summary.supersededLots.isEmpty {
+            Section {
+                ForEach(Array(summary.supersededLots.enumerated()), id: \.offset) { _, lot in
+                    ListRow(title: "\(lot.ticker ?? "Security") · \(lot.quantity.formatted()) shares", subtitle: "Bought \(DayText.display(lot.acquiredOn))") {
+                        MoneyText(cents: lot.costCents, colored: false)
+                    }
+                }
+            } header: {
+                Text("Your lots set aside")
+            } footer: {
+                Text("The report's purchases explain these shares. Your lots \(will ? "would be" : "are") kept and come back if those rows go.")
+            }
+        }
+        Section("Rows") {
+            ForEach(summary.rows.sorted { $0.key < $1.key }, id: \.key) { LabeledContent(Self.kinds[$0.key] ?? $0.key, value: "\($0.value)") }
+        }
+        if !summary.contributions.isEmpty || summary.rothAlreadyEntered > 0 {
+            Section {
+                ForEach(summary.contributions, id: \.taxYear) { c in
+                    LabeledContent("For \(String(c.taxYear))") { MoneyText(cents: c.amountCents, colored: false) }
+                }
+            } header: {
+                Text("Roth contributions")
+            } footer: {
+                if summary.rothAlreadyEntered > 0 { Text("\(summary.rothAlreadyEntered) you already entered by hand aren't counted again.") }
+            }
+        }
+        if !summary.notImported.isEmpty {
+            Section {
+                ForEach(summary.notImported, id: \.code) { LabeledContent($0.code, value: "\($0.count)") }
+            } header: {
+                Text("Not imported")
+            } footer: {
+                Text("Short options, reversed contributions, rows missing an amount and unknown kinds are left out, as are fees and transfers.")
+            }
+        }
+    }
+
+    static let status = ["partly": "Some held shares still need their date and cost", "unmatched": "The report adds up to more shares than are held"]
+    static let kinds = ["buy": "Buys", "sell": "Sales", "split": "Splits", "received": "Shares received (no cost)", "optionOpen": "Options opened",
+                        "optionClose": "Options closed", "optionExpire": "Options expired", "contribution": "IRA contributions", "dividend": "Dividends",
+                        "interest": "Interest", "lending": "Stock lending income"]
 }
