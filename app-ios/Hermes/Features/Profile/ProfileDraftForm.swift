@@ -22,6 +22,8 @@ struct ProfileDraftForm: View {
     private let recordId: String?
     /// a re-read of a kept document, not a fresh scan
     private let reread: Bool
+    /// what the read said, before a matched job's own values filled its blanks
+    private let readTexts: [String: String]
     /// after any write that saved
     private let onSaved: (() -> Void)?
 
@@ -84,6 +86,7 @@ struct ProfileDraftForm: View {
             { employer = e; return DraftField.texts(Self.stateW4Fields, b) }()
         }
         self.employer = employer
+        readTexts = texts
         _texts = State(initialValue: texts)
         _grants = State(initialValue: grants)
     }
@@ -113,6 +116,10 @@ struct ProfileDraftForm: View {
                     if [.taxForm, .payStub].contains(kind) {
                         Button("Save as new") { Task { await saveAsNew() } }
                         .disabled(locked)
+                    }
+                    // a second offer from the employer: the read as it was, grants and all, for a new job
+                    if kind == .offer {
+                        Button("This is a new job") { record = .gone; texts = readTexts }.disabled(locked || savedJobId != nil)
                     }
                 }
             }
@@ -167,7 +174,10 @@ struct ProfileDraftForm: View {
         }
         .task {
             await loadJobs()
-            if kind == .offer { _ = try? await matched() }
+            // a letter says less than the saved job knows (end date, state, note): blanks keep the job's values
+            if kind == .offer, record == nil, let job = (try? await matched())?.job {
+                for (key, text) in DraftField.texts(Self.jobFields, job.fields) where (texts[key] ?? "").isEmpty { texts[key] = text }
+            }
         }
         .onChange(of: jobId) { jobPicked = true }
     }
@@ -187,7 +197,9 @@ struct ProfileDraftForm: View {
         case .taxReturn: return "Updates the saved \([texts["year"], "return"].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " "))."
         case .w4: return jobId == recordId ? "Updates this job's saved W-4." : nil
         case .stateW4: return stateUpdate(recordId)
-        case .offer: return record?.job.flatMap { $0.title ?? $0.employer }.map { "Updates the saved job: \($0)." } ?? "Updates a saved job."
+        case .offer:
+            let job = record?.job.flatMap { $0.title ?? $0.employer }.map { "the saved job: \($0)" } ?? "a saved job"
+            return "Updates \(job)." + (reread ? "" : " This letter replaces any kept for it.")
         }
     }
 
