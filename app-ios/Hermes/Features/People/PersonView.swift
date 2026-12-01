@@ -54,7 +54,7 @@ struct PersonView: View {
                         HButton(title: "Call it even", kind: .secondary, busy: evenBusy) { confirmEven = true }
                             // on the button: on iOS 26 a dialog on a container is copied to every row
                             .confirmationDialog(evenQuestion(detail), isPresented: $confirmEven, titleVisibility: .visible) {
-                                Button("Call it even") { Task { await callEven(detail.person) } }
+                                Button("Call it even") { Task { await callEven(detail) } }
                             }
                         if detail.person.balanceCents > 0 { HButton(title: "Forgive…", kind: .secondary) { forgiving = detail.person } }
                     }
@@ -204,13 +204,16 @@ struct PersonView: View {
         return theyPaid ? "Write off \(amount) you owe \(name)?" : "Write off \(amount) \(name) overpaid?"
     }
 
-    private func callEven(_ person: Person) async {
+    private func callEven(_ detail: PersonDetail) async {
         guard let client = model.client else { return }
+        let person = detail.person
+        // dated like the newest thing it settles, so the write-off lands in that month's spending, not today's
+        let date = ((detail.openItems ?? []) + (detail.owedItems ?? [])).map(\.date).max() ?? DayText.ymd(.now)
         evenBusy = true
         defer { evenBusy = false }
         var message: String?
         do {
-            let body = ForgiveBody(amountCents: abs(person.balanceCents), date: DayText.ymd(.now), categoryId: nil, notes: nil)
+            let body = ForgiveBody(amountCents: abs(person.balanceCents), date: date, categoryId: nil, notes: nil)
             _ = try await client.forgive(personId: person.id, body: body, idempotencyKey: evenWrites.key)
             evenWrites.didSucceed()
             await model.refreshReferenceData()
