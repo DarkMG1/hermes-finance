@@ -185,16 +185,21 @@ struct ProfileCaptureFlow: View {
     @Environment(\.profileDrafting) private var drafting
     @Environment(\.dismiss) private var dismiss
     private let capture: Capture
-    /// what's left to review: pay stubs already saved are skipped
+    /// what's left to review: pay stubs already saved, and an offer whose job is, are skipped
     @State private var reads: [ProfileReadResult] = []
     @State private var skipped: Int?
     @State private var at = 0
     /// the job picked on the stub before, offered on the next
     @State private var jobId: String?
     @State private var byHand = false
-    /// stubs skipped as already saved whose pages aren't attached yet, each with its own key so a retry isn't applied twice
+    /// reads skipped as already saved whose pages aren't attached yet, each with its own key so a retry isn't applied twice
     @State private var attach: [(read: ProfileReadResult, key: String)] = []
     @State private var attaching = false
+    /// the saved job an offer's letter went to, and the read, for a review of its values when asked for
+    @State private var attachedTo: String?
+    @State private var kept: ProfileReadResult?
+    /// an offer's matched job went before its letter was attached: reviewed as a new job
+    @State private var jobGone = false
     private let reread: Bool
     private let onSaved: (() -> Void)?
 
@@ -219,23 +224,31 @@ struct ProfileCaptureFlow: View {
             } else if at < reads.count {
                 let read = reads[at]
                 ProfileDraftForm(kind: capture.kind, draft: read.draft, uncertain: Set(read.uncertain), step: reads.count > 1 ? (at + 1, reads.count) : nil,
-                                 jobId: jobId, note: at == 0 ? skippedNote : nil, documentId: read.documentId, recordId: read.recordId,
+                                 jobId: jobId, note: at == 0 ? skippedNote : nil, documentId: read.documentId, recordId: jobGone ? nil : read.recordId,
                                  reread: reread, onSaved: onSaved, next: at + 1 < reads.count ? { jobId = $0; at += 1 } : nil)
                     .id(at)
             } else if let skipped {
                 NavigationStack {
                     ContentUnavailableView(skipped == 1 ? "Already saved" : "All \(skipped) already saved", systemImage: "checkmark.circle",
-                                           description: Text(skipped == 1 ? "This pay stub is already saved." : "These pay stubs are already saved."))
-                        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+                                           description: Text(capture.kind == .offer
+                                               ? offerKept
+                                               : skipped == 1 ? "This pay stub is already saved." : "These pay stubs are already saved."))
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                            // the letter's values over the job's, when a revised letter or a job entered by hand needs them
+                            if let kept { ToolbarItem(placement: .bottomBar) { Button("Review values") { reads = [kept]; self.skipped = 0 } } }
+                        }
                 }
             } else if byHand || capture.pages.isEmpty {
                 ProfileDraftForm(kind: capture.kind, draft: .empty(capture.kind), uncertain: [])
             } else {
                 RedactionPreview(kind: capture.kind, originals: capture.pages, dropped: capture.dropped,
                                  onRead: { read in
-                                     reads = read.reads.filter { !$0.saved }
+                                     // a fresh offer the server matched is its saved job's letter: kept with it, the job as it is
+                                     let known = { (r: ProfileReadResult) in r.saved || (r.kind == .offer && r.recordId != nil) }
+                                     reads = read.reads.filter { !known($0) }
                                      skipped = read.reads.count - reads.count
-                                     attach = read.reads.filter(\.saved).map { ($0, UUID().uuidString) }
+                                     attach = read.reads.filter(known).map { ($0, UUID().uuidString) }
                                      // the spinner from the first frame, not a flash of the failure
                                      attaching = !attach.isEmpty
                                      Task { await keep() }
@@ -253,7 +266,8 @@ struct ProfileCaptureFlow: View {
                 if attaching {
                     ProgressView("Attaching the pages…")
                 } else {
-                    InlineError(message: attach.count == 1 ? "The pages weren't attached to 1 saved pay stub."
+                    InlineError(message: capture.kind == .offer ? "The letter wasn't attached to the saved job."
+                        : attach.count == 1 ? "The pages weren't attached to 1 saved pay stub."
                         : "The pages weren't attached to \(attach.count) saved pay stubs.")
                     Button("Retry") { Task { await keep() } }
                 }
@@ -263,23 +277,38 @@ struct ProfileCaptureFlow: View {
         }
     }
 
-    /// Stubs skipped as already saved still get these pages, as a re-scan of any other record does when saved.
+    /// Reads skipped as already saved still get these pages, as a re-scan of any other record does when saved.
     private func keep() async {
         attaching = true
         defer { attaching = false }
         guard let client = model.client else { return }
         var failed: [(read: ProfileReadResult, key: String)] = []
         for item in attach {
-            guard let id = item.read.recordId, let documentId = item.read.documentId, case .payStub(let body, _) = item.read.draft else { continue }
+            guard let id = item.read.recordId, let documentId = item.read.documentId else { continue }
             do {
-                _ = try await client.patchPayStub(id: id, body: body, from: body, documentId: documentId, idempotencyKey: item.key)
+                switch item.read.draft {
+                case .payStub(let body, _):
+                    _ = try await client.patchPayStub(id: id, body: body, from: body, documentId: documentId, idempotencyKey: item.key)
+                // nothing but the document: the job keeps every value it has
+                case .offer:
+                    let same = CreateJobBody()
+                    let saved = try await client.patchJob(id: id, body: same, from: same, documentId: documentId, idempotencyKey: item.key)
+                    (attachedTo, kept) = (saved.job.title ?? saved.job.employer, item.read)
+                default: continue
+                }
             } catch ClientError.api(status: 404, _) {
-                // deleted meanwhile: nothing to attach to
+                // deleted meanwhile: nothing to attach to, so an offer is reviewed as a new job
+                if capture.kind == .offer { (reads, skipped, jobGone) = ([item.read], 0, true) }
             } catch {
                 failed.append(item)
             }
         }
         attach = failed
+    }
+
+    private var offerKept: String {
+        guard let attachedTo else { return "The letter wasn't kept. The saved job is as it was." }
+        return "The letter is kept with \(attachedTo), in place of any kept before. The job's values are as they were."
     }
 
     private var skippedNote: String? {
