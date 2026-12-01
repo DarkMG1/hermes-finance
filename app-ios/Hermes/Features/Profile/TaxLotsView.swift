@@ -225,6 +225,7 @@ private struct BrokerImportSheet: View {
                 Text("The broker's account activity CSV for this account. Nothing is imported until you tap Import.")
             }
             InlineError(message: error)
+            if summary?.dryRun == false { Text("Imported. Close to see the lots.").textStyle(.headline, color: Palette.gain) }
             if let summary { SummarySections(summary: summary) }
         }
         .onChange(of: accountId) { (csv, summary) = (nil, nil) }
