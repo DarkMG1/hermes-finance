@@ -606,3 +606,17 @@ test('each assumption says whether an entry would clear it; the plain list carri
   assert.deepEqual([needs('No filing status in the profile: single assumed'), needs('No tuition entered: education credit not counted'),
     needs('Pay stub state not recorded; counted as XA'), needs('Bank interest not included')], [true, true, true, false]);
 });
+
+test("a removed brokerage's sale this year stays in the projection; its holding is not offered for sale", async () => {
+  const { deps, db } = await setup();
+  db.prepare("INSERT INTO items (id, plaid_item_id, institution_name, access_token_enc, removed_at) VALUES ('it', 'pit', 'Synthetic Bank', 'x', 'x')").run();
+  seedAccount(db, { id: 'brk', itemId: 'it', type: 'investment', subtype: 'brokerage' });
+  security(db, 'sx', 'SYNA');
+  buy(db, 'brk', 'sx', '2024-03-01', 2, $(1_000));
+  db.prepare("INSERT INTO investment_transactions (id, account_id, security_id, date, type, subtype, quantity, amount_cents, updated_at) VALUES ('s1', 'brk', 'sx', '2026-02-02', 'sell', 'sell', -1, ?, 'x')")
+    .run(-$(1_500));
+  holding(db, 'brk', 'sx', 1, $(2_000), $(500));
+  assert.equal(line(ret(project(deps, 2026, TODAY), 'federal'), 'capitalGain'), $(1_000));
+  const w = whatIf(deps, 2026, TODAY, { sell: [{ accountId: 'brk', securityId: 'sx', quantity: 1 }] });
+  assert.equal(w.blocked, 'No current holding to sell');
+});

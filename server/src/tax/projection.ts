@@ -6,7 +6,7 @@ import { advise, usd } from './advice.ts';
 import { computeFederal } from './federal.ts';
 import { federalFigures, stateFigures } from './figures.ts';
 import { getScenario, getTaxInputs } from './inputs.ts';
-import { buildLots, INVESTMENT, planSales, SHELTERED, type Sale } from './lots.ts';
+import { buildLots, planSales, SHELTERED, type Sale } from './lots.ts';
 import { futurePaychecks, stubLines, type Paycheck } from './paychecks.ts';
 import { computeState, type Residency, type StateInput } from './state.ts';
 import type { ReturnResult, TaxNote, TaxProjection, WhatIf } from './types.ts';
@@ -141,7 +141,7 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
   // ordinary dividends, long-term distributions long-term gains, interest interest
   const incomeYear = future ? thisYear : year;
   const cash = (db.prepare(`SELECT t.date, -t.amount_cents AS cents, lower(t.subtype) AS kind, a.subtype FROM investment_transactions t JOIN accounts a ON a.id = t.account_id
-    WHERE ${INVESTMENT} AND t.type = 'cash' AND (lower(t.subtype) LIKE ? OR lower(t.subtype) = 'interest' OR lower(t.subtype) LIKE '%capital gain%')
+    WHERE a.type = 'investment' AND t.type = 'cash' AND (lower(t.subtype) LIKE ? OR lower(t.subtype) = 'interest' OR lower(t.subtype) LIKE '%capital gain%')
       AND t.date BETWEEN ? AND ?`)
     .all(`%${PAYOUT}%`, `${incomeYear}-01-01`, `${incomeYear}-12-31`) as { date: string; cents: number; kind: string; subtype: string | null }[])
     .filter((d) => !SHELTERED.has((d.subtype ?? '').toLowerCase())).map((d) => ({ date: `${year}${d.date.slice(4)}`, cents: d.cents, kind: d.kind }));

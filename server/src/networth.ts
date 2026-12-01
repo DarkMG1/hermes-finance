@@ -36,9 +36,10 @@ const CARD_PAYMENT = 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT';
  *  account show it on different days. A card payment is a posted positive card row; its debit a payment-like posted row on a linked
  *  checking account (a transfer category, or uncategorized with Plaid's transfer-out or loan-payment category) of the opposite amount
  *  from 3 days before to 7 after; each row pairs once. The card shows it from its date, or from the day it reached Hermes if later (an
- *  imported statement moves the balance then). Card first: counted until the debit posts; unmatched, for 7 days only when the card was
- *  paid from a linked account in the previous 120 days. Checking first: added back until the card shows it, at most 7 days; unmatched,
- *  only for a debit Plaid calls a card payment from an account that paid a card in the previous 120 days. */
+ *  imported statement moves the balance then). A pair counts from the first effect to the second: card first, subtracted until the debit;
+ *  checking first, added back until the card shows it. Unmatched card payment: 7 days, only when the card was paid from a linked account
+ *  in the previous 120 days. Unmatched debit Plaid calls a card payment: added back 7 days, only from an account that paid a card in the
+ *  previous 120 days. */
 export function inTransit(db: Db): (day: string) => number {
   const payments = db.prepare(`SELECT t.account_id AS account, COALESCE(t.bank_date, t.date) AS date, date(t.created_at, 'localtime') AS seen, t.amount_cents AS cents
     FROM transactions t JOIN accounts a ON a.id = t.account_id
@@ -65,14 +66,10 @@ export function inTransit(db: Db): (day: string) => number {
     }
     return { p, from: p.seen && p.seen > p.date ? p.seen : p.date, debit };
   });
-  const back = (date: string, until: string, cents: number) => {
-    const week = addDays(date, 7);
-    return { from: date, to: until < week ? until : week, cents: -cents };
-  };
   const spans = [
     ...pairs.map(({ p, from, debit }) => (!debit ? { from, to: before(p.account, p.date) ? addDays(p.date, 7) : from, cents: p.cents }
-      : from <= debit.date ? { from, to: debit.date, cents: p.cents } : back(debit.date, from, p.cents))),
-    ...debits.filter((d) => d.card && !claimed.has(d.id) && before(d.account, d.date)).map((d) => back(d.date, '9999-12-31', d.cents)),
+      : from <= debit.date ? { from, to: debit.date, cents: p.cents } : { from: debit.date, to: from, cents: -p.cents })),
+    ...debits.filter((d) => d.card && !claimed.has(d.id) && before(d.account, d.date)).map((d) => ({ from: d.date, to: addDays(d.date, 7), cents: -d.cents })),
   ];
   return (day) => spans.reduce((sum, s) => (s.from <= day && day < s.to ? sum + s.cents : sum), 0);
 }

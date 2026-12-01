@@ -63,9 +63,6 @@ function take(lot: { quantity: number; costCents: number }, q: number): { quanti
 
 const pair = (accountId: string, securityId: string) => `${accountId}\u0000${securityId}`;
 
-/** An investment account that still counts for taxes: a removed bank's accounts are left out (its holdings no longer update). */
-export const INVESTMENT = "a.type = 'investment' AND NOT EXISTS (SELECT 1 FROM items i WHERE i.id = a.item_id AND i.removed_at IS NOT NULL)";
-
 function load(db: Db, asOf: string) {
   const secs = new Map((db.prepare('SELECT id, ticker, type, is_cash AS isCash FROM securities').all() as { id: string; ticker: string | null; type: string | null; isCash: number }[])
     .map((s) => [s.id, s]));
@@ -75,15 +72,15 @@ function load(db: Db, asOf: string) {
   // shortcut: split rows are skipped, so a split's new shares land in the unverified lot; handle splits if an account ever has one
   const rows = (db.prepare(`SELECT t.id, t.account_id AS accountId, t.security_id AS securityId, t.date, t.type, t.subtype, t.quantity, t.amount_cents AS amountCents
     FROM investment_transactions t JOIN accounts a ON a.id = t.account_id
-    WHERE ${INVESTMENT} AND t.security_id IS NOT NULL AND t.date <= ?
+    WHERE a.type = 'investment' AND t.security_id IS NOT NULL AND t.date <= ?
       AND ((t.type = 'buy' AND t.quantity > 0) OR (t.type = 'sell' AND t.quantity < 0) OR (t.type = 'transfer' AND t.quantity < 0))
     ORDER BY t.date, t.type, t.id`).all(asOf) as Row[])
     .filter((r) => !isCash(r.securityId) && !(r.subtype ?? '').toLowerCase().includes('split'));
   const holdings = (db.prepare(`SELECT h.account_id AS accountId, h.security_id AS securityId, h.quantity, h.cost_basis_cents AS basisCents
-    FROM holdings h JOIN accounts a ON a.id = h.account_id WHERE ${INVESTMENT}`).all() as { accountId: string; securityId: string; quantity: number; basisCents: number | null }[])
+    FROM holdings h JOIN accounts a ON a.id = h.account_id WHERE a.type = 'investment'`).all() as { accountId: string; securityId: string; quantity: number; basisCents: number | null }[])
     .filter((h) => !isCash(h.securityId));
   const entered = db.prepare(`SELECT e.id, e.account_id AS accountId, e.security_id AS securityId, e.acquired_on AS acquiredOn, e.quantity, e.cost_cents AS costCents
-    FROM lot_entries e JOIN accounts a ON a.id = e.account_id WHERE ${INVESTMENT} ORDER BY e.acquired_on, e.id`).all() as (Omit<Lot, 'ticker' | 'status'> & { acquiredOn: string })[];
+    FROM lot_entries e JOIN accounts a ON a.id = e.account_id WHERE a.type = 'investment' ORDER BY e.acquired_on, e.id`).all() as (Omit<Lot, 'ticker' | 'status'> & { acquiredOn: string })[];
 
   // shares held before the history = holding − the history's net (buys add, sells and transfers out remove); entered lots then come off
   const before = new Map<string, number>(holdings.map((h) => [pair(h.accountId, h.securityId), h.quantity]));
@@ -121,7 +118,7 @@ export function buildLots(db: Db, asOf: string): {
   /** stored buys (raw date) and the shares of each buy or entered lot ever used as a wash-sale replacement */
   buys: { id: string; securityId: string; date: string; quantity: number }[]; washUsed: Map<string, number>;
 } {
-  const accounts = db.prepare(`SELECT id, subtype, lot_method AS lotMethod FROM accounts a WHERE ${INVESTMENT}`)
+  const accounts = db.prepare("SELECT id, subtype, lot_method AS lotMethod FROM accounts WHERE type = 'investment'")
     .all() as { id: string; subtype: string | null; lotMethod: LotMethod | null }[];
   const sheltered = new Map(accounts.map((a) => [a.id, SHELTERED.has((a.subtype ?? '').toLowerCase())]));
   const { tickerOf, rows, holdings, entered, before, fits, mismatched } = load(db, asOf);
@@ -233,8 +230,10 @@ export function buildLots(db: Db, asOf: string): {
   const { lots, sales, washUsed, preSold } = run((id) => methods[id]!);
   const split = (p: string) => p.split('\u0000') as [string, string];
   const entryIds = new Set(entered.map((e) => e.id));
+  // a removed bank's sales happened and still count; its positions no longer update, so none is held or offered for sale
+  const gone = new Set(db.prepare('SELECT a.id FROM accounts a JOIN items i ON i.id = a.item_id WHERE i.removed_at IS NOT NULL').pluck().all() as string[]);
   return {
-    lots: lots.sort((a, b) => a.accountId.localeCompare(b.accountId) || a.securityId.localeCompare(b.securityId)
+    lots: lots.filter((l) => !gone.has(l.accountId)).sort((a, b) => a.accountId.localeCompare(b.accountId) || a.securityId.localeCompare(b.securityId)
       || byMethod('fifo', (l: Work) => `${l.acquiredOn ?? ''}${l.order}`)(a, b))
       .map(({ id, accountId, securityId, ticker, acquiredOn, quantity, costCents, status, order, base, replaced }) => ({
         id, accountId, securityId, ticker, acquiredOn, quantity, costCents, replaced, base, boughtOn: status === 'unverified' ? null : order,
@@ -248,7 +247,8 @@ export function buildLots(db: Db, asOf: string): {
       const [accountId, securityId] = split(p);
       return { accountId, securityId, ticker: tickerOf(securityId), quantity: before.get(p)! };
     }),
-    mismatched: [...mismatched].map((p) => { const [accountId, securityId] = split(p); return { accountId, securityId, ticker: tickerOf(securityId) }; }),
+    mismatched: [...mismatched].map(split).filter(([accountId]) => !gone.has(accountId))
+      .map(([accountId, securityId]) => ({ accountId, securityId, ticker: tickerOf(securityId) })),
     buys: rows.filter((r) => r.type === 'buy').map(({ id, securityId, date, quantity }) => ({ id, securityId, date, quantity })),
     washUsed,
   };

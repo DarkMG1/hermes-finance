@@ -381,9 +381,9 @@ test('an imported card payment counts from the day it reached Hermes: today, not
   seedTxn(db, { id: 'pay', accountId: 'card', date: '2026-03-11', amountCents: 600, ...PAYMENT });
   seen('old', '2026-03-14T12:00:00');
   seen('pay', '2026-03-14T12:00:00');
-  // the old one's debit came first: the card showed it only on import, so the debit is added back for its first week
-  assert.deepEqual(['2026-02-20', '2026-02-21', '2026-02-28', '2026-03-11', '2026-03-13', '2026-03-14', '2026-03-17'].map(inTransit(db)),
-    [0, -400, 0, 0, 0, 600, 600]);
+  // the old one's debit came first: the card showed it only on import, so the debit is added back until then
+  assert.deepEqual(['2026-02-20', '2026-02-21', '2026-03-01', '2026-03-13', '2026-03-14', '2026-03-17'].map(inTransit(db)),
+    [0, -400, -400, -400, 600, 600]);
   seedTxn(db, { id: 'debit', accountId: 'chk', date: '2026-03-15', amountCents: -600, ...PAYMENT });
   assert.deepEqual(['2026-03-14', '2026-03-15'].map(inTransit(db)), [600, 0]);
 });

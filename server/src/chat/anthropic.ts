@@ -95,7 +95,8 @@ function idleTimer(ms: number): Timer {
   let t: ReturnType<typeof setTimeout> | undefined;
   const timer = {
     signal: ctl.signal,
-    arm() { clearTimeout(t); t = setTimeout(() => ctl.abort(new DOMException('timed out', 'TimeoutError')), ms); },
+    // unref: the request itself keeps the process alive; a forgotten timer never does
+    arm() { clearTimeout(t); t = setTimeout(() => ctl.abort(new DOMException('timed out', 'TimeoutError')), ms).unref(); },
     disarm() { clearTimeout(t); },
   };
   timer.arm();

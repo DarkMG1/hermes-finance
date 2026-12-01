@@ -97,6 +97,24 @@ test('the daily read limit counts reads recorded in ai_usage, so a restart does 
   assert.equal(calls, 0);
 });
 
+test('reads that fail or time out free their slots: queued reads run and the queue empties', async () => {
+  const { deps } = makeTestDeps();
+  const failures = ['TIMEOUT', 'UNREACHABLE', 'HTTP_500'];
+  let calls = 0;
+  deps.receiptReader = { read: async () => {
+    calls += 1;
+    await new Promise((r) => setImmediate(r));
+    const code = failures.shift();
+    if (code) throw new ReaderError(code);
+    return { items: [{ name: 'Synthetic Pear', amountCents: 100 }], taxCents: 0, tipCents: 0, feesCents: 0, totalCents: 100, merchant: null, purchaseDate: null, model: 'm' };
+  } };
+  const results = await Promise.allSettled([1, 2, 3, 4, 5].map((i) => readReceipt(deps, `transaction:t${i}`, JPEG, true)));
+  assert.deepEqual(results.map((r) => r.status), ['rejected', 'rejected', 'rejected', 'fulfilled', 'fulfilled']);
+  assert.equal(calls, 5);
+  await readReceipt(deps, 'transaction:t6', JPEG, true);
+  assert.equal(calls, 6, 'both slots were free again');
+});
+
 const base = { HERMES_API_TOKEN: 'x'.repeat(32), HERMES_TOKEN_KEY: Buffer.alloc(32).toString('base64'), HERMES_DB_PATH: '/tmp/x.db', PLAID_CLIENT_ID: 'a', PLAID_SECRET: 'b' };
 
 test('config: the key turns reading on; the model defaults to Sonnet 5.5', () => {
