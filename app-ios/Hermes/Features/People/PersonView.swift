@@ -65,6 +65,12 @@ struct PersonView: View {
                         ForEach(openItems) { item in openRow(item) }
                     }
                 }
+                if let owed = detail.owedItems, !owed.isEmpty {
+                    Card {
+                        Text("You owe").textStyle(.headline)
+                        ForEach(owed) { item in openRow(item) }
+                    }
+                }
                 // what's still owed is in Open; everything else folds away until asked for
                 Card {
                     if detail.history.isEmpty {

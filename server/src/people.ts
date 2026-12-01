@@ -47,7 +47,12 @@ export function getPerson(db: Db, id: string): PersonDetail | null {
   });
   const spentOnThemCents = items.filter((t) => t.amount < 0 && !t.paid_by && !t.forgiven).reduce((s, t) => s - t.amount, 0);
   const forgivenCents = items.filter((t) => t.forgiven && t.amount > 0).reduce((s, t) => s + t.amount, 0);
-  return { person: toPerson(row, balance), history: history.reverse(), spentOnThemCents, forgivenCents, openItems: openItems(s, withReceipt) };
+  const owedItems = items.flatMap((t) => {
+    const leftCents = t.amount > 0 && !t.forgiven ? s.credit.get(entryKey(t.transaction_id, t.line_id)) ?? 0 : 0;
+    return leftCents > 0 ? [{ transactionId: t.transaction_id, lineId: t.line_id, date: t.date, payee: t.payee, totalCents: t.amount, leftCents,
+      hasReceipt: withReceipt.has(t.transaction_id), paybacks: [] }] : [];
+  });
+  return { person: toPerson(row, balance), history: history.reverse(), spentOnThemCents, forgivenCents, openItems: openItems(s, withReceipt), owedItems };
 }
 
 /** A new tag or payer must name a live person; an archived person stays valid in the same role on that transaction. */

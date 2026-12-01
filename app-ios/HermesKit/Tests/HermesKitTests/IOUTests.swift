@@ -16,11 +16,13 @@ private func item(_ id: String, left: Int, total: Int? = nil, date: String = "20
 @Test func personDecodesWithoutIOUFieldsFromOlderServer() throws {
     var json = try #require(JSONSerialization.jsonObject(with: fixture("person")) as? [String: Any])
     json.removeValue(forKey: "openItems")
+    json.removeValue(forKey: "owedItems")
     var history = try #require(json["history"] as? [[String: Any]])
     for i in history.indices { history[i].removeValue(forKey: "leftCents"); history[i].removeValue(forKey: "paidBack") }
     json["history"] = history
     let detail = try JSONDecoder().decode(PersonDetail.self, from: JSONSerialization.data(withJSONObject: json))
     #expect(detail.openItems == nil)
+    #expect(detail.owedItems == nil)
 }
 
 @Test func transactionDecodesIOUAndWithoutItFromOlderServer() throws {

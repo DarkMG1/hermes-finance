@@ -71,7 +71,8 @@ export function settle(entries: Tagged[], links: Link[], fifo = true): Settled {
     }
   }
   const open = [...items.values()];
-  for (const t of entries) {
+  // forgiveness is spent first, so credit left over (what the owner owes) sits on real money: a row they paid or a payback
+  for (const t of entries.toSorted((a, b) => b.forgiven - a.forgiven)) {
     if (!fifo && isPayback(t)) continue;
     const k = entryKey(t.transaction_id, t.line_id);
     let rest = credit.get(k) ?? 0;
