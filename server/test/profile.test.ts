@@ -171,24 +171,24 @@ test('state withholding forms: one per job and state, replaced whole, listed by 
   const job = (await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'current' })).json();
   assert.deepEqual((await get(`/v1/jobs/${job.id}`)).json().stateW4s, []);
   const stateForm = { signedOn: '2026-01-05', filingStatus: 'single', allowances: 1, additionalAllowances: 0, extraWithholdingCents: 1000, exempt: false };
-  const put = await send('PUT', `/v1/jobs/${job.id}/state-w4/XA`, stateForm, 'ca');
+  const put = await send('PUT', `/v1/jobs/${job.id}/state-w4/XA`, stateForm, 'xa');
   assert.deepEqual([put.statusCode, put.json()], [200, { ...stateForm, state: 'XA', jobId: job.id, updatedAt: '2026-03-15T12:00:00.000Z' }]);
-  assert.deepEqual((await send('PUT', `/v1/jobs/${job.id}/state-w4/XA`, stateForm, 'ca')).json(), put.json(), 'one write per Idempotency-Key');
-  await send('PUT', `/v1/jobs/${job.id}/state-w4/NY`, { allowances: 2 });
-  assert.equal((await send('PUT', `/v1/jobs/${job.id}/state-w4/OR`, { additionalAllowances: 999 })).json().additionalAllowances, 999, 'a state form often says 999 for no withholding');
-  await send('DELETE', `/v1/jobs/${job.id}/state-w4/OR`);
+  assert.deepEqual((await send('PUT', `/v1/jobs/${job.id}/state-w4/XA`, stateForm, 'xa')).json(), put.json(), 'one write per Idempotency-Key');
+  await send('PUT', `/v1/jobs/${job.id}/state-w4/XB`, { allowances: 2 });
+  assert.equal((await send('PUT', `/v1/jobs/${job.id}/state-w4/XC`, { additionalAllowances: 999 })).json().additionalAllowances, 999, 'a state form often says 999 for no withholding');
+  await send('DELETE', `/v1/jobs/${job.id}/state-w4/XC`);
   const replaced = (await send('PUT', `/v1/jobs/${job.id}/state-w4/XA`, { filingStatus: 'married' })).json();
   assert.deepEqual([replaced.filingStatus, replaced.allowances, replaced.exempt], ['married', null, null], 'a new form replaces that state\'s old one');
   assert.deepEqual((await get(`/v1/jobs/${job.id}`)).json().stateW4s.map((w: { state: string; allowances: number | null }) => [w.state, w.allowances]),
-    [['XA', null], ['NY', 2]]);
-  for (const [url, body, field] of [[`/v1/jobs/${job.id}/state-w4/ca`, {}, 'state'], [`/v1/jobs/${job.id}/state-w4/XA`, { allowances: -1 }, 'allowances'], [`/v1/jobs/${job.id}/state-w4/XA`, { additionalAllowances: 1000 }, 'additionalAllowances'],
-    [`/v1/jobs/${job.id}/state-w4/XA`, { filingStatus: 'married_joint' }, 'filingStatus'], [`/v1/jobs/${job.id}/state-w4/XA`, { state: 'NY' }, undefined]] as const) {
+    [['XA', null], ['XB', 2]]);
+  for (const [url, body, field] of [[`/v1/jobs/${job.id}/state-w4/xa`, {}, 'state'], [`/v1/jobs/${job.id}/state-w4/XA`, { allowances: -1 }, 'allowances'], [`/v1/jobs/${job.id}/state-w4/XA`, { additionalAllowances: 1000 }, 'additionalAllowances'],
+    [`/v1/jobs/${job.id}/state-w4/XA`, { filingStatus: 'married_joint' }, 'filingStatus'], [`/v1/jobs/${job.id}/state-w4/XA`, { state: 'XB' }, undefined]] as const) {
     const r = await send('PUT', url, body);
     assert.deepEqual([r.statusCode, r.json().field], [400, field], url + JSON.stringify(body));
   }
   assert.equal((await send('PUT', '/v1/jobs/missing/state-w4/XA', {})).statusCode, 404);
-  assert.equal((await send('DELETE', `/v1/jobs/${job.id}/state-w4/NY`)).statusCode, 200);
-  assert.equal((await send('DELETE', `/v1/jobs/${job.id}/state-w4/NY`)).statusCode, 404);
+  assert.equal((await send('DELETE', `/v1/jobs/${job.id}/state-w4/XB`)).statusCode, 200);
+  assert.equal((await send('DELETE', `/v1/jobs/${job.id}/state-w4/XB`)).statusCode, 404);
   await send('DELETE', `/v1/jobs/${job.id}`);
   assert.equal(count(db, 'state_w4s'), 0, "a deleted job's state forms go with it");
 });
@@ -204,7 +204,7 @@ test('028 keeps AI usage rows, lets the profile reader record, and allows one pr
   const ins = db.prepare("INSERT INTO ai_usage (at, month, key, feature, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_microdollars) VALUES ('x', '2026-03', 'main', ?, 'm', 1, 1, 0, 0, 7)");
   ins.run('receipt');
   ins.run('chat');
-  assert.equal(migrate(db), 36);
+  assert.equal(migrate(db), 38);
   assert.deepEqual(db.prepare('SELECT id, feature, cost_microdollars AS c FROM ai_usage ORDER BY id').all(), [{ id: 1, feature: 'receipt', c: 7 }, { id: 2, feature: 'chat', c: 7 }]);
   ins.run('profile');
   assert.throws(() => ins.run('other'), /CHECK/);
@@ -268,13 +268,38 @@ const stub = { payDate: '2026-03-13', periodStart: '2026-02-28', periodEnd: '202
 /** another stub with the same pay date and net, so not a duplicate */
 const twinStub = { ...stub, grossCents: 400001, federalCents: 50001 };
 
+test('a job keeps the state it is worked in', async () => {
+  const { send } = setup();
+  const job = (await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'offered', state: 'XB' })).json();
+  assert.equal(job.state, 'XB');
+  assert.equal((await send('PATCH', `/v1/jobs/${job.id}`, { state: null })).json().state, null);
+  assert.equal((await send('PATCH', `/v1/jobs/${job.id}`, { state: 'xb' })).json().field, 'state');
+});
+
+test('pay stub state lines: several states, the single fields from them, and older apps writing the single fields', async () => {
+  const { send } = setup();
+  const lines = [{ state: 'XA', withheldCents: 10000, wagesCents: null }, { state: 'XB', withheldCents: 5000, wagesCents: 150000 }];
+  const made = (await send('POST', '/v1/pay-stubs', { ...stub, state: 'XB', states: lines })).json();
+  assert.deepEqual([made.states, made.state, made.stateCents], [lines, 'XA', 15000], 'the first line is the single state; stateCents their total');
+  // an older app's edit leaves the lines alone, unless it changes the single state fields
+  assert.deepEqual((await send('PATCH', `/v1/pay-stubs/${made.id}`, { netCents: 280001 })).json().states, lines);
+  const old = (await send('PATCH', `/v1/pay-stubs/${made.id}`, { stateCents: 14000, otherDeductionsCents: 1400 })).json();
+  assert.deepEqual([old.state, old.states], ['XA', [{ state: 'XA', withheldCents: 14000, wagesCents: null }]]);
+  const legacy = (await send('POST', '/v1/pay-stubs', { ...stub, payDate: '2026-02-27', state: 'XB' })).json();
+  assert.deepEqual(legacy.states, [{ state: 'XB', withheldCents: 15000, wagesCents: null }], 'a write without lines saves one');
+  assert.deepEqual((await send('PATCH', `/v1/pay-stubs/${legacy.id}`, { states: lines.toReversed() })).json().states, lines.toReversed());
+  for (const states of [[{ ...lines[0], withheldCents: 9000 }, lines[1]], [lines[0], { ...lines[1], state: 'XA' }]]) {
+    assert.equal((await send('POST', '/v1/pay-stubs', { ...stub, payDate: '2026-01-30', states })).statusCode, 400);
+  }
+});
+
 test('pay stubs: create, validate the parts against net, patch, delete; the job detail lists them newest first', async () => {
   const { get, send } = setup();
   const job = (await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'current' })).json();
   const made = await send('POST', '/v1/pay-stubs', { ...stub, jobId: job.id }, 'stub');
   assert.equal(made.statusCode, 201);
   const s = made.json();
-  assert.deepEqual(s, { ...stub, id: s.id, jobId: job.id, otherPayCents: 0, ytdGrossCents: null, state: null, transactionIds: [], createdAt: '2026-03-15T12:00:00.000Z' });
+  assert.deepEqual(s, { ...stub, id: s.id, jobId: job.id, otherPayCents: 0, ytdGrossCents: null, state: null, transactionIds: [], states: [], createdAt: '2026-03-15T12:00:00.000Z' });
   const withState = await send('POST', '/v1/pay-stubs', { ...stub, payDate: '2026-02-27', state: 'XA' });
   assert.equal(withState.json().state, 'XA', 'the state its income tax went to');
   assert.equal((await send('PATCH', `/v1/pay-stubs/${withState.json().id}`, { state: 'ca' })).json().field, 'state');

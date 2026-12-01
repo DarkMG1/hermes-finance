@@ -473,7 +473,6 @@ extension ProfileDraftForm {
         .init(key: "periodEnd", label: "Period end", kind: .date(\.periodEnd)),
         .init(key: "grossCents", label: "Gross pay", kind: .money(\.grossCents)),
         .init(key: "federalCents", label: "Federal tax", kind: .money(\.federalCents)),
-        .init(key: "stateCents", label: "State tax", kind: .money(\.stateCents)),
         .init(key: "socialSecurityCents", label: "Social Security", kind: .money(\.socialSecurityCents)),
         .init(key: "medicareCents", label: "Medicare", kind: .money(\.medicareCents)),
         .init(key: "retirementCents", label: "Retirement", kind: .money(\.retirementCents)),
@@ -481,7 +480,7 @@ extension ProfileDraftForm {
         .init(key: "otherPayCents", label: "Other pay after tax", kind: .money(\.otherPayCents)),
         .init(key: "netCents", label: "Net pay", kind: .money(\.netCents)),
         .init(key: "ytdGrossCents", label: "Gross year to date", kind: .money(\.ytdGrossCents)),
-        .init(key: "state", label: "State tax went to (state code)", kind: .code(\.state)),
+        .init(key: "states", label: "State tax", kind: .lines(\.stateLines)),
     ]
 
     /// a saved stub's job, to give one to a stub saved without
@@ -494,6 +493,7 @@ extension ProfileDraftForm {
         .init(key: "title", label: "Title", kind: .text(\.title)),
         .init(key: "startDate", label: "Start date", kind: .date(\.startDate)),
         .init(key: "endDate", label: "End date", kind: .date(\.endDate)),
+        .init(key: "state", label: "Work state (blank: where I live)", kind: .code(\.state)),
         .init(key: "baseCents", label: "Base pay a year", kind: .money(\.baseCents)),
         .init(key: "monthlyCents", label: "Monthly salary", kind: .money(\.monthlyCents)),
         .init(key: "hourlyCents", label: "Hourly rate", kind: .money(\.hourlyCents)),

@@ -40,6 +40,9 @@ public enum ClientError: Error, Equatable, Sendable {
         switch self {
         case .api(401, _): "The server rejected the token."
         case .api(_, let body) where body.code == "AI_CREDITS_EXHAUSTED": "AI credits used up for this month"
+        case .api(_, let body) where body.code == "AI_BUDGET_REACHED": "Monthly AI budget reached"
+        // a server older than the app refuses a field it doesn't know yet
+        case .api(400, let body) where body.message.hasPrefix("request: Unrecognized key"): "Update the server to save this"
         // the server's messages start lowercase, for logs and for joining into sentences
         case .api(_, let body): body.message.prefix(1).uppercased() + body.message.dropFirst()
         case .transport: "Can't reach the server."

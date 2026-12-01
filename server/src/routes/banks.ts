@@ -7,10 +7,16 @@ import { parseBody } from '../validate.ts';
 import { idempotentAsync } from '../idempotency.ts';
 import { decryptToken, encryptToken } from '../crypto.ts';
 import { syncItem } from '../sync/run.ts';
-import type { LinkTokenOpts } from '../plaid/port.ts';
+import { PlaidError, type LinkTokenOpts } from '../plaid/port.ts';
 import { listBanks } from './sync.ts';
 
 const SESSION_TTL_MS = 30 * 60 * 1000;
+const GONE = new Set(['ITEM_NOT_FOUND', 'INVALID_ACCESS_TOKEN']);
+// Plaid's lifetime limit counts removed Items too
+const itemsUsed = (deps: Deps) => deps.db.prepare('SELECT COUNT(*) FROM items').pluck().get() as number;
+
+const itemLimitReached = (deps: Deps) =>
+  new ApiError(409, 'ITEM_LIMIT_REACHED', `all ${deps.config.plaidItemLimit} Plaid bank links are used`);
 
 function bankById(deps: Deps, itemId: string) {
   const b = listBanks(deps).find((x) => x.itemId === itemId);
@@ -22,13 +28,35 @@ export function bankRoutes(app: FastifyInstance, deps: Deps): void {
   const { db } = deps;
 
   app.get('/v1/banks', async () => listBanks(deps));
+  app.get('/v1/plaid/items', async () => ({ used: itemsUsed(deps), limit: deps.config.plaidItemLimit }));
+
+  app.delete<{ Params: { id: string } }>('/v1/banks/:id', async (req, reply) => {
+    const r = await idempotentAsync(deps, req, async () => {
+      const item = db.prepare('SELECT access_token_enc, removed_at FROM items WHERE id = ?').get(req.params.id) as { access_token_enc: string; removed_at: string | null } | undefined;
+      if (!item) throw new ApiError(404, 'NOT_FOUND', 'bank not found');
+      if (!item.removed_at) {
+        // already gone at Plaid: mark it removed here too
+        await deps.plaid.itemRemove(decryptToken(item.access_token_enc, deps.config.tokenKey))
+          .catch((e) => { if (!(e instanceof PlaidError && GONE.has(e.code))) throw e; });
+        db.transaction(() => {
+          db.prepare('UPDATE items SET removed_at = ? WHERE id = ?').run(deps.now().toISOString(), req.params.id);
+          db.prepare('UPDATE accounts SET hidden = 1, hidden_by_removal = 1 WHERE item_id = ? AND hidden = 0').run(req.params.id);
+          // its bills end now, as a stream Plaid stopped does, instead of lingering until they miss two charges
+          db.prepare('UPDATE recurring_streams SET is_active = 0 WHERE item_id = ?').run(req.params.id);
+        })();
+      }
+      return { status: 200, body: { ok: true } };
+    });
+    return reply.code(r.status).send(r.body);
+  });
 
   app.post('/v1/plaid/link-sessions', async (req, reply) => {
     const body = parseBody(CreateLinkSessionBody, req.body);
     const r = await idempotentAsync(deps, req, async () => {
       let opts: LinkTokenOpts = { mode: 'create' };
+      if (body.mode === 'create' && itemsUsed(deps) >= deps.config.plaidItemLimit) throw itemLimitReached(deps);
       if (body.mode === 'update') {
-        const item = db.prepare('SELECT access_token_enc, investments_status FROM items WHERE id = ?').get(body.itemId) as
+        const item = db.prepare('SELECT access_token_enc, investments_status FROM items WHERE id = ? AND removed_at IS NULL').get(body.itemId) as
           { access_token_enc: string; investments_status: string | null } | undefined;
         if (!item) throw new ApiError(404, 'NOT_FOUND', 'bank not found');
         opts = {
@@ -67,16 +95,26 @@ export function bankRoutes(app: FastifyInstance, deps: Deps): void {
         const enc = encryptToken(ex.accessToken, deps.config.tokenKey);
         itemId = db.transaction(() => {
           const existing = db.prepare('SELECT id FROM items WHERE plaid_item_id = ?').get(ex.itemId) as { id: string } | undefined;
+          // checked again here, atomically: two links started below the limit can't both add an Item
+          if (!existing && itemsUsed(deps) >= deps.config.plaidItemLimit) return null;
           const id = existing?.id ?? randomUUID();
-          if (existing) db.prepare("UPDATE items SET access_token_enc = ?, status = 'ok', last_error_code = NULL WHERE id = ?").run(enc, id);
+          if (existing) {
+            db.prepare("UPDATE items SET access_token_enc = ?, status = 'ok', last_error_code = NULL, removed_at = NULL WHERE id = ?").run(enc, id);
+            db.prepare('UPDATE accounts SET hidden = 0, hidden_by_removal = 0 WHERE item_id = ? AND hidden_by_removal = 1').run(id);
+          }
           else db.prepare('INSERT INTO items (id, plaid_item_id, institution_name, access_token_enc) VALUES (?, ?, ?, ?)').run(id, ex.itemId, result.institutionName ?? 'Bank', enc);
           db.prepare('UPDATE link_sessions SET item_id = ?, completed_at = ? WHERE id = ?').run(id, deps.now().toISOString(), s.id);
           return id;
         })();
+        if (!itemId) {
+          await deps.plaid.itemRemove(ex.accessToken).catch(() => console.error(`[hermes] removing Plaid item ${ex.itemId} over the limit failed: remove it by hand`));
+          throw itemLimitReached(deps);
+        }
       } else {
         if (!itemId) throw new Error('update session without item');
         db.transaction(() => {
-          db.prepare("UPDATE items SET status = 'ok', last_error_code = NULL WHERE id = ?").run(itemId);
+          const live = db.prepare("UPDATE items SET status = 'ok', last_error_code = NULL WHERE id = ? AND removed_at IS NULL").run(itemId).changes;
+          if (!live) throw new ApiError(404, 'NOT_FOUND', 'bank not found');
           // consent was just given; holdings may still answer PRODUCT_NOT_READY, and a real refusal sets it again on the sync below
           db.prepare("UPDATE items SET investments_status = NULL WHERE id = ? AND investments_status = 'consent_required'").run(itemId);
           db.prepare('UPDATE link_sessions SET completed_at = ? WHERE id = ?').run(deps.now().toISOString(), s.id);

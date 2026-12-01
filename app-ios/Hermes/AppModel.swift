@@ -6,9 +6,21 @@ import struct HermesKit.Category
 import Observation
 import UniformTypeIdentifiers
 
+struct CSVConfirmation {
+    let name: String
+    let rows: Int
+    let answer: (Bool) -> Void
+}
+
 enum ConnectError: LocalizedError {
     case badURL
-    var errorDescription: String? { "Enter the server address, starting with https://" }
+    case faceID(String)
+    var errorDescription: String? {
+        switch self {
+        case .badURL: "Enter the server address, starting with https://"
+        case .faceID(let problem): problem
+        }
+    }
 }
 
 @Observable
@@ -22,13 +34,16 @@ final class AppModel {
     let receiptQueue = ReceiptQueue()
     private(set) var csvImports = CSVImportQueue()
     var importNote: String?
+    /// A CSV waiting for the owner to confirm it; `answer` imports it (true) or drops it.
+    private(set) var csvConfirmation: CSVConfirmation?
     var openedPDF: OpenedPDF?
     var profileGateOpen = false
     /// A question to start a new Ask chat with, unsent: the open sheet closes, Ask opens and takes it once.
     var askDraft: String?
     private var importWrites = WriteGuard()
 
-    private let keychain = KeychainStore(service: "dev.darkmg1.hermesfinance")
+    private let keychain = KeychainStore.hermes
+    private var token: SessionToken?
     private let cache: ResponseCache
     // bumped on disconnect/reconnect so reads still in flight from the old connection are discarded
     private var session = 0
@@ -42,8 +57,9 @@ final class AppModel {
         loadStoredConnection()
     }
 
-    // The keychain token and UserDefaults can't be read while the phone is locked (a prewarmed launch), so this
+    // The keychain and UserDefaults can't be read while the phone is locked (a prewarmed launch), so this
     // no-ops until protected data is available and is retried when the app becomes active.
+    // With Face ID the token stays in the keychain until AppLock's unlock reads it; requests wait for it.
     func loadStoredConnection() {
         guard reader == nil, UIApplication.shared.isProtectedDataAvailable else { return }
         // files written before this release lack the stronger protection class
@@ -51,13 +67,24 @@ final class AppModel {
             cache.clear()
             UserDefaults.standard.set(true, forKey: "cacheProtectedV2")
         }
+        if UserDefaults.standard.object(forKey: "requireFaceID") as? Bool == false { AppLock.requireFaceID = false }
+        UserDefaults.standard.removeObject(forKey: "requireFaceID")
         guard let url = URL(string: serverURL), !serverURL.isEmpty else {
-            keychain.delete("apiToken")
+            forgetToken()
             return
         }
+        if AppLock.hasBiometricHardware { return configure(url: url, token: nil) }
         guard let token = keychain.read("apiToken") else { return }
         try? keychain.write("apiToken", token)
         configure(url: url, token: token)
+    }
+
+    /// The token AppLock read at an unlock, or nil when it locks.
+    func setToken(_ value: String?) { token?.set(value) }
+
+    private func forgetToken() {
+        keychain.delete("apiToken")
+        keychain.delete(KeychainStore.faceIDToken)
     }
 
     var serverURL: String { UserDefaults.standard.string(forKey: "serverURL") ?? "" }
@@ -67,8 +94,15 @@ final class AppModel {
             throw ConnectError.badURL
         }
         let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        // the token is saved behind Face ID: with none to read it back, connecting would only sign out at the first unlock
+        if AppLock.hasBiometricHardware, let problem = AppLock.faceIDProblem { throw ConnectError.faceID(problem) }
         _ = try await APIClient(baseURL: url, token: trimmedToken, transport: URLSessionTransport()).accounts()
-        try keychain.write("apiToken", trimmedToken)
+        if AppLock.hasBiometricHardware {
+            try AppLock.protect(trimmedToken)
+            keychain.delete("apiToken")
+        } else {
+            try keychain.write("apiToken", trimmedToken)
+        }
         UserDefaults.standard.set(url.absoluteString, forKey: "serverURL")
         configure(url: url, token: trimmedToken)
         await refreshReferenceData()
@@ -76,6 +110,7 @@ final class AppModel {
 
     func disconnect() {
         session += 1
+        csvConfirmation?.answer(false)
         let hadImports = !csvImports.files.isEmpty
         importNote = hadImports ? "Connect to a server before importing an Apple Card CSV." : nil
         for url in csvImports.files { removeInboxCSV(url) }
@@ -85,9 +120,11 @@ final class AppModel {
         referenceRefresh.invalidate()
         receiptQueue.selectServer(nil)
         URLCache.shared.removeAllCachedResponses()
-        keychain.delete("apiToken")
+        forgetToken()
         UserDefaults.standard.removeObject(forKey: "serverURL")
         cache.clear()
+        token?.end()
+        token = nil
         client = nil
         reader = nil
         categories = []
@@ -143,8 +180,18 @@ final class AppModel {
         }
         do {
             let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            let csv = try CSVImportQueue.read(url)
+            let csv = try { defer { if scoped { url.stopAccessingSecurityScopedResource() } }; return try CSVImportQueue.read(url) }()
+            // a file shared or opened into Hermes never posts until the owner sees what it is
+            let confirmed = await withCheckedContinuation { done in
+                var answered = false
+                csvConfirmation = CSVConfirmation(name: url.lastPathComponent, rows: CSVImportQueue.rowCount(csv)) { ok in
+                    guard !answered else { return }
+                    answered = true
+                    self.csvConfirmation = nil
+                    done.resume(returning: ok)
+                }
+            }
+            guard confirmed, current == session else { return }
             let imported = try await client.importAppleCard(csv: csv, idempotencyKey: importWrites.key)
             guard current == session else { return }
             importWrites.didSucceed()
@@ -214,11 +261,14 @@ final class AppModel {
         TransactionLabel.tag(personName: personId.map(personName), categoryName: categoryName(categoryId), amountCents: amountCents)
     }
 
-    private func configure(url: URL, token: String) {
+    private func configure(url: URL, token: String?) {
         session += 1
         referenceRefresh.invalidate()
         receiptQueue.selectServer(url)
-        let client = APIClient(baseURL: url, token: token, transport: URLSessionTransport())
+        self.token?.end()
+        let sessionToken = SessionToken(token)
+        self.token = sessionToken
+        let client = APIClient(baseURL: url, session: sessionToken, transport: URLSessionTransport())
         self.client = client
         reader = Reader(client: client, cache: cache)
     }

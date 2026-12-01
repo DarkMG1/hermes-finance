@@ -24,6 +24,8 @@ struct RedactionPreview: View {
     @State private var pages: [RedactedPage] = []
     @State private var preparing = true
     @State private var index = 0
+    /// Send waits until every page has been on screen
+    @State private var viewed: Set<Int> = []
     @State private var reading = false
     @State private var error: String?
     @State private var canRetry = false
@@ -43,7 +45,7 @@ struct RedactionPreview: View {
                     Button("Enter by hand", action: onByHand)
                     Spacer()
                 } else {
-                    pageView(pages[index]).frame(maxHeight: .infinity)
+                    pageView(pages[index]).frame(maxHeight: .infinity).task(id: index) { viewed.insert(index) }
                     HStack {
                         Button { index -= 1 } label: { Image(systemName: "chevron.left") }
                             .disabled(index == 0)
@@ -58,10 +60,14 @@ struct RedactionPreview: View {
                     if !pages[index].drawn.isEmpty {
                         Button("Undo last box") { pages[index].drawn.removeLast() }.disabled(reading)
                     }
-                    Text("Black boxes hide ID and account numbers. Drag across anything else you want hidden; pinch to zoom, two fingers to move.")
+                    Text("Black boxes hide ID and account numbers. Drag across anything else you want hidden; pinch to zoom, two fingers to move. "
+                         + "Sent pages are read by Claude and kept on your server as shown here, where Ask can view them, until you delete the document.")
                         .textStyle(.caption, color: Palette.secondaryText)
                     if !Redaction.pagesToCheck(kind: kind, boxCounts: [pages[index].boxes.count]).isEmpty {
                         Text("Nothing hidden on this page — check it before sending.").textStyle(.caption, color: Palette.loss)
+                    }
+                    if pages.count > 1 && viewed.count < pages.count {
+                        Text("Viewed \(viewed.count) of \(pages.count) pages").textStyle(.caption, color: Palette.secondaryText)
                     }
                     if dropped > 0 {
                         Text("Only the first \(PageBudget.maxPages) pages are read.").textStyle(.caption, color: Palette.secondaryText)
@@ -85,7 +91,7 @@ struct RedactionPreview: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(reading) }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Send") { confirmSend() }.disabled(pages.isEmpty || reading)
+                    Button("Send") { confirmSend() }.disabled(pages.isEmpty || reading || viewed.count < pages.count)
                 }
             }
         }
@@ -192,7 +198,7 @@ struct RedactionPreview: View {
             onRead(try await client.readProfileDocument(kind: kind, pages: jpegs))
         } catch {
             let code = if case .api(_, let body) = error as? ClientError { body.code } else { "" }
-            canRetry = !["AI_CREDITS_EXHAUSTED", "READER_NOT_CONFIGURED"].contains(code)
+            canRetry = !["AI_CREDITS_EXHAUSTED", "AI_BUDGET_REACHED", "READER_NOT_CONFIGURED"].contains(code)
             self.error = Self.readProblem(error)
         }
     }

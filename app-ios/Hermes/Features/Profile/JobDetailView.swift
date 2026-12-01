@@ -247,8 +247,9 @@ struct PayStubRow: View {
         HStack {
             EditRow(title: "Pay stub", fields: fields, original: stub.fields, check: \.balanceProblem,
                     row: ListRow(title: stub.payDate.map(DayText.display) ?? "Pay stub",
-                                 subtitle: [stub.netCents.map { "Net \(Money.format($0))" }, stub.transactionIds.isEmpty ? nil : "Linked"]
-                                    .compactMap { $0 }.joined(separator: " · "))) { body, key in
+                                 subtitle: [stub.netCents.map { "Net \(Money.format($0))" },
+                                            stub.fields.stateLines.compactMap(\.state).joined(separator: ", "), stub.transactionIds.isEmpty ? nil : "Linked"]
+                                    .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))) { body, key in
                 _ = try await model.client?.patchPayStub(id: stub.id, body: body, from: stub.fields, idempotencyKey: key)
                 await onChange()
             }

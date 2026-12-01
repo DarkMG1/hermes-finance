@@ -14,7 +14,7 @@ final class PrivacyCover {
     /// The field that had the keyboard when the cover went up; it gets it back when the cover comes down unlocked.
     private weak var editing: UIResponder?
 
-    func show(locked: Bool, message: String?, unlock: @escaping () -> Void) {
+    func show(locked: Bool, message: String?, signOut: (() -> Void)? = nil, unlock: @escaping () -> Void) {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         guard let scene = scenes.first(where: { [.foregroundActive, .foregroundInactive].contains($0.activationState) }) ?? scenes.first
         else { return }
@@ -27,7 +27,7 @@ final class PrivacyCover {
         window.windowLevel = .alert + 1
         // follow the app's own appearance setting, which lives on its main window
         window.overrideUserInterfaceStyle = scene.windows.first { $0 !== window }?.traitCollection.userInterfaceStyle ?? .unspecified
-        let cover = CoverView(locked: locked, message: message, unlock: unlock)
+        let cover = CoverView(locked: locked, message: message, signOut: signOut, unlock: unlock)
         if let host = window.rootViewController as? UIHostingController<CoverView> {
             host.rootView = cover
         } else {
@@ -96,7 +96,9 @@ private extension UIResponder {
 private struct CoverView: View {
     let locked: Bool
     let message: String?
+    let signOut: (() -> Void)?
     let unlock: () -> Void
+    @State private var confirming = false
 
     var body: some View {
         VStack(spacing: Space.xl) {
@@ -105,6 +107,14 @@ private struct CoverView: View {
                 HButton(title: "Unlock", action: unlock)
                 if let message {
                     Text(message).textStyle(.caption, color: Palette.secondaryText).multilineTextAlignment(.center)
+                }
+                if let signOut {
+                    HButton(title: "Sign out", kind: .secondary) { confirming = true }
+                        .confirmationDialog("Sign out of Hermes?", isPresented: $confirming, titleVisibility: .visible) {
+                            Button("Sign out", role: .destructive, action: signOut)
+                        } message: {
+                            Text("You'll enter the server token again to connect.")
+                        }
                 }
             }
         }

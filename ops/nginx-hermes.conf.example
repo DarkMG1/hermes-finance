@@ -1,12 +1,22 @@
 # Public route to the Hermes server. Copy to /etc/nginx/sites-available/<your host>, replace
 # hermes.example.com, enable it, then run: sudo certbot --nginx -d <your host>
 # (certbot adds the TLS server block and the http->https redirect).
+# Behind a CDN, $binary_remote_addr is the CDN edge: add set_real_ip_from <each CDN range> and
+# real_ip_header <the CDN's client-IP header> so the limit keys on the real client.
+limit_req_zone $binary_remote_addr zone=hermes:10m rate=10r/s;
+# $uri, never $request: query strings carry search text and payee names.
+log_format hermes_noquery '$remote_addr [$time_local] "$request_method $uri" $status $body_bytes_sent $request_time';
+
 server {
   listen 80;
   listen [::]:80;
   server_name hermes.example.com;
 
   client_max_body_size 3m;
+  limit_req zone=hermes burst=40 nodelay;
+  access_log /var/log/nginx/hermes.access.log hermes_noquery;
+  # error lines quote the full request line, query string included
+  error_log /var/log/nginx/hermes.error.log crit;
 
   location / {
     proxy_pass http://127.0.0.1:5010;

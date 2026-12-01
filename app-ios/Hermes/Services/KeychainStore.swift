@@ -1,4 +1,5 @@
 import Foundation
+import LocalAuthentication
 import Security
 
 struct KeychainError: LocalizedError {
@@ -9,14 +10,35 @@ struct KeychainError: LocalizedError {
 struct KeychainStore {
     let service: String
 
-    func read(_ account: String) -> String? {
-        let query: [String: Any] = [
+    static let hermes = KeychainStore(service: "dev.darkmg1.hermesfinance")
+    /// The server token on a device with Face ID; "apiToken" holds it only where there is no Face ID hardware (and before v2.4).
+    static let faceIDToken = "apiTokenFaceID"
+
+    func read(_ account: String) -> String? { lookup(account).value }
+
+    /// `context`, once past Face ID, opens an item that needs it without a second prompt.
+    func lookup(_ account: String, context: LAContext? = nil) -> (value: String?, status: OSStatus) {
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account,
             kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne,
         ]
+        if let context { query[kSecUseAuthenticationContext as String] = context }
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        return ((item as? Data).flatMap { String(data: $0, encoding: .utf8) }, status)
+    }
+
+    /// Readable only after Face ID with the faces enrolled now (no passcode fallback); a change to them makes it unreadable.
+    func writeProtected(_ account: String, _ value: String) throws {
+        delete(account)
+        guard let access = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .biometryCurrentSet, nil) else {
+            throw KeychainError(status: errSecParam)
+        }
+        let status = SecItemAdd([
+            kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account,
+            kSecValueData as String: Data(value.utf8), kSecAttrAccessControl as String: access,
+        ] as CFDictionary, nil)
+        guard status == errSecSuccess else { throw KeychainError(status: status) }
     }
 
     // the app only reads the token in the foreground. Add-then-update (not delete-then-add) so a failed

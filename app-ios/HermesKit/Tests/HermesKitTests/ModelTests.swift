@@ -46,6 +46,7 @@ func json(_ value: some Encodable) throws -> String {
     #expect(banks.contains { $0.status == "login_required" })
     #expect(try decode(SyncStatus.self, "sync-status").items.first?.added == 2)
     #expect(try decode(LinkSession.self, "link-session").sessionId == "fixture-session")
+    #expect(try decode(PlaidItems.self, "plaid-items") == PlaidItems(used: 2, limit: 10))
     #expect(try decode(Bank.self, "link-complete").status == "ok")
     #expect(try decode(AppleCardImportResult.self, "apple-card-import").added == 1)
     #expect(try decode(APIErrorBody.self, "error-not-found").code == "NOT_FOUND")
@@ -135,6 +136,25 @@ func json(_ value: some Encodable) throws -> String {
     #expect(SharedCost.yourShare(totalCents: 1000, justMineCents: 0, justTheirsCents: 1000) == 0)
     #expect(SharedCost.yourShare(totalCents: 1000, justMineCents: 600, justTheirsCents: 401) == nil)
     #expect(SharedCost.yourShare(totalCents: 1000, justMineCents: 0, justTheirsCents: -1) == nil)
+}
+
+@Test func evenSharesGiveTheOwnerTheOddCents() {
+    for total in [1, 2, 99, 100, 101, 10003] { for mine in [0, 1, 7] { for people in [1, 2, 3, 4, 19] {
+        guard let shares = SharedCost.evenShares(totalCents: total, justMineCents: mine, people: people) else { continue }
+        #expect(shares.reduce(0, +) == total)
+        #expect(shares.count == people + 1 && Set(shares.dropFirst()).count == 1)
+        if people == 1, let yours = SharedCost.yourShare(totalCents: total, justMineCents: mine) { #expect(shares[0] == yours) }
+    } } }
+    #expect(SharedCost.evenShares(totalCents: 10000, justMineCents: 2000, people: 1) == [6000, 4000])
+    #expect(SharedCost.evenShares(totalCents: 1000, justMineCents: 0, people: 3) == [250, 250, 250, 250])
+    #expect(SharedCost.evenShares(totalCents: 1003, justMineCents: 100, people: 3) == [328, 225, 225, 225])
+    #expect(SharedCost.evenShares(totalCents: 1001, justMineCents: 0, people: 4) == [201, 200, 200, 200, 200])
+    #expect(SharedCost.evenShares(totalCents: 100, justMineCents: 101, people: 1) == nil)
+    #expect(SharedCost.evenShares(totalCents: 100, justMineCents: 100, people: 1) == nil)
+    #expect(SharedCost.evenShares(totalCents: 3, justMineCents: 0, people: 3) == nil)
+    #expect(SharedCost.evenShares(totalCents: -1000, justMineCents: 0, people: 1) == nil)
+    #expect(SharedCost.evenShares(totalCents: 100, justMineCents: -1, people: 1) == nil)
+    #expect(SharedCost.evenShares(totalCents: 100, justMineCents: 0, people: 0) == nil)
 }
 
 @Test func balancePhrases() {

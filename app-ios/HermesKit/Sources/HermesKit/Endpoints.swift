@@ -103,6 +103,13 @@ extension APIClient {
         try await write("POST", "/v1/plaid/link-sessions", body: body, key: idempotencyKey)
     }
 
+    public func plaidItems() async throws -> PlaidItems { try decode(try await getData("/v1/plaid/items")) }
+
+    /// Plaid forgets the bank; its accounts are hidden and its transactions stay.
+    public func removeBank(itemId: String, idempotencyKey: String) async throws {
+        try await send("DELETE", "/v1/banks/\(itemId)", body: nil, idempotencyKey: idempotencyKey, timeout: 60)
+    }
+
     public func completeLinkSession(id: String, idempotencyKey: String) async throws -> LinkCompletion {
         let response = try await send("POST", "/v1/plaid/link-sessions/\(id)/complete", body: nil, idempotencyKey: idempotencyKey, timeout: 150)
         return response.status == 202 ? .pending : .done(try decode(response.body))
@@ -183,7 +190,8 @@ extension APIClient {
         try await write("PUT", "/v1/profile", body: edit(body, from: original, keepUnchanged: true), key: idempotencyKey)
     }
 
-    /// Claude reads the pages (JPEGs the phone already blacked out); nothing is stored, so no idempotency key.
+    /// Claude reads the pages (JPEGs the phone already blacked out). The server keeps them as a document Ask can view, purged after a day
+    /// unless a save links it; a retry only keeps a second copy, so no idempotency key.
     public func readProfileDocument(kind: ProfileKind, pages: [Data]) async throws -> ProfileReadResult {
         let body: [String: JSONValue] = ["kind": .string(kind.rawValue), "pages": .array(pages.map { .string($0.base64EncodedString()) })]
         return try decode(try await send("POST", "/v1/profile/read", body: JSONEncoder().encode(body), idempotencyKey: nil, timeout: 120).body)

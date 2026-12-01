@@ -225,8 +225,8 @@ test('profile tools match the profile functions and never write', () => {
 
 test('profile tools refuse unless the question was asked with the profile unlocked', () => {
   const { deps } = setup();
-  for (const name of ['profile', 'jobs', 'pay_stubs', 'tax_years', 'tax_projection', 'tax_what_if', 'investment_activity', 'tax_lots']) {
-    const input = name === 'tax_what_if' ? { year: 2026, change: {} } : {};
+  for (const name of ['profile', 'jobs', 'pay_stubs', 'tax_years', 'tax_projection', 'tax_what_if', 'investment_activity', 'tax_lots', 'tax_reference']) {
+    const input = name === 'tax_what_if' ? { year: 2026, change: {} } : name === 'tax_reference' ? { year: 2026 } : {};
     for (const ctx of [undefined, {}, { profileUnlocked: false }]) {
       const r = runTool(deps, name, input, ctx);
       assert.equal(r.isError, true, name);
@@ -246,17 +246,17 @@ test('profile tool labels', () => {
 
 test('tax_reference gives a year\'s federal figures in cents, the server file\'s state figures, and says which years it has for one it lacks', () => {
   const { deps } = makeTestDeps();
-  const fed = JSON.parse(runTool(deps, 'tax_reference', { year: 2026 }).content) as { federal: { standardDeduction: { single: number }; ira: { limit: number } }; states?: unknown };
+  const fed = JSON.parse(runTool(deps, 'tax_reference', { year: 2026 }, UNLOCKED).content) as { federal: { standardDeduction: { single: number }; ira: { limit: number } }; states?: unknown };
   assert.deepEqual([fed.federal.standardDeduction.single, fed.federal.ira.limit, fed.states], [1_610_000, 750_000, undefined]);
   const file = join(mkdtempSync(join(tmpdir(), 'hermes-tax-')), 'states.json');
   const XA = { model: 'flat', rate: 0.05, exemptionCents: 0, dependentExemptionCents: 0, source: 'synthetic' };
   // a malformed entry is left out, as the calculator leaves it out
   writeFileSync(file, JSON.stringify({ 2026: { XA, ZZ: { rate: 0.05, source: 'synthetic' } } }));
   deps.config.stateTaxFile = file;
-  assert.deepEqual((JSON.parse(runTool(deps, 'tax_reference', { year: 2026 }).content) as { states: unknown }).states, { XA });
+  assert.deepEqual((JSON.parse(runTool(deps, 'tax_reference', { year: 2026 }, UNLOCKED).content) as { states: unknown }).states, { XA });
   writeFileSync(file, 'not json');
-  assert.equal((JSON.parse(runTool(deps, 'tax_reference', { year: 2026 }).content) as { states?: unknown }).states, undefined, 'a broken file leaves the federal figures');
-  assert.deepEqual(JSON.parse(runTool(deps, 'tax_reference', { year: 2031 }).content), { year: 2031, available: [2026, 2027], note: 'no 2031 figures in Hermes yet' });
+  assert.equal((JSON.parse(runTool(deps, 'tax_reference', { year: 2026 }, UNLOCKED).content) as { states?: unknown }).states, undefined, 'a broken file leaves the federal figures');
+  assert.deepEqual(JSON.parse(runTool(deps, 'tax_reference', { year: 2031 }, UNLOCKED).content), { year: 2031, available: [2026, 2027], note: 'no 2031 figures in Hermes yet' });
   assert.equal(toolLabel('tax_reference', { year: 2026 }), 'Tax figures');
 });
 
@@ -267,9 +267,12 @@ test('tax tools match the tax functions; investment_activity gives cash in/out w
   const ins = db.prepare("INSERT INTO investment_transactions (id, account_id, security_id, date, type, subtype, quantity, amount_cents, updated_at) VALUES (?, 'br', 's1', ?, ?, ?, ?, ?, 'x')");
   ins.run('i1', '2026-01-05', 'buy', 'buy', 10, 100_000);
   ins.run('i2', '2026-02-05', 'sell', 'sell', -4, -50_000);
-  assert.deepEqual(call(deps, 'tax_projection', { year: 2026 }, UNLOCKED), JSON.parse(JSON.stringify(project(deps, 2026, today))));
+  // the notes carry the assumptions once
+  const once = <T extends { assumptions?: string[] }>({ assumptions, ...p }: T) => (assert.ok(assumptions), JSON.parse(JSON.stringify(p)));
+  assert.deepEqual(call(deps, 'tax_projection', { year: 2026 }, UNLOCKED), once(project(deps, 2026, today)));
+  const r = whatIf(deps, 2026, today, { extraWithholdingCents: 1000 });
   assert.deepEqual(call(deps, 'tax_what_if', { year: 2026, change: { extraWithholdingCents: 1000 } }, UNLOCKED),
-    JSON.parse(JSON.stringify(whatIf(deps, 2026, today, { extraWithholdingCents: 1000 }))));
+    JSON.parse(JSON.stringify({ ...r, before: once(r.before), after: once(r.after) })));
   assert.equal(runTool(deps, 'tax_what_if', { year: 2026, change: { bogus: 1 } }, UNLOCKED).isError, true);
   const view = lotsView(buildLots(db, today));
   assert.deepEqual(call(deps, 'tax_lots', { accountId: 'br' }, UNLOCKED), JSON.parse(JSON.stringify({

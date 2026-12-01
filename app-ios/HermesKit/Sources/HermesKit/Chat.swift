@@ -133,6 +133,8 @@ public struct AiUsage: Codable, Sendable, Equatable {
     public let month: String
     public let costCents: Int
     public let backupActive: Bool
+    /// The monthly AI budget; absent from an older server.
+    public var capCents: Int?
 }
 
 public enum ChatEvent: Equatable, Sendable {
@@ -262,8 +264,8 @@ extension APIClient {
     public func aiUsage() async throws -> AiUsage { try decode(try await getData("/v1/ai/usage")) }
 
     /// The app streams with URLSession itself (Linux Foundation has no byte streams); this keeps the token inside the client.
-    public func streamRequest(path: String) -> (url: URL, headers: [String: String]) {
-        (baseURL.appending(path: path), ["Authorization": "Bearer \(token)", "Accept": "text/event-stream", "Content-Type": "application/json"])
+    public func streamRequest(path: String) async throws -> (url: URL, headers: [String: String]) {
+        (baseURL.appending(path: path), ["Authorization": try await authorization(), "Accept": "text/event-stream", "Content-Type": "application/json"])
     }
 }
 

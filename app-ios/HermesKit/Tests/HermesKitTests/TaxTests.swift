@@ -9,7 +9,7 @@ import Testing
     let whatIf = try decode(TaxWhatIf.self, "tax-what-if")
     #expect(whatIf.before.year == 2026 && whatIf.after.year == 2026)
     let heads = try decode(TaxHeadsUp.self, "tax-heads-up")
-    #expect(heads.count == 1 && heads.items?.first?.kind == "k401_room" && heads.items?.first?.dueDate == nil)
+    #expect(heads.count == 1 && heads.items?.first?.kind == "over_limit" && heads.items?.first?.dueDate == "2027-04-15")
     let inputs = try decode(TaxInputs.self, "tax-inputs")
     #expect(inputs.year == 2026 && inputs.fields.studentLoanInterestCents == 50000 && inputs.fields.tuitionCents == nil)
     let scenario = try decode(TaxScenario.self, "tax-scenario")
@@ -116,6 +116,16 @@ private func json(_ data: Data?) throws -> [String: JSONValue] { try JSONDecoder
     json["returns"] = returns
     let old = try JSONDecoder().decode(TaxProjection.self, from: JSONSerialization.data(withJSONObject: json))
     #expect(old.returns[0].safeHarborCents == nil && old.returns[0].unusedCarryover == nil)
+}
+
+@Test func notesMarkWhatNeedsInputAndAnOlderServersAreAllInformational() throws {
+    let projection = try decode(TaxProjection.self, "tax-projection")
+    #expect(projection.notes.map(\.text) == projection.assumptions)
+    #expect(projection.notes.contains { $0.needsInput } && projection.notes.contains { !$0.needsInput })
+    var json = try #require(JSONSerialization.jsonObject(with: fixture("tax-projection")) as? [String: Any])
+    json.removeValue(forKey: "notes")
+    let old = try JSONDecoder().decode(TaxProjection.self, from: JSONSerialization.data(withJSONObject: json))
+    #expect(old.notes.map(\.text) == projection.assumptions && old.notes.allSatisfy { !$0.needsInput })
 }
 
 @Test func olderServerTaxV23FieldsDecode() throws {

@@ -81,6 +81,17 @@ test('only stock-like securities are priced from Tiingo', async () => {
   assert.deepEqual(prices.calls.map((c) => c[0]).sort(), ['SYN.B', 'SYNA', 'SYNS']);
 });
 
+test('Tiingo rows with a bad date, a date outside the range, or a close that is not a positive number are dropped', async (t) => {
+  const rows = [
+    { date: '2026-03-02T00:00:00.000Z', close: 12.5, splitFactor: 1 }, { date: '2026-03-03T00:00:00.000Z', close: 10 },
+    { date: 'soon', close: 1 }, { date: '2026-02-01T00:00:00.000Z', close: 1 }, { date: '2026-03-04T00:00:00.000Z', close: -1 },
+    { date: '2026-03-05T00:00:00.000Z', close: '9' }, { date: '2026-03-06T00:00:00.000Z', close: 1, splitFactor: 0 }, null,
+  ];
+  t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify(rows), { status: 200 }));
+  assert.deepEqual(await createTiingoClient('k').dailyPrices('SYNA', '2026-03-01', '2026-03-15'),
+    [{ date: '2026-03-02', close: 12.5, splitFactor: 1 }, { date: '2026-03-03', close: 10, splitFactor: 1 }]);
+});
+
 test('a Tiingo reply that is not a list counts as not found', async (t) => {
   t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ detail: 'Error: Ticker not found' }), { status: 200 }));
   await assert.rejects(createTiingoClient('k').dailyPrices('SYNA', '2026-03-01', '2026-03-15'),

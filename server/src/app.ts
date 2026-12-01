@@ -30,6 +30,7 @@ export function buildApp(deps: Deps): FastifyInstance {
   app.addHook('onRequest', async (req) => {
     if (req.url === '/v1/health') return;
     if (!tokenMatches(req.headers.authorization, deps.config.apiToken)) {
+      console.error('[hermes] auth failed');
       throw new ApiError(401, 'UNAUTHORIZED', 'missing or invalid token');
     }
   });

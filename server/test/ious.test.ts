@@ -84,6 +84,11 @@ test('invariant on random synthetic ledgers: sum of left = max(balance, 0), neve
       const cents = 100 + rnd(9000);
       es.push(e(`r${run}-${i}`, kind < 3 ? -cents : cents, { paid_by: kind === 4 ? 1 : 0, forgiven: kind === 3 && rnd(4) === 0 ? 1 : 0 }));
     }
+    // a write-off of part of what the owner owes, at any position, then a debt recorded after it
+    if (balance(es) < 0 && rnd(2)) {
+      es.splice(rnd(es.length + 1), 0, e(`r${run}-even`, -(1 + rnd(-balance(es))), { forgiven: 1 }));
+      es.splice(rnd(es.length + 1), 0, e(`r${run}-late`, -(100 + rnd(5000))));
+    }
     const items = es.filter((x) => x.amount < 0);
     const backs = es.filter((x) => x.amount > 0 && !x.paid_by && !x.forgiven);
     const links: Link[] = [];
@@ -93,6 +98,20 @@ test('invariant on random synthetic ledgers: sum of left = max(balance, 0), neve
     assert.ok(lefts.every((x) => x >= 0));
     assert.equal(lefts.reduce((a, b) => a + b, 0), Math.max(balance(es), 0), `run ${run}`);
   }
+});
+
+test('a write-off takes the leftover credit before a debt dated earlier but recorded later', () => {
+  const es = [e('early', -4000, { date: '2026-03-01' }), e('item', -10000), e('back', 15000), e('even', -5000, { forgiven: 1 })];
+  const s = settle(es, []);
+  assert.deepEqual(left(s), { early: 0, item: 4000 });
+  assert.equal(balance(es), 4000);
+});
+
+test('a written-off overpayment cannot pay a new debt through a link; the picker sees the capacity cut', () => {
+  const es = [e('item', -10000), e('back', 15000), e('even', -5000, { forgiven: 1 }), e('new', -4000)];
+  assert.deepEqual(left(settle(es, [l('back', 'item', 10000), l('back', 'new', 4000, '2026-04-02T00:00:00Z')])), { item: 0, new: 4000 });
+  assert.equal(settle(es.filter((x) => x.transaction_id !== 'back'), [], false).shortCents, 5000);
+  assert.equal(settle(es, [l('back', 'item', 10000)], false).shortCents, 0, 'its unlinked 5000 covers the write-off');
 });
 
 test('two links from one payback onto one item report one entry each side', () => {

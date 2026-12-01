@@ -19,6 +19,10 @@ export type Config = {
   titleModel: string;
   /** HERMES_STATE_TAX_FILE: JSON of state tax figures by year and state code, kept on the server (which states says where the owner lives). */
   stateTaxFile: string | null;
+  /** HERMES_AI_MONTHLY_CAP_USD: every Claude call is refused once this calendar month's recorded spend reaches it. */
+  aiMonthlyCapUsd: number;
+  /** HERMES_PLAID_ITEM_LIMIT: Plaid's lifetime count of production Items; a new link past it is refused. */
+  plaidItemLimit: number;
   plaid: { clientId: string; secret: string; env: 'sandbox' | 'production' };
 };
 
@@ -58,6 +62,8 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     chatModel: env.HERMES_CHAT_MODEL?.trim() || 'claude-opus-5-5',
     titleModel: env.HERMES_TITLE_MODEL?.trim() || 'claude-haiku-5-5',
     stateTaxFile: env.HERMES_STATE_TAX_FILE?.trim() || null,
+    aiMonthlyCapUsd: intInRange(env, 'HERMES_AI_MONTHLY_CAP_USD', 100, 0, 1_000_000),
+    plaidItemLimit: intInRange(env, 'HERMES_PLAID_ITEM_LIMIT', 10, 0, 1000),
     plaid: { clientId: required(env, 'PLAID_CLIENT_ID'), secret: required(env, 'PLAID_SECRET'), env: plaidEnv },
   };
 }

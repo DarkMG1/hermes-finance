@@ -230,8 +230,10 @@ export function buildLots(db: Db, asOf: string): {
   const { lots, sales, washUsed, preSold } = run((id) => methods[id]!);
   const split = (p: string) => p.split('\u0000') as [string, string];
   const entryIds = new Set(entered.map((e) => e.id));
+  // a removed bank's sales happened and still count; its positions no longer update, so none is held or offered for sale
+  const gone = new Set(db.prepare('SELECT a.id FROM accounts a JOIN items i ON i.id = a.item_id WHERE i.removed_at IS NOT NULL').pluck().all() as string[]);
   return {
-    lots: lots.sort((a, b) => a.accountId.localeCompare(b.accountId) || a.securityId.localeCompare(b.securityId)
+    lots: lots.filter((l) => !gone.has(l.accountId)).sort((a, b) => a.accountId.localeCompare(b.accountId) || a.securityId.localeCompare(b.securityId)
       || byMethod('fifo', (l: Work) => `${l.acquiredOn ?? ''}${l.order}`)(a, b))
       .map(({ id, accountId, securityId, ticker, acquiredOn, quantity, costCents, status, order, base, replaced }) => ({
         id, accountId, securityId, ticker, acquiredOn, quantity, costCents, replaced, base, boughtOn: status === 'unverified' ? null : order,
@@ -245,7 +247,8 @@ export function buildLots(db: Db, asOf: string): {
       const [accountId, securityId] = split(p);
       return { accountId, securityId, ticker: tickerOf(securityId), quantity: before.get(p)! };
     }),
-    mismatched: [...mismatched].map((p) => { const [accountId, securityId] = split(p); return { accountId, securityId, ticker: tickerOf(securityId) }; }),
+    mismatched: [...mismatched].map(split).filter(([accountId]) => !gone.has(accountId))
+      .map(([accountId, securityId]) => ({ accountId, securityId, ticker: tickerOf(securityId) })),
     buys: rows.filter((r) => r.type === 'buy').map(({ id, securityId, date, quantity }) => ({ id, securityId, date, quantity })),
     washUsed,
   };

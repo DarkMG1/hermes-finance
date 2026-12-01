@@ -1,4 +1,4 @@
--- a job's state withholding certificates (a state's allowance form and the like): one per state, the latest replacing the one before
+-- a job's state withholding certificates (a state withholding form): one per state, the latest replacing the one before
 CREATE TABLE state_w4s (
   job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
   state TEXT NOT NULL,

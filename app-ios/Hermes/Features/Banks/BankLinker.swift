@@ -14,6 +14,28 @@ final class BankLinker {
         await run(.create, model: model, authenticate: authenticate)
     }
 
+    /// What linking one more bank costs, said before it starts; nil items: an older server that doesn't count them.
+    static func linkMessage(_ items: PlaidItems?) -> String {
+        guard let items else { return "Plaid allows a limited number of bank links, and each new bank uses one for good." }
+        let left = max(items.limit - items.used, 0)
+        return left == 0 ? "All \(items.limit) bank links are used." : "\(left) of \(items.limit) bank links left. Removing a bank doesn't give its link back."
+    }
+
+    func remove(_ bank: Bank, model: AppModel) async {
+        guard let client = model.client else { return }
+        busy = true
+        error = nil
+        note = nil
+        defer { busy = false }
+        do {
+            try await client.removeBank(itemId: bank.itemId, idempotencyKey: UUID().uuidString)
+            note = "\(bank.institutionName) is removed."
+            await model.refreshReferenceData()
+        } catch {
+            self.error = errorMessage(error)
+        }
+    }
+
     func reconnect(itemId: String, model: AppModel, authenticate: (URL) async throws -> URL) async {
         await run(.update(itemId: itemId), model: model, authenticate: authenticate)
     }

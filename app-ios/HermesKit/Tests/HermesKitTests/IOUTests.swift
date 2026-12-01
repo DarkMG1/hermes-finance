@@ -37,6 +37,11 @@ private func item(_ id: String, left: Int, total: Int? = nil, date: String = "20
     let choices = try decode(PaybackChoices.self, "payback-choices")
     #expect(choices.linked.map(\.lineId) == ["line-2"])
     #expect(choices.items.contains { $0.lineId == "line-2" })
+    #expect(choices.capacityCents == 1000 && choices.cents(payback: 1500) == 1000)
+    var json = try #require(JSONSerialization.jsonObject(with: fixture("payback-choices")) as? [String: Any])
+    json.removeValue(forKey: "capacityCents")
+    let old = try JSONDecoder().decode(PaybackChoices.self, from: JSONSerialization.data(withJSONObject: json))
+    #expect(old.capacityCents == nil && old.cents(payback: 1500) == 1500, "an older server's payback is linkable in full")
     let cleanup = try decode(ReimbursementsCleanup.self, "reimbursements-cleanup")
     #expect(cleanup.rows.first?.transaction.id == "txn-10")
     #expect(cleanup.rows.allSatisfy { $0.lineId == nil })
@@ -84,7 +89,7 @@ private func item(_ id: String, left: Int, total: Int? = nil, date: String = "20
     }
     #expect(tag(-6000, TransactionIOU(leftCents: 6000, paidBack: [])) == "Synthetic Quill owes")
     #expect(tag(-6000, TransactionIOU(leftCents: 2000, paidBack: [])) == "Synthetic Quill owes · \(Money.format(2000)) left")
-    #expect(tag(-6000, TransactionIOU(leftCents: 0, paidBack: [])) == "Synthetic Quill repaid")
+    #expect(tag(-6000, TransactionIOU(leftCents: 0, paidBack: [])) == "Settled with Synthetic Quill")
     let one = [PaidBack(transactionId: "c", lineId: nil, amountCents: 6000, payee: "SYNTHETIC CONCERT")]
     #expect(tag(6000, TransactionIOU(leftCents: nil, paidBack: one)) == "Synthetic Quill repaid · SYNTHETIC CONCERT")
     #expect(tag(6000, TransactionIOU(leftCents: nil, paidBack: one + one)) == "Synthetic Quill repaid · 2 items")

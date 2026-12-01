@@ -37,6 +37,9 @@ test('chat model defaults to Opus 5.5 and the backup key is optional', () => {
   assert.equal(c.titleModel, 'claude-haiku-5-5');
   assert.equal(loadConfig({ ...base, HERMES_TITLE_MODEL: ' claude-sonnet-5-5 ' }).titleModel, 'claude-sonnet-5-5');
   assert.equal(c.anthropicBackupKey, null);
+  assert.equal(c.aiMonthlyCapUsd, 100);
+  assert.equal(c.plaidItemLimit, 10);
+  assert.equal(loadConfig({ ...base, HERMES_AI_MONTHLY_CAP_USD: '25' }).aiMonthlyCapUsd, 25);
   const d = loadConfig({ ...base, HERMES_CHAT_MODEL: ' claude-sonnet-5-5 ', ANTHROPIC_API_KEY_BACKUP: ' backup-key ' });
   assert.equal(d.chatModel, 'claude-sonnet-5-5');
   assert.equal(d.anthropicBackupKey, 'backup-key');

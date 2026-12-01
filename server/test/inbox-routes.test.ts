@@ -154,6 +154,32 @@ test('inbox capacity rejects new uploads at 200 while retries and freeing a slot
   assert.equal(db.prepare('SELECT COUNT(*) FROM inbox_receipts').pluck().get(), 200);
 });
 
+test('receipt reads run two at a time and count against a daily limit that delete, re-upload and a restart cannot reset', async () => {
+  const { put, del, post, reader, deps } = setup();
+  const gate = Promise.withResolvers<void>();
+  let running = 0;
+  let peak = 0;
+  const original = reader.read.bind(reader);
+  // each read is recorded in ai_usage, as the Claude client does
+  const usage = deps.db.prepare("INSERT INTO ai_usage (at, month, key, feature, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_microdollars) VALUES (?, '2026-03', 'main', 'receipt', 'm', 0, 0, 0, 0, 0)");
+  reader.read = async () => { running += 1; peak = Math.max(peak, running); await gate.promise; running -= 1; usage.run(deps.now().toISOString()); return original(); };
+  for (let i = 0; i < 5; i += 1) await put(`synthetic-busy-${i}`);
+  await settle();
+  assert.deepEqual([running, reader.calls], [2, 0]);
+  gate.resolve();
+  for (let i = 0; i < 5; i += 1) await settle();
+  assert.deepEqual([peak, running], [2, 0]);
+  for (let i = 0; i < 195; i += 1) { await del(ID); await put(ID); await settle(); }
+  await del(ID);
+  await put(ID);
+  await settle();
+  assert.equal(reader.calls, 5 + 195);
+  const limited = await post(`/v1/receipts/inbox/${ID}/read`);
+  assert.deepEqual([limited.statusCode, limited.json().code], [429, 'READ_LIMIT']);
+  deps.now = () => new Date('2026-03-16T12:00:01.000Z');
+  assert.equal((await post(`/v1/receipts/inbox/${ID}/read`)).statusCode, 200);
+});
+
 test('background and explicit reads share a guard even after the receipt is linked', async () => {
   const { put, post, app, db, reader, deps } = setup();
   const gate = Promise.withResolvers<void>();

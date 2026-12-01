@@ -34,7 +34,8 @@ extension AppModel {
         guard let client else { return false }
         let choices: PaybackChoices?
         do { choices = try await paybackChoices(target) } catch { throw PaybackChoicesUnavailable(message: errorMessage(error)) }
-        if let choices, !choices.linked.isEmpty || PaybackFill.hasChoice(choices.items, paybackCents: target.paybackCents) { return true }
+        if let choices, !choices.linked.isEmpty
+            || PaybackFill.hasChoice(choices.items, paybackCents: choices.cents(payback: target.paybackCents)) { return true }
         if let lineId = target.lineId {
             _ = try await client.patchSplitLine(transactionId: target.transactionId, lineId: lineId,
                                                 body: PatchSplitLineBody(personId: .set(target.personId)), idempotencyKey: idempotencyKey)
@@ -58,21 +59,22 @@ struct PaybackPicker: View {
     @State private var writes = WriteGuard()
     @State private var busy = false
     @State private var error: String?
+    private var cents: Int { choices?.cents(payback: target.paybackCents) ?? target.paybackCents }
 
     var body: some View {
         Sheet(title: "Paying back what?", canSave: choices != nil, busy: busy, unresolved: writes.unresolved,
               onCancel: { dismiss() }, onSave: { Task { await save() } }) { // swiftlint:disable:this multiple_closures_with_trailing_closure
             InlineError(message: error)
             if let choices {
-                let fills = Dictionary(PaybackFill.amounts(choices.items, selected: selected, paybackCents: target.paybackCents)
+                let fills = Dictionary(PaybackFill.amounts(choices.items, selected: selected, paybackCents: cents)
                     .map { ("\($0.transactionId)|\($0.lineId ?? "")", $0.amountCents) }, uniquingKeysWith: { a, _ in a })
                 Button { selected = [] } label: { SelectionRow(title: "Just the balance", selected: selected.isEmpty) }
                     .disabled(writes.unresolved)
                 Section {
-                    ForEach(PaybackFill.ordered(choices.items, paybackCents: target.paybackCents)) { item in
+                    ForEach(PaybackFill.ordered(choices.items, paybackCents: cents)) { item in
                         Button {
                             selected = PaybackFill.reachable(choices.items, selected: selected.symmetricDifference([item.id]),
-                                                             paybackCents: target.paybackCents)
+                                                             paybackCents: cents)
                         } label: {
                             ListRow(title: item.payee, subtitle: "\(DayText.display(item.date)) · \(Money.format(item.leftCents)) left") {
                                 if selected.contains(item.id) {
@@ -101,8 +103,8 @@ struct PaybackPicker: View {
             choices = loaded
             // a linked charge that was untagged or deleted since is no longer an item to tick
             let linked = Set(loaded.linked.map { "\($0.transactionId)|\($0.lineId ?? "")" }).intersection(loaded.items.map(\.id))
-            let ticked = linked.isEmpty ? PaybackFill.preselected(loaded.items, paybackCents: target.paybackCents) : linked
-            selected = PaybackFill.reachable(loaded.items, selected: ticked, paybackCents: target.paybackCents)
+            let ticked = linked.isEmpty ? PaybackFill.preselected(loaded.items, paybackCents: cents) : linked
+            selected = PaybackFill.reachable(loaded.items, selected: ticked, paybackCents: cents)
             error = nil
         } catch {
             self.error = errorMessage(error)
@@ -114,7 +116,7 @@ struct PaybackPicker: View {
         busy = true
         defer { busy = false }
         do {
-            let items = PaybackFill.amounts(choices.items, selected: selected, paybackCents: target.paybackCents)
+            let items = PaybackFill.amounts(choices.items, selected: selected, paybackCents: cents)
             _ = try await client.putPayback(transactionId: target.transactionId,
                                             body: PaybackBody(personId: target.personId, lineId: target.lineId, items: items),
                                             idempotencyKey: writes.key)

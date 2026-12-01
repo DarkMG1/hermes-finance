@@ -172,6 +172,12 @@ public struct TaxAdvice: Decodable, Sendable, Equatable {
     public let askPrompt: String
 }
 
+/// An assumption behind a projection; needsInput: the owner can clear it by entering something.
+public struct TaxNote: Decodable, Sendable, Equatable {
+    public let text: String
+    public let needsInput: Bool
+}
+
 public struct TaxProjection: Decodable, Sendable, Equatable {
     public struct Figures: Decodable, Sendable, Equatable {
         public let federalYear: Int
@@ -186,11 +192,14 @@ public struct TaxProjection: Decodable, Sendable, Equatable {
     public let combinedBalanceCents: Int
     public let returns: [TaxReturnResult]
     public let assumptions: [String]
+    /// the assumptions, each marked; an older server's are all informational
+    public let notes: [TaxNote]
     public let figures: Figures
     public let waysToSave: [TaxAdvice]
     public let headsUp: [TaxAdvice]
 
-    private enum Keys: String, CodingKey { case year, openYears, asOf, complete, combinedBalanceCents, returns, assumptions, figures, waysToSave, headsUp }
+    private enum Keys: String, CodingKey { case year, openYears, asOf, complete, combinedBalanceCents, returns, assumptions, notes, figures, waysToSave,
+        headsUp }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -201,6 +210,7 @@ public struct TaxProjection: Decodable, Sendable, Equatable {
         combinedBalanceCents = try c.decode(Int.self, forKey: .combinedBalanceCents)
         returns = try c.decode([TaxReturnResult].self, forKey: .returns)
         assumptions = try c.decode([String].self, forKey: .assumptions)
+        notes = try c.decodeIfPresent([TaxNote].self, forKey: .notes) ?? assumptions.map { TaxNote(text: $0, needsInput: false) }
         figures = try c.decode(Figures.self, forKey: .figures)
         waysToSave = try c.decode([TaxAdvice].self, forKey: .waysToSave)
         headsUp = try c.decodeIfPresent([TaxAdvice].self, forKey: .headsUp) ?? []

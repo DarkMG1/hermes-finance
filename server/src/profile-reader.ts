@@ -1,9 +1,9 @@
 import { z } from 'zod';
-import { ProfileDrafts, ProfileUncertain, type ProfileKind, type ProfileReadResult } from '@hermes/shared';
+import { ProfileDrafts, ProfileUncertain, type ProfileKind, type ProfileReadResult, type StubState } from '@hermes/shared';
 import type { Deps } from './deps.ts';
 import { ApiError } from './errors.ts';
 import { ReaderError } from './receipt-reader.ts';
-import { ClaudeError, type Claude } from './chat/anthropic.ts';
+import { AI_SPENT, ClaudeError, type Claude } from './chat/anthropic.ts';
 import { jsonSchema } from './chat/tools.ts';
 
 export type ProfileReadOutput = ProfileReadResult & { model: string };
@@ -47,7 +47,7 @@ export async function readProfile(deps: Deps, kind: ProfileKind, pages: Buffer[]
     return { kind: r.kind, draft: stubs[0]!.draft, uncertain: stubs[0]!.uncertain, stubs } as ProfileReadResult;
   } catch (e) {
     const code = e instanceof ReaderError ? e.code : 'UNKNOWN';
-    if (code === 'AI_CREDITS_EXHAUSTED') throw new ApiError(402, 'AI_CREDITS_EXHAUSTED', 'the Anthropic API keys are out of credit');
+    if (Object.hasOwn(AI_SPENT, code)) throw new ApiError(402, code, AI_SPENT[code]!);
     if (code === 'INVALID_OUTPUT') throw new ApiError(422, 'UNREADABLE', "couldn't read this document");
     console.error(`[hermes] profile read failed code=${code}`);
     throw new ApiError(502, 'READ_FAILED', "couldn't read this document");
@@ -64,16 +64,18 @@ const KINDS: Record<ProfileKind, [label: string, hints: string]> = {
   pay_stub: ['pay stub', 'The pages may hold several pay stubs: put each in stubs, in page order, once each (a stub over two pages is one entry). '
     + 'Amounts are for that stub\'s pay period; ytdGrossCents is the year-to-date gross. otherDeductionsCents: the sum of every deduction and tax '
     + 'without its own field (local tax, disability, insurance, HSA and the rest). otherPayCents: after-tax additions such as reimbursements. '
-    + 'Gross minus all deductions plus otherPayCents must equal netCents. state: the 2-letter code of the state whose income tax was withheld. employer: the employer name.'],
+    + 'Gross minus all deductions plus otherPayCents must equal netCents. states: every state income tax line on the stub, '
+    + 'each with its 2-letter state code, withheldCents for this pay period (not year to date) and wagesCents: that state\'s taxable wages for this period when '
+    + 'the stub prints them, else null. stateCents: the lines\' total; state: the first line\'s code. employer: the employer name.'],
   w4: ['W-4 form', "signedOn: the date signed. filingStatus: step 1(c), 'single' for single or married filing separately. multipleJobs: true when step 2(c) is checked. "
     + 'dependentsCents: the step 3 total. otherIncomeCents, deductionsCents, extraWithholdingCents: steps 4(a), 4(b) and 4(c). exempt: true when Exempt is written below step 4(c). '
     + 'employer: the employer name in the employers only section, if filled in.'],
-  state_w4: ['state withholding certificate (such as a state allowance form)', "state: the 2-letter code of the state whose form this is. signedOn: the date signed. "
+  state_w4: ['state withholding certificate', "state: the 2-letter code of the state whose form this is. signedOn: the date signed. "
     + "filingStatus: 'single', 'married' or 'head_of_household'. Read the numbers written on the certificate itself, not the worksheets or instructions. "
-    + 'allowances: the regular withholding allowances (state form line 1a, Worksheet A); when only a total is filled in (state form line 1c), use it here. '
-    + 'additionalAllowances: allowances for estimated deductions (state form line 1b, Worksheet B). A box left blank is null; a written 0 is 0. '
-    + 'extraWithholdingCents: the additional amount withheld each pay period (state form line 2). exempt: true when exemption is claimed. employer: the employer name, if filled in.'],
-  offer: ['offer letter', 'baseCents: the annual base salary as stated, null for monthly or hourly pay or any letter without a yearly figure (never work one out). monthlyCents: the monthly salary as stated (internship offers often give one). hourlyCents: the hourly rate as stated. hoursPerWeek: the weekly hours as stated (20 for 40 hours every 2 weeks). bonusTargetPct: a percent (15 for 15%). grants: each equity grant; vestMonths is the whole vesting length, vestEveryMonths the interval after the cliff.'],
+    + 'allowances: the regular withholding allowances (from the regular allowances worksheet); when only a total is filled in, use it here. '
+    + 'additionalAllowances: allowances for estimated deductions (from the estimated deductions worksheet). A box left blank is null; a written 0 is 0. '
+    + 'extraWithholdingCents: the additional amount withheld each pay period. exempt: true when exemption is claimed. employer: the employer name, if filled in.'],
+  offer: ['offer letter', 'baseCents: the annual base salary as stated, null for monthly or hourly pay or any letter without a yearly figure (never work one out). monthlyCents: the monthly salary as stated (internship offers often give one). hourlyCents: the hourly rate as stated. hoursPerWeek: the weekly hours as stated (20 for 40 hours every 2 weeks). bonusTargetPct: a percent (15 for 15%). state: the 2-letter code of the state of the work location, null when remote or not stated. grants: each equity grant; vestMonths is the whole vesting length, vestEveryMonths the interval after the cliff.'],
 };
 
 type MessagesReply = { content?: { type: string; name?: string; input?: unknown }[] };
@@ -108,7 +110,9 @@ Never return SSNs, ITINs, EINs or account numbers. List field names you are unsu
       const parsed = schema.safeParse(call?.input);
       if (!parsed.success) throw new ReaderError('INVALID_OUTPUT');
       if (kind === 'pay_stub') {
-        const stubs = (parsed.data as { stubs: ({ uncertain: string[] } & Record<string, unknown>)[] }).stubs.map(({ uncertain, ...draft }) => ({ draft, uncertain, saved: false }));
+        const stubs = (parsed.data as { stubs: ({ uncertain: string[]; states: StubState[] | null } & Record<string, unknown>)[] }).stubs.map(({ uncertain, ...draft }) =>
+          // the lines decide the single fields, so the stub balances on what was read per state
+          ({ draft: draft.states?.length ? { ...draft, stateCents: draft.states.reduce((n, l) => n + l.withheldCents, 0), state: draft.states[0]!.state } : draft, uncertain, saved: false }));
         if (!stubs.length) throw new ReaderError('INVALID_OUTPUT');
         return { kind, draft: stubs[0]!.draft, uncertain: stubs[0]!.uncertain, stubs, model } as ProfileReadOutput;
       }

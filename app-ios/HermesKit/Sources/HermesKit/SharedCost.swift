@@ -6,6 +6,15 @@ public enum SharedCost {
         let shared = totalCents - justMineCents - justTheirsCents
         return justMineCents + (shared + 1) / 2
     }
+
+    /// The owner's share, then one even share per person of what is left after the owner's part; the owner takes the odd cents.
+    /// nil unless 0 < total, 0 ≤ justMine ≤ total and every person gets at least a cent. One person matches `yourShare`.
+    public static func evenShares(totalCents: Int, justMineCents: Int, people: Int) -> [Int]? {
+        guard totalCents > 0, people > 0, justMineCents >= 0, justMineCents <= totalCents else { return nil }
+        let each = (totalCents - justMineCents) / (people + 1)
+        guard each > 0 else { return nil }
+        return [totalCents - each * people] + Array(repeating: each, count: people)
+    }
 }
 
 /// How a person's balance reads: positive means they owe the owner.

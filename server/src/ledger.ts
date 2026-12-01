@@ -261,7 +261,7 @@ export function liveNetWorthCents(db: Db, type: string | null = null, ids?: stri
 export function getHome(db: Db, today: string): Omit<Home, 'owedToYouCents' | 'youOweCents' | 'repaymentSuggestions' | 'toReconcile'> {
   const netWorthCents = liveNetWorthCents(db);
   const recent = listTransactions(db, { limit: 10 }, today).transactions;
-  const reconnect = (db.prepare("SELECT id, institution_name FROM items WHERE status = 'login_required' ORDER BY institution_name").all() as { id: string; institution_name: string }[])
+  const reconnect = (db.prepare("SELECT id, institution_name FROM items WHERE status = 'login_required' AND removed_at IS NULL ORDER BY institution_name").all() as { id: string; institution_name: string }[])
     .map((i) => ({ itemId: i.id, institutionName: i.institution_name }));
   return { netWorthCents, recent, reconnect };
 }

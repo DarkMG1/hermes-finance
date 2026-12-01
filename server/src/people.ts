@@ -46,7 +46,7 @@ export function getPerson(db: Db, id: string): PersonDetail | null {
     };
   });
   const spentOnThemCents = items.filter((t) => t.amount < 0 && !t.paid_by && !t.forgiven).reduce((s, t) => s - t.amount, 0);
-  const forgivenCents = items.filter((t) => t.forgiven).reduce((s, t) => s + t.amount, 0);
+  const forgivenCents = items.filter((t) => t.forgiven && t.amount > 0).reduce((s, t) => s + t.amount, 0);
   return { person: toPerson(row, balance), history: history.reverse(), spentOnThemCents, forgivenCents, openItems: openItems(s, withReceipt) };
 }
 

@@ -39,6 +39,8 @@ public struct CreateJobBody: Codable, Sendable, Equatable {
     public var signingBonusCents: Int?
     public var relocationCents: Int?
     public var note: String?
+    /// the state it's worked in; nil: where the owner lives (and from a server before it)
+    public var state: String?
     public init() {}
 }
 
@@ -73,9 +75,24 @@ public struct PayStubBody: Codable, Sendable, Equatable {
     public var otherPayCents: Int?
     public var netCents: Int?
     public var ytdGrossCents: Int?
-    /// the state its income tax went to
+    /// the first state line's code; stateCents is the lines' total
     public var state: String?
+    /// every state income tax line, first first; nil from a server before them
+    public var states: [StubStateLine]?
     public init() {}
+
+    /// The lines an edit starts from (a stub from before them has its single state as one). Setting them sets state and stateCents too;
+    /// one line without printed wages keeps the single fields alone, so a server from before the lines takes it; no lines clear all three.
+    public var stateLines: [StubStateLine] {
+        get { states.flatMap { $0.isEmpty ? nil : $0 } ?? (state == nil && stateCents == nil ? [] : [StubStateLine(state: state, withheldCents: stateCents)]) }
+        set {
+            guard newValue != stateLines else { return }
+            let single = newValue.count == 1 && newValue[0].wagesCents == nil
+            states = single || newValue.isEmpty ? nil : newValue
+            state = newValue.first?.state
+            stateCents = newValue.isEmpty ? nil : single ? newValue[0].withheldCents : newValue.reduce(0) { $0 + ($1.withheldCents ?? 0) }
+        }
+    }
 
     /// What net would need to change by for the stub to balance (the server allows a cent either way); nil until gross and net are set.
     public var imbalanceCents: Int? {
@@ -91,6 +108,18 @@ public struct PayStubBody: Codable, Sendable, Equatable {
         }
         if let ytd = ytdGrossCents, let gross = grossCents, ytd < gross { return "Gross year to date is less than gross pay" }
         return nil
+    }
+}
+
+/// One state income tax line on a pay stub: this period's withholding and, when printed, that state's taxable wages.
+public struct StubStateLine: Codable, Sendable, Equatable {
+    public var state: String?
+    public var withheldCents: Int?
+    public var wagesCents: Int?
+    public init(state: String? = nil, withheldCents: Int? = nil, wagesCents: Int? = nil) {
+        self.state = state
+        self.withheldCents = withheldCents
+        self.wagesCents = wagesCents
     }
 }
 
@@ -127,7 +156,7 @@ public struct W4Body: Codable, Sendable, Equatable {
     public init() {}
 }
 
-/// A job's state withholding certificate (a state's allowance form and the like); saving replaces the job's form for that state.
+/// A job's state withholding certificate (a state withholding form); saving replaces the job's form for that state.
 public struct StateW4Body: Codable, Sendable, Equatable {
     /// the 2-letter code: which state's form, so it goes in the request's path
     public var state: String?
@@ -135,7 +164,7 @@ public struct StateW4Body: Codable, Sendable, Equatable {
     /// single, married or head_of_household
     public var filingStatus: String?
     public var allowances: Int?
-    /// for estimated deductions (the form's worksheet B)
+    /// for estimated deductions (the form's worksheet for them)
     public var additionalAllowances: Int?
     /// per pay period
     public var extraWithholdingCents: Int?

@@ -1,4 +1,4 @@
-import type { EquityGrant, Job, JobDetail, PayStub, PayStubMatches, Profile, PutProfileBody, StateW4, TaxForm, TaxReturn, TaxYears, VestEvent, W4 } from '@hermes/shared';
+import type { EquityGrant, Job, JobDetail, PayStub, PayStubMatches, Profile, PutProfileBody, StateW4, StubState, TaxForm, TaxReturn, TaxYears, VestEvent, W4 } from '@hermes/shared';
 import type { Db } from './db.ts';
 import { lookups, rowToTransaction, TXN_COLS, type TxnRow } from './ledger.ts';
 import { addInterval, memberships } from './recurring.ts';
@@ -7,7 +7,7 @@ const PROFILE = `SELECT state, filing_status AS filingStatus, birth_year AS birt
   retirement_kind AS retirementKind, hsa, note, full_time_student AS fullTimeStudent, claimed_as_dependent AS claimedAsDependent,
   updated_at AS updatedAt FROM profile WHERE id = 1`;
 const JOB = `SELECT id, employer, title, status, start_date AS startDate, end_date AS endDate, base_cents AS baseCents, monthly_cents AS monthlyCents, hourly_cents AS hourlyCents, hours_per_week AS hoursPerWeek,
-  bonus_target_pct AS bonusTargetPct, signing_bonus_cents AS signingBonusCents, relocation_cents AS relocationCents, note,
+  bonus_target_pct AS bonusTargetPct, signing_bonus_cents AS signingBonusCents, relocation_cents AS relocationCents, note, state,
   created_at AS createdAt, updated_at AS updatedAt FROM jobs`;
 const GRANT = `SELECT id, job_id AS jobId, kind, shares, value_cents AS valueCents, strike_cents AS strikeCents, grant_date AS grantDate,
   cliff_months AS cliffMonths, vest_months AS vestMonths, vest_every_months AS vestEveryMonths FROM equity_grants`;
@@ -17,9 +17,10 @@ const STUB = `SELECT id, job_id AS jobId, pay_date AS payDate, period_start AS p
   federal_cents AS federalCents, state_cents AS stateCents, social_security_cents AS socialSecurityCents, medicare_cents AS medicareCents,
   retirement_cents AS retirementCents, other_deductions_cents AS otherDeductionsCents, other_pay_cents AS otherPayCents, net_cents AS netCents,
   ytd_gross_cents AS ytdGrossCents, state, (SELECT json_group_array(t.id ORDER BY t.date, t.id) FROM pay_stub_deposits d JOIN transactions t ON t.id = d.transaction_id
-    AND t.removed_at IS NULL WHERE d.stub_id = pay_stubs.id) AS transactionIds, created_at AS createdAt FROM pay_stubs`;
-const stubRows = (rows: unknown[]): PayStub[] =>
-  (rows as (Omit<PayStub, 'transactionIds'> & { transactionIds: string })[]).map((r) => ({ ...r, transactionIds: JSON.parse(r.transactionIds) as string[] }));
+    AND t.removed_at IS NULL WHERE d.stub_id = pay_stubs.id) AS transactionIds, (SELECT json_group_array(json_object('state', l.state, 'withheldCents', l.withheld_cents,
+    'wagesCents', l.wages_cents) ORDER BY l.rowid) FROM pay_stub_states l WHERE l.stub_id = pay_stubs.id) AS states, created_at AS createdAt FROM pay_stubs`;
+const stubRows = (rows: unknown[]): PayStub[] => (rows as (Omit<PayStub, 'transactionIds' | 'states'> & { transactionIds: string; states: string })[])
+  .map((r) => ({ ...r, transactionIds: JSON.parse(r.transactionIds) as string[], states: JSON.parse(r.states) as StubState[] }));
 const FORM = `SELECT id, job_id AS jobId, year, kind, payer, amount_cents AS amountCents, federal_withheld_cents AS federalWithheldCents, state,
   state_withheld_cents AS stateWithheldCents, ss_wages_cents AS ssWagesCents, medicare_wages_cents AS medicareWagesCents, created_at AS createdAt FROM tax_forms`;
 const W4_SELECT = `SELECT job_id AS jobId, signed_on AS signedOn, filing_status AS filingStatus, multiple_jobs AS multipleJobs, dependents_cents AS dependentsCents,

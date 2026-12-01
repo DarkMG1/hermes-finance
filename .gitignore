@@ -19,3 +19,7 @@ app-ios/build/
 DerivedData/
 .DS_Store
 .swiftpm/
+*.sqlite*
+*.csv
+*.pdf
+*.age

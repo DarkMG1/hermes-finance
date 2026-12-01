@@ -18,10 +18,11 @@ import { isJpeg } from './receipts.ts';
 /** up to 24 pages; the app shrinks them to fit */
 const READ_MAX_BYTES = 8 * 1024 * 1024;
 
-const JOB_COLS = ['employer', 'title', 'status', 'start_date', 'end_date', 'base_cents', 'monthly_cents', 'hourly_cents', 'hours_per_week', 'bonus_target_pct', 'signing_bonus_cents', 'relocation_cents', 'note'];
+const JOB_COLS = ['employer', 'title', 'status', 'start_date', 'end_date', 'base_cents', 'monthly_cents', 'hourly_cents', 'hours_per_week', 'bonus_target_pct', 'signing_bonus_cents', 'relocation_cents', 'note', 'state'];
 const GRANT_COLS = ['kind', 'shares', 'value_cents', 'strike_cents', 'grant_date', 'cliff_months', 'vest_months', 'vest_every_months'];
 const jobValues = (j: CreateJobBody) => [j.employer, j.title ?? null, j.status, j.startDate ?? null, j.endDate ?? null, j.baseCents ?? null,
-  j.monthlyCents ?? null, j.hourlyCents ?? null, j.hoursPerWeek ?? null, j.bonusTargetPct ?? null, j.signingBonusCents ?? null, j.relocationCents ?? null, j.note ?? null];
+  j.monthlyCents ?? null, j.hourlyCents ?? null, j.hoursPerWeek ?? null, j.bonusTargetPct ?? null, j.signingBonusCents ?? null, j.relocationCents ?? null, j.note ?? null,
+  j.state ?? null];
 const grantValues = (g: GrantBody) => [g.kind, g.shares ?? null, g.valueCents ?? null, g.strikeCents ?? null, g.grantDate, g.cliffMonths ?? 0, g.vestMonths, g.vestEveryMonths];
 const assign = (cols: string[]) => cols.map((c) => `${c} = ?`).join(', ');
 const pick = (o: object, keys: string[]) => Object.fromEntries(keys.map((k) => [k, (o as Record<string, unknown>)[k]]));
@@ -35,7 +36,7 @@ const RETURN_COLS = ['year', 'jurisdiction', 'filing_status', 'wages_cents', 'to
 // left-out deduction lines and other pay are 0
 const stubValues = (s: PayStubBody) => [s.jobId ?? null, s.payDate, s.periodStart ?? null, s.periodEnd ?? null, s.grossCents, s.federalCents ?? 0, s.stateCents ?? 0,
   s.socialSecurityCents ?? 0, s.medicareCents ?? 0, s.retirementCents ?? 0, s.otherDeductionsCents ?? 0, s.otherPayCents ?? 0, s.netCents, s.ytdGrossCents ?? null,
-  s.state ?? null];
+  stubLines(s)[0]?.state ?? s.state ?? null];
 const formValues = (f: TaxFormBody) => [f.jobId ?? null, f.year, f.kind, f.payer, f.amountCents, f.federalWithheldCents ?? null, f.state ?? null,
   f.stateWithheldCents ?? null, f.ssWagesCents ?? null, f.medicareWagesCents ?? null];
 const returnValues = (t: TaxReturnBody) => [t.year, t.jurisdiction, t.filingStatus ?? null, t.wagesCents ?? null, t.totalIncomeCents ?? null, t.agiCents ?? null,
@@ -44,6 +45,8 @@ const returnValues = (t: TaxReturnBody) => [t.year, t.jurisdiction, t.filingStat
   t.capitalLossCarryoverShortCents ?? null, t.capitalLossCarryoverLongCents ?? null,
   t.claimedAsDependent == null ? null : Number(t.claimedAsDependent)];
 const marks = (cols: string[]) => cols.map(() => '?').join(', ');
+/** The stub's state lines: its `states`, else one from state and stateCents. */
+const stubLines = (s: PayStubBody) => (s.states?.length ? s.states : s.state ? [{ state: s.state, withheldCents: s.stateCents ?? 0, wagesCents: null }] : []);
 
 export function profileRoutes(app: FastifyInstance, deps: Deps): void {
   const { db } = deps;
@@ -67,6 +70,11 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
   const assertNotDuplicate = (s: PayStubBody, id: string | null = null) => {
     if (db.prepare('SELECT 1 FROM pay_stubs WHERE job_id IS ? AND pay_date = ? AND gross_cents = ? AND net_cents = ? AND id IS NOT ?')
       .get(s.jobId ?? null, s.payDate, s.grossCents, s.netCents, id)) throw new ApiError(409, 'DUPLICATE_STUB', 'this pay stub is already saved');
+  };
+  const saveLines = (id: string, s: PayStubBody) => {
+    db.prepare('DELETE FROM pay_stub_states WHERE stub_id = ?').run(id);
+    const add = db.prepare('INSERT INTO pay_stub_states (stub_id, state, withheld_cents, wages_cents) VALUES (?, ?, ?, ?)');
+    for (const l of stubLines(s)) add.run(id, l.state, l.withheldCents, l.wagesCents);
   };
   const stub = (id: string) => {
     const s = getStub(db, id);
@@ -253,6 +261,7 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
       assertNotDuplicate(body);
       const id = randomUUID();
       db.prepare(`INSERT INTO pay_stubs (id, ${STUB_COLS.join(', ')}, created_at) VALUES (?, ${marks(STUB_COLS)}, ?)`).run(id, ...stubValues(body), deps.now().toISOString());
+      saveLines(id, body);
       linkDocument(db, body.documentId, 'pay_stub', id);
       return { status: 201, body: stub(id) };
     });
@@ -264,12 +273,15 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
     const patch = parseBody(PatchPayStubBody, req.body);
     const r = idempotentWrite(deps, req, () => {
       const current = stub(req.params.id);
-      const merged = parseBody(PayStubBody, { ...pick(current, Object.keys(PayStubBody.shape)), ...patch });
+      // an older app's edit of the single state fields replaces the lines with one
+      const legacy = patch.states === undefined && (patch.state !== undefined || patch.stateCents !== undefined);
+      const merged = parseBody(PayStubBody, { ...pick(current, Object.keys(PayStubBody.shape)), ...(legacy && { states: null }), ...patch });
       assertDates(merged, STUB_DATES);
       assertJob(merged.jobId);
       // a legacy duplicate can still be edited in ways the duplicate test doesn't look at
       if ((['jobId', 'payDate', 'grossCents', 'netCents'] as const).some((k) => (merged[k] ?? null) !== (current[k] ?? null))) assertNotDuplicate(merged, current.id);
       db.prepare(`UPDATE pay_stubs SET ${assign(STUB_COLS)} WHERE id = ?`).run(...stubValues(merged), current.id);
+      saveLines(current.id, merged);
       replaceLink(db, patch.documentId, 'pay_stub', current.id);
       const s = stub(current.id);
       if (s.transactionIds.length && (patch.netCents !== undefined || patch.payDate !== undefined) && !linkable(db, s, s.transactionIds)) {

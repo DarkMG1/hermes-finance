@@ -252,7 +252,7 @@ import Testing
     #expect(reread.documentId == "fixture-document" && reread.reads.map(\.recordId) == ["stub-1", nil])
     #expect(reread.reads.map(\.documentId) == ["fixture-document", "fixture-document"])
     #expect(try decode(ProfileReadResult.self, "profile-read-w4").recordId == "job-1")
-    #expect(try decode(ProfileReadResult.self, "profile-read-state-w4").recordId == "job-1:CA")
+    #expect(try decode(ProfileReadResult.self, "profile-read-state-w4").recordId == "job-1:XA")
     #expect(try decode(ProfileReadResult.self, "profile-read-offer").recordId == nil)
     var json = try #require(JSONSerialization.jsonObject(with: fixture("document-reread")) as? [String: Any])
     json.removeValue(forKey: "documentId")
@@ -329,4 +329,45 @@ import Testing
     try await client.deleteStateW4(jobId: "job-1", state: "XA", idempotencyKey: "k-2")
     #expect(String(data: transport.requests[0].body ?? Data(), encoding: .utf8) == #"{"payDate":"2026-03-13"}"#)
     #expect(transport.requests.map(\.method) == ["POST", "DELETE"])
+}
+
+@Test func aStubListsItsStateLinesAndAnOlderServerStubReadsAsOne() throws {
+    let stub = try decode(JobDetail.self, "job").stubs[0].fields
+    #expect(stub.stateLines == [StubStateLine(state: "XA", withheldCents: 10000), StubStateLine(state: "XB", withheldCents: 5000, wagesCents: 300000)])
+    var json = try #require((JSONSerialization.jsonObject(with: fixture("job")) as? [String: Any])?["stubs"] as? [[String: Any]])[0]
+    json.removeValue(forKey: "states")
+    var old = try JSONDecoder().decode(PayStub.self, from: JSONSerialization.data(withJSONObject: json)).fields
+    #expect(old.states == nil && old.stateLines == [StubStateLine(state: "XA", withheldCents: 15000)])
+    let unchanged = old
+    old.stateLines = old.stateLines
+    #expect(old == unchanged, "an edit that keeps the line sends nothing new to an older server")
+    old.stateLines = [StubStateLine(state: "XA", withheldCents: 9000), StubStateLine(state: "XB", withheldCents: 1000, wagesCents: 50000)]
+    #expect(old.state == "XA" && old.stateCents == 10000 && old.states?.count == 2)
+}
+
+@Test func aJobsWorkStateIsOptionalFromAnOlderServer() throws {
+    var json = try #require(JSONSerialization.jsonObject(with: fixture("job")) as? [String: Any])
+    #expect(json.keys.contains("state"))
+    json.removeValue(forKey: "state")
+    #expect(try JSONDecoder().decode(JobDetail.self, from: JSONSerialization.data(withJSONObject: json)).job.fields.state == nil)
+}
+
+@Test func onePlainStateLineSavesAsTheLegacyFieldsAndNoLinesClearThem() throws {
+    var body = PayStubBody()
+    body.stateLines = [StubStateLine(state: "XB", withheldCents: 700)]
+    #expect(body.states == nil && body.state == "XB" && body.stateCents == 700)
+    let json = try #require(String(data: JSONEncoder().encode(body), encoding: .utf8))
+    #expect(!json.contains("states"), "a server before the lines takes it")
+    body.stateLines = [StubStateLine(state: "XB", withheldCents: 700, wagesCents: 5000)]
+    #expect(body.states?.count == 1)
+    body.stateLines = []
+    #expect(body.states == nil && body.state == nil && body.stateCents == nil)
+    var job = CreateJobBody()
+    job.employer = "SYNTHETIC EMPLOYER"
+    #expect(try #require(String(data: JSONEncoder().encode(job), encoding: .utf8)).contains("state") == false)
+}
+
+@Test func anOlderServerRefusingANewFieldSaysToUpdateTheServer() {
+    let refused = ClientError.api(status: 400, body: APIErrorBody(code: "INVALID_REQUEST", message: #"request: Unrecognized key: "states""#))
+    #expect(refused.message == "Update the server to save this")
 }

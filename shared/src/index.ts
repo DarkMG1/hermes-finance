@@ -137,7 +137,8 @@ export const PaybackBody = z.object({
   items: z.array(z.object({ transactionId: Id, lineId: Id.nullable().optional(), amountCents: z.number().int().min(1).max(MAX_AMOUNT_CENTS) }).strict()).max(200),
 }).strict();
 export type PaybackBody = z.infer<typeof PaybackBody>;
-export const PaybackChoices = z.object({ items: z.array(OpenItem), linked: z.array(PaidBack) });
+// capacityCents: what the payback can still link after a write-off took its leftover (absent from servers before 2.4)
+export const PaybackChoices = z.object({ items: z.array(OpenItem), linked: z.array(PaidBack), capacityCents: z.number().int().optional() });
 export type PaybackChoices = z.infer<typeof PaybackChoices>;
 
 export const ForgiveBody = z.object({
@@ -329,6 +330,9 @@ export type CreateLinkSessionBody = z.infer<typeof CreateLinkSessionBody>;
 
 export const LinkSession = z.object({ sessionId: Id, url: z.string().url(), expiresAt: z.string() });
 export type LinkSession = z.infer<typeof LinkSession>;
+/** Plaid Items linked so far (removed ones count) and the lifetime limit. */
+export const PlaidItems = z.object({ used: z.number().int(), limit: z.number().int() });
+export type PlaidItems = z.infer<typeof PlaidItems>;
 
 export const SyncStatus = z.object({
   items: z.array(z.object({
@@ -452,7 +456,7 @@ export type ChatDetail = z.infer<typeof ChatDetail>;
 export const RenameChatBody = z.object({ title: z.string().trim().min(1).max(60) }).strict();
 export const SendChatBody = z.object({ clientId: z.string().min(1).max(200), text: z.string().trim().min(1).max(CHAT_TEXT_MAX), profileUnlocked: z.boolean().optional() }).strict();
 export type SendChatBody = z.infer<typeof SendChatBody>;
-export const AiUsage = z.object({ month: z.string(), costCents: Cents, backupActive: z.boolean() });
+export const AiUsage = z.object({ month: z.string(), costCents: Cents, backupActive: z.boolean(), capCents: Cents });
 export type AiUsage = z.infer<typeof AiUsage>;
 
 const FilingStatus = z.enum(['single', 'married_joint', 'married_separate', 'head_of_household']);
@@ -479,6 +483,8 @@ const JobFields = z.object({
   /** annual base pay; monthlyCents and hourlyCents are the pay as stated when it's monthly or hourly */
   baseCents: Money.nullable(), monthlyCents: Money.nullable(), hourlyCents: Money.nullable(), hoursPerWeek: z.number().gt(0).max(168).nullable(), bonusTargetPct: z.number().min(0).max(1000).nullable(),
   signingBonusCents: Money.nullable(), relocationCents: Money.nullable(), note: z.string().max(2000).nullable(),
+  /** the state it's worked in; null: where the owner lives */
+  state: StateCode.nullable(),
 });
 const datesInOrder = (j: { startDate?: string | null; endDate?: string | null }) => !j.startDate || !j.endDate || j.startDate <= j.endDate;
 export const Job = JobFields.extend({ id: Id, createdAt: z.string(), updatedAt: z.string() });
@@ -515,14 +521,19 @@ export const PatchGrantBody = GrantFields.partial().extend({ cliffMonths: GrantF
 export type PatchGrantBody = z.infer<typeof PatchGrantBody>;
 export const VestEvent = z.object({ date: DateStr, shares: z.number().nullable(), valueCents: Cents.nullable(), grantId: Id });
 export type VestEvent = z.infer<typeof VestEvent>;
+/** One state income tax line on a pay stub: this period's withholding and, when the stub prints it, that state's taxable wages. */
+export const StubState = z.object({ state: StateCode, withheldCents: Money, wagesCents: Money.nullable().default(null) });
+export type StubState = z.infer<typeof StubState>;
 const PayStubFields = z.object({
   jobId: Id.nullable(), payDate: DateInput, periodStart: DateInput.nullable(), periodEnd: DateInput.nullable(),
   grossCents: Money, federalCents: Money, stateCents: Money, socialSecurityCents: Money, medicareCents: Money, retirementCents: Money,
   otherDeductionsCents: Money,
   /** after-tax additions (reimbursements, stipends) */
   otherPayCents: Money, netCents: Money, ytdGrossCents: Money.nullable(),
-  /** the state its income tax went to */
+  /** the first state line's code; stateCents is the lines' total (older apps read these two alone) */
   state: StateCode.nullable(),
+  /** every state line, first first; a write that leaves it out (or empty) saves one line from state and stateCents */
+  states: z.array(StubState).max(10).nullish(),
 });
 /** transactionIds: the linked deposits Plaid still has, oldest first (a paycheck split across accounts has several). */
 export const PayStub = PayStubFields.extend({ id: Id, transactionIds: z.array(Id), createdAt: z.string() });
@@ -535,6 +546,8 @@ export const stubNet = (s: Partial<Record<(typeof STUB_PARTS)[number], number | 
 export const PayStubBody = PayStubFields.partial().required({ payDate: true, grossCents: true, netCents: true }).extend(DocRef).strict()
   .refine((s) => Math.abs(stubNet(s) - s.netCents) <= 1, { message: 'gross minus deductions plus other pay must equal net', path: ['netCents'] })
   .refine((s) => s.ytdGrossCents == null || s.ytdGrossCents >= s.grossCents, { message: 'must be at least grossCents', path: ['ytdGrossCents'] })
+  .refine((s) => !s.states?.length || s.states.reduce((n, l) => n + l.withheldCents, 0) === (s.stateCents ?? 0), { message: 'must equal the state lines\' total', path: ['stateCents'] })
+  .refine((s) => new Set(s.states?.map((l) => l.state)).size === (s.states?.length ?? 0), { message: 'a state is listed twice', path: ['states'] })
   .refine((s) => !s.periodStart || !s.periodEnd || s.periodStart <= s.periodEnd, { message: 'must be on or after periodStart', path: ['periodEnd'] });
 export type PayStubBody = z.infer<typeof PayStubBody>;
 /** a cleared deduction line (null) is 0, as when a create leaves it out */
@@ -659,6 +672,8 @@ export type TaxAdvice = z.infer<typeof TaxAdvice>;
 export const TaxProjection = z.object({
   /** complete false: a state return has no figures, so its tax is left out of combinedBalanceCents */
   year: z.number().int(), openYears: z.array(z.number().int()), asOf: DateStr, complete: z.boolean(), combinedBalanceCents: Cents, returns: z.array(TaxReturnResult), assumptions: z.array(z.string()),
+  /** the assumptions again, each marked when the owner can clear it by entering something */
+  notes: z.array(z.object({ text: z.string(), needsInput: z.boolean() })).optional(),
   figures: z.object({ federalYear: z.number().int(), fallback: z.boolean() }), waysToSave: z.array(TaxAdvice), headsUp: z.array(TaxAdvice),
 });
 export type TaxProjection = z.infer<typeof TaxProjection>;
@@ -689,7 +704,7 @@ export type W4 = z.infer<typeof W4>;
 export const W4Body = W4Fields.partial().extend(DocRef).strict();
 export type W4Body = z.infer<typeof W4Body>;
 
-/** A job's state withholding certificate (a state's allowance form and the like), one per state: allowances rather than the W-4's steps. */
+/** A job's state withholding certificate (a state withholding form), one per state: allowances rather than the W-4's steps. */
 const StateW4Fields = z.object({
   state: StateCode, signedOn: DateInput.nullable(), filingStatus: z.enum(['single', 'married', 'head_of_household']).nullable(),
   // 999 is a common state form entry for no state withholding

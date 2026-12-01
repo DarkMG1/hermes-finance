@@ -113,6 +113,10 @@ private func boxed(_ text: String) -> Bool { !Redaction.boxes([line(text)]).isEm
     #expect(Redaction.boxes([line("000 00", y: 0.2), line("0000", y: 0.6)]).isEmpty, "different rows")
 }
 
+@Test func anIdentifierBeforeADotDigitPieceFurtherAlongTheRowIsBoxed() {
+    #expect(!Redaction.boxes([line("000-00-0000", x: 0.1, w: 0.2), line(".5 Wages", x: 0.5, w: 0.1)]).isEmpty)
+}
+
 @Test func aOneDigitPerCellIdentifierIsBoxed() {
     #expect(boxed("0 0 0 0 0 0 0 0 0"))
     #expect(boxed("Your social security number 0 0 0 0 0 0 0 0 0"))

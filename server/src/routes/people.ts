@@ -9,7 +9,7 @@ import { idempotentWrite } from '../idempotency.ts';
 import { REIMBURSEMENT } from '../cashflow.ts';
 import { memberships } from '../recurring.ts';
 import { TXN_COLS, assertCategoryExists, getTransaction, lookups, rowToTransaction, type TxnRow } from '../ledger.ts';
-import { dropLinks, entryKey, openItems, receiptIds, settlePerson } from '../ious.ts';
+import { dropLinks, entryKey, openItems, personEntries, personLinks, receiptIds, settle, settlePerson } from '../ious.ts';
 import { assertPersonTaggable, getPerson, listPeople, peopleSettings, suggestions } from '../people.ts';
 
 export function peopleRoutes(app: FastifyInstance, deps: Deps): void {
@@ -47,10 +47,18 @@ export function peopleRoutes(app: FastifyInstance, deps: Deps): void {
     const r = idempotentWrite(deps, req, () => {
       const detail = getPerson(db, req.params.id);
       if (!detail) throw new ApiError(404, 'NOT_FOUND', 'person not found');
+      // positive: forgive what they owe; negative: write off what the owner owes them or what they overpaid
       const owed = detail.person.balanceCents;
-      if (owed <= 0) throw new ApiError(409, 'NOTHING_OWED', "they don't owe you anything");
-      if (body.amountCents > owed) throw new ApiError(400, 'INVALID_REQUEST', 'amountCents: more than they owe', 'amountCents');
-      let categoryId = body.categoryId ?? null;
+      if (owed === 0) throw new ApiError(409, 'NOTHING_OWED', 'nothing is owed either way');
+      if (body.amountCents > Math.abs(owed)) throw new ApiError(400, 'INVALID_REQUEST', 'amountCents: more than the balance', 'amountCents');
+      const sign = Math.sign(owed);
+      // the owner owes them only for rows they paid: the write-off lowers the newest one's spending; any overpayment in it goes to Gifts
+      const entries = personEntries(db, req.params.id);
+      const { credit } = settle(entries, personLinks(db, entries));
+      const rest = entries.filter((t) => (credit.get(entryKey(t.transaction_id, t.line_id)) ?? 0) > 0);
+      const last = sign < 0 && rest.length && rest.every((t) => t.paid_by) ? rest.at(-1) : undefined;
+      let categoryId = body.categoryId ?? (last ? db.prepare(`SELECT c.id FROM transactions t JOIN categories c ON c.id = t.category_id
+        WHERE t.id = ? AND c.is_income = 0 AND c.is_transfer = 0`).pluck().get(last.transaction_id) as string | undefined : undefined) ?? null;
       if (categoryId) assertCategoryExists(db, categoryId, 'categoryId');
       else {
         categoryId = (db.prepare("SELECT id FROM categories WHERE lower(name) = 'gifts'").pluck().get() as string | undefined) ?? randomUUID();
@@ -61,11 +69,12 @@ export function peopleRoutes(app: FastifyInstance, deps: Deps): void {
       const id = randomUUID();
       const now = deps.now().toISOString();
       db.prepare(`INSERT INTO transactions (id, account_id, source, date, amount_cents, bank_description, payee, notes, forgiven, created_at, updated_at)
-        VALUES (?, 'manual', 'manual', ?, 0, '', ?, ?, 1, ?, ?)`).run(id, body.date, `Forgave ${detail.person.name}`, body.notes ?? null, now, now);
+        VALUES (?, 'manual', 'manual', ?, 0, '', ?, ?, 1, ?, ?)`).run(id, body.date, `${sign > 0 ? 'Forgave' : 'Called it even with'} ${detail.person.name}`,
+        body.notes ?? null, now, now);
       // opposite-sign lines on a $0 row: writeSplit's same-sign check would refuse them
       const line = db.prepare('INSERT INTO split_lines (id, transaction_id, amount_cents, category_id, person_id) VALUES (?, ?, ?, ?, ?)');
-      line.run(`00-${randomUUID()}`, id, body.amountCents, null, req.params.id);
-      line.run(`01-${randomUUID()}`, id, -body.amountCents, categoryId, null);
+      line.run(`00-${randomUUID()}`, id, sign * body.amountCents, null, req.params.id);
+      line.run(`01-${randomUUID()}`, id, -sign * body.amountCents, categoryId, null);
       return { status: 201, body: getTransaction(db, id, localDay(deps.now())) };
     });
     return reply.code(r.status).send(r.body);
@@ -144,7 +153,8 @@ export function peopleRoutes(app: FastifyInstance, deps: Deps): void {
     const key = entryKey(t.txn.id, t.lineId);
     const linked = (db.prepare('SELECT item_transaction_id AS transactionId, item_line_id AS lineId, amount_cents AS amountCents FROM iou_links WHERE payback_transaction_id = ? AND payback_line_id IS ? ORDER BY created_at, id')
       .all(t.txn.id, t.lineId) as PaybackChoices['linked']);
-    return { items: openItems(settlePerson(db, q.personId, key), receiptIds(db)), linked: t.personId === q.personId ? linked : [] };
+    const s = settlePerson(db, q.personId, key);
+    return { items: openItems(s, receiptIds(db)), linked: t.personId === q.personId ? linked : [], capacityCents: Math.max(0, t.cents - s.shortCents) };
   });
 
   app.put<{ Params: { id: string } }>('/v1/transactions/:id/payback', async (req, reply) => {
@@ -152,7 +162,8 @@ export function peopleRoutes(app: FastifyInstance, deps: Deps): void {
     const r = idempotentWrite(deps, req, () => {
       const t = paybackTarget(req.params.id, body.lineId);
       assertPersonTaggable(db, body.personId, 'personId', t.txn.id);
-      const open = new Map(openItems(settlePerson(db, body.personId, entryKey(t.txn.id, t.lineId)), new Set()).map((i) => [entryKey(i.transactionId, i.lineId), i]));
+      const s = settlePerson(db, body.personId, entryKey(t.txn.id, t.lineId));
+      const open = new Map(openItems(s, new Set()).map((i) => [entryKey(i.transactionId, i.lineId), i]));
       const seen = new Set<string>();
       body.items.forEach((it, i) => {
         const k = entryKey(it.transactionId, it.lineId ?? null);
@@ -160,7 +171,7 @@ export function peopleRoutes(app: FastifyInstance, deps: Deps): void {
         seen.add(k);
         if (it.amountCents > open.get(k)!.leftCents) throw new ApiError(400, 'INVALID_REQUEST', `items.${i}.amountCents: more than is left`, `items.${i}.amountCents`);
       });
-      if (body.items.reduce((s, it) => s + it.amountCents, 0) > t.cents) throw new ApiError(400, 'INVALID_REQUEST', 'items: more than the payback', 'items');
+      if (body.items.reduce((sum, it) => sum + it.amountCents, 0) > t.cents - s.shortCents) throw new ApiError(400, 'INVALID_REQUEST', 'items: more than the payback', 'items');
       const now = deps.now().toISOString();
       // tag exactly like the person PATCH: the person clears the category and the owner decided
       if (t.lineId) {

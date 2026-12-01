@@ -11,7 +11,7 @@ import { excludedBy, getExpenses, getPayeeHistory, getReimbursements, getSpendin
 import { linkInbox, restoreToInbox } from '../inbox.ts';
 import { dropLinks } from '../ious.ts';
 import { normalizeName } from '../recurring.ts';
-import { getNetWorth, localDay } from '../networth.ts';
+import { getNetWorth, inTransit, localDay } from '../networth.ts';
 import { oldestOpenBefore, reconcileIfMovedIntoClosedMonth } from '../reconcile.ts';
 import { assertCategoryExists, getHome, getTransaction, learnCategory, listAccounts, listCategories, listTransactions, merchantMemory } from '../ledger.ts';
 
@@ -34,11 +34,12 @@ export function ledgerRoutes(app: FastifyInstance, deps: Deps): void {
     return reply.code(r.status).send(r.body);
   });
   app.get('/v1/transactions', async (req) => listTransactions(db, parseBody(ListTransactionsQuery, req.query), localDay(deps.now())));
-  // people.ts reads through ledger.ts, so Home's Who Owes Me fields are added here rather than inside getHome
-  app.get('/v1/home', async () => ({
-    ...getHome(db, localDay(deps.now())), ...homePeople(db, deps.now()),
-    toReconcile: oldestOpenBefore(db, localDay(deps.now()).slice(0, 7)),
-  }));
+  // people.ts and networth.ts read through ledger.ts, so Home's Who Owes Me fields and card payments in transit are applied here, not in getHome
+  app.get('/v1/home', async () => {
+    const today = localDay(deps.now());
+    const home = getHome(db, today);
+    return { ...home, netWorthCents: home.netWorthCents - inTransit(db)(today), ...homePeople(db, deps.now()), toReconcile: oldestOpenBefore(db, today.slice(0, 7)) };
+  });
   app.get('/v1/expenses', async (req) => getExpenses(db, parseBody(ExpensesQuery, req.query)));
   app.get('/v1/spending', async (req) => getSpending(db, parseBody(SpendingQuery, req.query)));
   app.get('/v1/net-worth', async (req) => getNetWorth(db, parseBody(NetWorthQuery, req.query).range, localDay(deps.now())));

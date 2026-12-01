@@ -22,7 +22,9 @@ export const TAGGED = `
 export type Tagged = { person_id: string; transaction_id: string; line_id: string | null; date: string; payee: string; amount: number; paid_by: number; created_at: string; row_order: number; forgiven: number };
 export type Link = { id: string; payback_transaction_id: string; payback_line_id: string | null; item_transaction_id: string; item_line_id: string | null; amount_cents: number; created_at: string };
 export type ItemState = { entry: Tagged; leftCents: number; paybacks: { transactionId: string; lineId: string | null; date: string; amountCents: number }[] };
-export type Settled = { items: Map<string, ItemState>; paidBack: Map<string, { transactionId: string; lineId: string | null; amountCents: number }[]> };
+/** shortCents: written-off credit that unlinked credit could not cover (the payback picker's capacity cut); credit: what each credit has left. */
+export type Settled = { items: Map<string, ItemState>; paidBack: Map<string, { transactionId: string; lineId: string | null; amountCents: number }[]>;
+  shortCents: number; credit: Map<string, number> };
 
 export const entryKey = (txn: string, line: string | null): string => `${txn}|${line ?? ''}`;
 const isItem = (t: Tagged) => t.amount < 0 && !t.paid_by && !t.forgiven;
@@ -42,6 +44,18 @@ export function settle(entries: Tagged[], links: Link[], fifo = true): Settled {
   const credit = new Map(entries.filter((t) => t.amount > 0).map((t) => [entryKey(t.transaction_id, t.line_id), t.amount]));
   const byPayback = Map.groupBy([...links].sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id)),
     (k) => entryKey(k.payback_transaction_id, k.payback_line_id));
+  // a write-off of what the owner owes (a forgiven negative line) takes up the leftover credit before any link or item, whatever its date:
+  // unlinked credit oldest first, then (only with fifo) linked credit
+  let short = -entries.reduce((s, t) => s + (t.amount < 0 && t.forgiven && !t.paid_by ? t.amount : 0), 0);
+  let shortCents = 0;
+  for (const linked of fifo ? [false, true] : [false]) {
+    for (const [k, c] of credit) {
+      const take = Math.min(short, linked ? c : Math.max(0, c - (byPayback.get(k) ?? []).reduce((s, x) => s + x.amount_cents, 0)));
+      credit.set(k, c - take);
+      short -= take;
+    }
+    if (!linked) shortCents = short;
+  }
   const paidBack: Settled['paidBack'] = new Map();
   for (const p of entries.filter(isPayback)) {
     const pk = entryKey(p.transaction_id, p.line_id);
@@ -59,15 +73,17 @@ export function settle(entries: Tagged[], links: Link[], fifo = true): Settled {
   const open = [...items.values()];
   for (const t of entries) {
     if (!fifo && isPayback(t)) continue;
-    let rest = credit.get(entryKey(t.transaction_id, t.line_id)) ?? 0;
+    const k = entryKey(t.transaction_id, t.line_id);
+    let rest = credit.get(k) ?? 0;
     for (const item of open) {
       if (rest <= 0) break;
       const cents = Math.min(rest, item.leftCents);
       item.leftCents -= cents;
       rest -= cents;
     }
+    if (credit.has(k)) credit.set(k, rest);
   }
-  return { items, paidBack };
+  return { items, paidBack, shortCents, credit };
 }
 
 /** Same order as the person feed: date, then the order they were recorded. */

@@ -114,7 +114,7 @@ test('harvest_loss guards: unverified lots, gains and recent buys never reach th
     const l = lots.map((x): Lot => ({ id: 'l', accountId: 'brk', securityId: 'sx', ticker: 'SYNA', acquiredOn: '2025-06-01', quantity: 10, costCents: $(1_500), status: 'known', ...x }));
     const ctx: AdviceCtx = {
       db, year: 2026, fed: LIMIT, safeHarborCents: 0, claimable: false, filingStatus: 'single', birthYear: null,
-      projection: { year: 2026, openYears: [2026, 2027], asOf: TODAY, complete: true, combinedBalanceCents: 0, assumptions: [], figures: { federalYear: 2026, fallback: false },
+      projection: { year: 2026, openYears: [2026, 2027], asOf: TODAY, complete: true, combinedBalanceCents: 0, assumptions: [], notes: [], figures: { federalYear: 2026, fallback: false },
         returns: [{ jurisdiction: 'federal', supported: true, lines: [], taxCents: 0, withheldCents: 0, balanceCents: 0 }], waysToSave: [], headsUp: [] },
       inputs: { year: 2026, tuitionCents: 0, scholarshipsCents: 0, studentLoanInterestCents: 0, k401Cents: null, updatedAt: null }, scenario: null, move: null,
       lots: l, remainingPaychecks: 0, stateModel: () => null, harvest,
@@ -195,6 +195,22 @@ test('k401_room: next year, only when more would lower the tax; over_limit above
   const over = project(deps, 2027, TODAY);
   assert.ok(kinds(over.headsUp).includes('over_limit'));
   assert.ok(!kinds(over.waysToSave).includes('k401_room'));
+  // unset or 0: no plan, so no room to raise
+  for (const k401Cents of [null, 0]) {
+    await send('PUT', '/v1/tax/scenario/2027', { k401Cents });
+    assert.ok(!kinds(project(deps, 2027, TODAY).waysToSave).includes('k401_room'));
+  }
+});
+
+test('heads up carries ways to save for this year only; alerts for every open year', async () => {
+  const { deps, send } = await setup();
+  await job(send, 200, null);
+  await send('PUT', '/v1/tax/scenario/2027', { k401Cents: $(1_000) });
+  const next = project(deps, 2027, TODAY);
+  assert.ok(next.waysToSave.find((a) => a.kind === 'k401_room')!.savingsCents! >= $(50));
+  assert.ok(!kinds(next.headsUp).includes('k401_room'));
+  await send('PUT', '/v1/tax/scenario/2027', { k401Cents: LIMIT.k401Limit + $(500) });
+  assert.ok(kinds(project(deps, 2027, TODAY).headsUp).includes('over_limit'));
 });
 
 test('education_credit: blank tuition asks for it; claimable explains; entered and eligible says nothing', async () => {

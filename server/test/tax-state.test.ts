@@ -125,3 +125,9 @@ test('the other-state credit under the progressive model; a claimable filer is t
   assert.equal(r.taxCents, $(3_050) - 114375);
   assert.match(line(computeState(input({ ...base, claimable: true }), XB), 'standardDeduction')?.assumption ?? '', /no dependent rule/);
 });
+
+test('an extra pay line with no state is never income another state also taxed', () => {
+  const extra = { ...inc(10_000, '2026-06-15'), extra: true as const };
+  const r = computeState(input({ incomeByPeriod: [inc(60_000, '2026-06-15'), extra], otherStateTaxCents: $(500) }), XA);
+  assert.equal(line(r, 'otherStateCredit'), undefined);
+});

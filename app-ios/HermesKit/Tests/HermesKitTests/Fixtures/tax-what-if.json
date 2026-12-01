@@ -157,6 +157,40 @@
       "No 2025 federal return: no capital loss carryover counted",
       "State follows the federal adjustments (401(k), student loan interest)"
     ],
+    "notes": [
+      {
+        "text": "SYNTHETIC EMPLOYER: future paychecks at the median gross of the last 3 stubs, every 14 days through 2026-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions)",
+        "needsInput": false
+      },
+      {
+        "text": "Other pre-tax deductions (health insurance, HSA) are not taken off wages",
+        "needsInput": false
+      },
+      {
+        "text": "No tuition entered: education credit not counted",
+        "needsInput": true
+      },
+      {
+        "text": "No scholarships entered",
+        "needsInput": true
+      },
+      {
+        "text": "Dividends after 2026-03-15 not projected",
+        "needsInput": false
+      },
+      {
+        "text": "Bank interest not included",
+        "needsInput": false
+      },
+      {
+        "text": "No 2025 federal return: no capital loss carryover counted",
+        "needsInput": true
+      },
+      {
+        "text": "State follows the federal adjustments (401(k), student loan interest)",
+        "needsInput": false
+      }
+    ],
     "figures": {
       "federalYear": 2026,
       "fallback": false
@@ -340,6 +374,44 @@
       "Proposed sale on 2026-03-15 at the last synced price; a buy of the same security in the 30 days after would wash a loss",
       "No 2025 federal return: no capital loss carryover counted",
       "State follows the federal adjustments (401(k), student loan interest)"
+    ],
+    "notes": [
+      {
+        "text": "SYNTHETIC EMPLOYER: future paychecks at the median gross of the last 3 stubs, every 14 days through 2026-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions)",
+        "needsInput": false
+      },
+      {
+        "text": "Other pre-tax deductions (health insurance, HSA) are not taken off wages",
+        "needsInput": false
+      },
+      {
+        "text": "No tuition entered: education credit not counted",
+        "needsInput": true
+      },
+      {
+        "text": "No scholarships entered",
+        "needsInput": true
+      },
+      {
+        "text": "Dividends after 2026-03-15 not projected",
+        "needsInput": false
+      },
+      {
+        "text": "Bank interest not included",
+        "needsInput": false
+      },
+      {
+        "text": "Proposed sale on 2026-03-15 at the last synced price; a buy of the same security in the 30 days after would wash a loss",
+        "needsInput": false
+      },
+      {
+        "text": "No 2025 federal return: no capital loss carryover counted",
+        "needsInput": true
+      },
+      {
+        "text": "State follows the federal adjustments (401(k), student loan interest)",
+        "needsInput": false
+      }
     ],
     "figures": {
       "federalYear": 2026,

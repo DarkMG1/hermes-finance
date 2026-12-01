@@ -366,3 +366,15 @@ test('planSale: a lot chosen twice blocks; FIFO goes by the buy date, not a wash
   assert.deepEqual(planSale(lots, 'fifo', 'brk', 'sx', 2).taken.map((t) => t.id), ['a']);
   assert.match(planSale(lots, 'fifo', 'brk', 'sx', 4.3).blocked ?? '', /^Only 4 shares/);
 });
+
+test("a removed bank's realized sales still count; its positions leave the lots; an account the owner hid stays", () => {
+  const { db } = setup();
+  db.prepare("INSERT INTO items (id, plaid_item_id, institution_name, access_token_enc, removed_at) VALUES ('it', 'pit', 'Synthetic Bank', 'x', 'x')").run();
+  seedAccount(db, { id: 'gone', itemId: 'it', type: 'investment', subtype: 'brokerage' });
+  seedAccount(db, { id: 'hid', type: 'investment', subtype: 'brokerage', hidden: true });
+  for (const a of ['gone', 'hid']) { buy(db, a, 'sx', '2024-03-01', 2, 20000); holding(db, a, 'sx', 1, 10000); }
+  sell(db, 'gone', 'sx', '2026-02-01', 1, 15000);
+  const r = buildLots(db, AS_OF);
+  assert.deepEqual([...new Set(r.lots.map((l) => l.accountId))], ['hid']);
+  assert.deepEqual(r.sales.map((x) => [x.date, x.proceedsCents, x.costCents]), [['2026-02-01', 15000, 10000]]);
+});

@@ -5,6 +5,8 @@ import SwiftUI
 struct PersonView: View {
     @Environment(AppModel.self) private var model
     let personId: String
+    /// the IOUs list behind this screen reloads after a write that moves the balance
+    var onChange: () async -> Void = {}
     @State private var state: LoadState<PersonDetail> = .loading
     @State private var loadGeneration = OpenGeneration()
     @State private var opening: LedgerTransaction?
@@ -15,6 +17,9 @@ struct PersonView: View {
     @State private var splitting: LedgerTransaction?
     @State private var forgiving: Person?
     @State private var deletingForgiveness: HistoryEntry?
+    @State private var confirmEven = false
+    @State private var evenWrites = WriteGuard()
+    @State private var evenBusy = false
 
     /// One + choice: log a cost they or you paid, or share an expense already in the ledger.
     private enum Adding: Identifiable {
@@ -43,7 +48,15 @@ struct PersonView: View {
                         Text("Spent on them \(Money.format(spent))" + (forgiven > 0 ? " · Forgiven \(Money.format(forgiven))" : ""))
                             .textStyle(.caption, color: Palette.secondaryText)
                     }
-                    if detail.person.balanceCents > 0, detail.forgivenCents != nil { Button("Forgive…") { forgiving = detail.person } }
+                    if detail.person.balanceCents != 0, detail.forgivenCents != nil {
+                        Button("Call it even") { confirmEven = true }
+                            .disabled(evenBusy)
+                            // on the button: on iOS 26 a dialog on a container is copied to every row
+                            .confirmationDialog(evenQuestion(detail), isPresented: $confirmEven, titleVisibility: .visible) {
+                                Button("Call it even") { Task { await callEven(detail.person) } }
+                            }
+                        if detail.person.balanceCents > 0 { Button("Forgive…") { forgiving = detail.person } }
+                    }
                 }
                 if let openItems = detail.openItems, !openItems.isEmpty {
                     Card {
@@ -103,7 +116,7 @@ struct PersonView: View {
             }
         })
         .sheet(item: $forgiving) { person in
-            ForgiveSheet(person: person) { await load() }
+            ForgiveSheet(person: person) { await load(); await onChange() }
         }
         .sheet(item: $splitting) { transaction in
             SplitSheet(transaction: transaction, sharingWith: personId) { await load() }
@@ -168,11 +181,39 @@ struct PersonView: View {
                                     titleVisibility: .visible) {
                     Button("Delete forgiveness", role: .destructive) { Task { await deleteForgiveness(entry) } }
                 } message: {
-                    Text("Their balance goes back up by \(Money.format(-entry.effectCents)).")
+                    Text(entry.effectCents < 0 ? "Their balance goes back up by \(Money.format(-entry.effectCents))."
+                         : "What you owe them goes back up by \(Money.format(entry.effectCents)).")
                 }
         } else {
             button
         }
+    }
+
+    private func evenQuestion(_ detail: PersonDetail) -> String {
+        let name = detail.person.name, amount = Money.format(abs(detail.person.balanceCents))
+        if detail.person.balanceCents > 0 { return "Forgive the \(amount) \(name) owes you? It counts as spending in Gifts." }
+        // the newest money on their side says why the balance is negative: a row they paid, or a payback larger than the cost
+        let theyPaid = detail.history.first { $0.effectCents < 0 }?.kind == "paidByThem"
+        return theyPaid ? "Write off \(amount) you owe \(name)?" : "Write off \(amount) \(name) overpaid?"
+    }
+
+    private func callEven(_ person: Person) async {
+        guard let client = model.client else { return }
+        evenBusy = true
+        defer { evenBusy = false }
+        var message: String?
+        do {
+            let body = ForgiveBody(amountCents: abs(person.balanceCents), date: DayText.ymd(.now), categoryId: nil, notes: nil)
+            _ = try await client.forgive(personId: person.id, body: body, idempotencyKey: evenWrites.key)
+            evenWrites.didSucceed()
+            await model.refreshReferenceData()
+        } catch {
+            evenWrites.didFail(error)
+            message = evenWrites.unresolved ? "Couldn't confirm. Pull to refresh before trying again." : errorMessage(error)
+        }
+        await load()
+        await onChange()
+        error = message
     }
 
     private func deleteForgiveness(_ entry: HistoryEntry) async {

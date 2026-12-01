@@ -28,7 +28,7 @@ test('parseCsv handles quotes, escaped quotes, CRLF, a BOM and blank lines', () 
 });
 
 test('parseAppleCardCsv maps columns, converts dates and flips the sign', () => {
-  const rows = parseAppleCardCsv(SEPT);
+  const rows = parseAppleCardCsv(SEPT, '2026-03-15');
   assert.equal(rows.length, 4);
   assert.deepEqual(rows[0], { transactionDate: '2026-09-01', clearingDate: '2026-09-02', description: 'SYNTHETIC CAFE, SF', merchant: 'Synthetic Cafe',
     category: 'Restaurants', type: 'Purchase', amountCents: -1234 });
@@ -37,10 +37,10 @@ test('parseAppleCardCsv maps columns, converts dates and flips the sign', () => 
 });
 
 test('parseAppleCardCsv names the missing column and the bad row', () => {
-  assert.throws(() => parseAppleCardCsv('Transaction Date,Description,Type\n09/01/2026,X,Purchase'), /missing column "amount \(usd\)"/);
-  assert.throws(() => parseAppleCardCsv(`${HEADER}\n2026-09-01,,X,,,Purchase,1.00,`), /row 2: Transaction Date must be MM\/DD\/YYYY/);
-  assert.throws(() => parseAppleCardCsv(`${HEADER}\n09/01/2026,,X,,,Purchase,abc,`), /row 2: Amount is not a number/);
-  assert.throws(() => parseAppleCardCsv(`${HEADER}\n02/30/2026,,X,,,Purchase,1.00,`), /row 2: Transaction Date/);
+  assert.throws(() => parseAppleCardCsv('Transaction Date,Description,Type\n09/01/2026,X,Purchase', '2026-03-15'), /missing column "amount \(usd\)"/);
+  assert.throws(() => parseAppleCardCsv(`${HEADER}\n2026-09-01,,X,,,Purchase,1.00,`, '2026-03-15'), /row 2: Transaction Date must be MM\/DD\/YYYY/);
+  assert.throws(() => parseAppleCardCsv(`${HEADER}\n09/01/2026,,X,,,Purchase,abc,`, '2026-03-15'), /row 2: Amount is not a number/);
+  assert.throws(() => parseAppleCardCsv(`${HEADER}\n02/30/2026,,X,,,Purchase,1.00,`, '2026-03-15'), /row 2: Transaction Date/);
 });
 
 test('CSV amount bounds reject huge purchases and credits before any ledger writes', async () => {
@@ -53,7 +53,7 @@ test('CSV amount bounds reject huge purchases and credits before any ledger writ
   }
   assert.equal(deps.db.prepare("SELECT COUNT(*) FROM transactions WHERE source = 'applecard'").pluck().get(), 0);
   for (const amount of ['10000000.00', '-10000000.00']) {
-    assert.equal(Math.abs(parseAppleCardCsv(`${HEADER}\n09/01/2026,,SYNTHETIC LIMIT,,,Purchase,${amount},`)[0]!.amountCents), 1_000_000_000);
+    assert.equal(Math.abs(parseAppleCardCsv(`${HEADER}\n09/01/2026,,SYNTHETIC LIMIT,,,Purchase,${amount},`, '2026-03-15')[0]!.amountCents), 1_000_000_000);
   }
 });
 
@@ -578,7 +578,7 @@ test('a row stored before statement ranges matches only when the new file covers
   }
 });
 
-test('import stores the bank date under an owner date, and old or far dates are never bounded', async () => {
+test('import stores the bank date under an owner date, and rejects dates before 2015 or over a year out', async () => {
   const { deps } = makeTestDeps();
   const app = buildApp(deps);
   await post(app, SEPT, 'k1');
@@ -586,10 +586,13 @@ test('import stores the bank date under an owner date, and old or far dates are 
   await post(app, SEPT, 'k2');
   const cafe = deps.db.prepare("SELECT date, bank_date AS b FROM transactions WHERE source = 'applecard' AND amount_cents = -1234").get();
   assert.deepEqual(cafe, { date: '2026-10-01', b: '2026-09-01' });
-  const odd = [HEADER, '12/31/1999,,SYNTHETIC OLD,,,Purchase,1.00,', '01/01/2031,,SYNTHETIC FAR,,,Purchase,2.00,'].join('\n');
-  assert.equal((await post(app, odd, 'k3')).statusCode, 200);
-  const dates = deps.db.prepare("SELECT bank_date AS b FROM transactions WHERE bank_description LIKE 'SYNTHETIC %' AND amount_cents IN (-100, -200) ORDER BY amount_cents").all();
-  assert.deepEqual(dates, [{ b: '2031-01-01' }, { b: '1999-12-31' }]);
+  for (const [i, row] of ['12/31/2014,,SYNTHETIC OLD,,,Purchase,1.00,', '03/16/2027,,SYNTHETIC FAR,,,Purchase,2.00,', '09/01/2026,01/01/2031,SYNTHETIC FAR,,,Purchase,2.00,'].entries()) {
+    const r = await post(app, `${HEADER}\n${row}`, `odd-${i}`);
+    assert.deepEqual([r.statusCode, r.json().message], [400, `row 2: ${i < 2 ? 'Transaction' : 'Clearing'} Date must be from 2015 to a year from today`]);
+  }
+  assert.equal((await post(app, `${HEADER}\n01/01/2015,,SYNTHETIC OLD,,,Purchase,1.00,\n03/15/2027,,SYNTHETIC FAR,,,Purchase,2.00,`, 'k3')).statusCode, 200);
+  const long = await post(app, `${HEADER}\n09/01/2026,,${'X'.repeat(501)},,,Purchase,1.00,`, 'k4');
+  assert.deepEqual([long.statusCode, long.json().message], [400, 'row 2: description is longer than 500 characters']);
 });
 
 test('re-import clears an owner date that matches the bank date', async () => {

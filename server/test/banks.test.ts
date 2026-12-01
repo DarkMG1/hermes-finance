@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import { buildApp } from '../src/app.ts';
 import { decryptToken } from '../src/crypto.ts';
-import { makeTestDeps, AUTH, seedItem } from './helpers.ts';
+import { PlaidError } from '../src/plaid/port.ts';
+import { syncItem } from '../src/sync/run.ts';
+import { syncHoldings } from '../src/investments.ts';
+import { makeTestDeps, AUTH, seedAccount, seedItem, seedTxn } from './helpers.ts';
 
 const w = (key: string) => ({ ...AUTH, 'idempotency-key': key });
 
@@ -175,4 +178,151 @@ test('completing an update link clears consent_required even when holdings are n
   assert.equal(plaid.holdingsCalls, 1);
   assert.equal((deps.db.prepare("SELECT investments_status AS s FROM items WHERE id = 'i1'").get() as { s: string | null }).s, null);
   assert.deepEqual((await app.inject({ method: 'GET', url: '/v1/investments', headers: AUTH })).json().reconnect, []);
+});
+
+test('removing a bank calls Plaid once, hides its accounts, keeps its transactions and drops it from banks and sync', async () => {
+  const { deps, plaid } = makeTestDeps();
+  const app = buildApp(deps);
+  seedItem(deps, { id: 'item-1', plaidItemId: 'p-1', institutionName: 'Synthetic Bank', accessToken: 'tok-1', status: 'login_required' });
+  seedAccount(deps.db, { id: 'acct-1', itemId: 'item-1' });
+  seedTxn(deps.db, { id: 'txn-1', accountId: 'acct-1', date: '2026-03-01', amountCents: -500 });
+  const del = (key: string, id = 'item-1') => app.inject({ method: 'DELETE', url: `/v1/banks/${id}`, headers: w(key) });
+  assert.deepEqual([(await del('r-1')).statusCode, (await del('r-1')).statusCode, (await del('r-2')).statusCode], [200, 200, 200]);
+  assert.deepEqual(plaid.removed, ['tok-1']);
+  assert.equal(deps.db.prepare('SELECT hidden FROM accounts WHERE id = ?').pluck().get('acct-1'), 1);
+  assert.equal(deps.db.prepare('SELECT COUNT(*) FROM transactions').pluck().get(), 1);
+  assert.deepEqual((await app.inject({ method: 'GET', url: '/v1/banks', headers: AUTH })).json(), []);
+  assert.deepEqual((await app.inject({ method: 'GET', url: '/v1/home', headers: AUTH })).json().reconnect, []);
+  assert.deepEqual((await app.inject({ method: 'POST', url: '/v1/sync', headers: w('s-1') })).json().items, []);
+  const update = await app.inject({ method: 'POST', url: '/v1/plaid/link-sessions', headers: w('u-1'), payload: { mode: 'update', itemId: 'item-1' } });
+  assert.equal(update.statusCode, 404);
+  assert.equal((await del('r-3', 'missing')).statusCode, 404);
+});
+
+test('a new link is refused once the lifetime Item limit is used, removed Items included; reconnecting still works', async () => {
+  const { deps } = makeTestDeps();
+  deps.config.plaidItemLimit = 2;
+  const app = buildApp(deps);
+  const items = async () => (await app.inject({ method: 'GET', url: '/v1/plaid/items', headers: AUTH })).json();
+  assert.deepEqual(await items(), { used: 0, limit: 2 });
+  seedItem(deps, { id: 'item-1', plaidItemId: 'p-1', institutionName: 'Synthetic Bank', accessToken: 'tok-1' });
+  seedItem(deps, { id: 'item-2', plaidItemId: 'p-2', institutionName: 'Synthetic Union', accessToken: 'tok-2' });
+  await app.inject({ method: 'DELETE', url: '/v1/banks/item-2', headers: w('r-1') });
+  assert.deepEqual(await items(), { used: 2, limit: 2 });
+  const create = await app.inject({ method: 'POST', url: '/v1/plaid/link-sessions', headers: w('l-1'), payload: { mode: 'create' } });
+  assert.deepEqual([create.statusCode, create.json().code], [409, 'ITEM_LIMIT_REACHED']);
+  const update = await app.inject({ method: 'POST', url: '/v1/plaid/link-sessions', headers: w('l-2'), payload: { mode: 'update', itemId: 'item-1' } });
+  assert.equal(update.statusCode, 201);
+});
+
+test('two links started below the Item limit cannot both finish: the second is refused and its new Plaid Item removed', async () => {
+  const { deps, plaid } = makeTestDeps();
+  deps.config.plaidItemLimit = 1;
+  const app = buildApp(deps);
+  const start = async (key: string) => {
+    const s = (await app.inject({ method: 'POST', url: '/v1/plaid/link-sessions', headers: w(key), payload: { mode: 'create' } })).json();
+    const linkToken = deps.db.prepare('SELECT link_token FROM link_sessions WHERE id = ?').pluck().get(s.sessionId) as string;
+    plaid.linkResults.set(linkToken, { status: 'complete', publicToken: `pub-${key}`, institutionName: 'Synthetic Bank' });
+    return s.sessionId as string;
+  };
+  const [a, b] = [await start('a'), await start('b')];
+  const complete = (id: string, key: string) => app.inject({ method: 'POST', url: `/v1/plaid/link-sessions/${id}/complete`, headers: w(key), payload: {} });
+  const [first, second] = await Promise.all([complete(a, 'ca'), complete(b, 'cb')]);
+  assert.equal(first.statusCode, 200);
+  assert.deepEqual([second.statusCode, second.json().code], [409, 'ITEM_LIMIT_REACHED']);
+  assert.equal(deps.db.prepare('SELECT COUNT(*) FROM items').pluck().get(), 1);
+  assert.deepEqual(plaid.removed, ['access-pub-b']);
+});
+
+test('removing a bank ends its Plaid bills at once', async () => {
+  const { deps } = makeTestDeps();
+  const app = buildApp(deps);
+  seedItem(deps, { id: 'item-1', plaidItemId: 'p-1', institutionName: 'Synthetic Bank', accessToken: 'tok-1' });
+  seedItem(deps, { id: 'item-2', plaidItemId: 'p-2', institutionName: 'Synthetic Union', accessToken: 'tok-2' });
+  const insert = deps.db.prepare("INSERT INTO recurring_streams VALUES (?, ?, 'Synthetic Wren', 'MONTHLY', 1400, 1400, ?, NULL, 1, 'mature', 'x', '[]')");
+  const today = deps.now().toISOString().slice(0, 10);
+  insert.run('s1', 'item-1', today);
+  insert.run('s2', 'item-2', today);
+  const bills = async () => (await app.inject({ method: 'GET', url: '/v1/recurring', headers: AUTH })).json().items as { ended: boolean; stopped: boolean }[];
+  assert.deepEqual((await bills()).map((b) => b.ended), [false, false]);
+  await app.inject({ method: 'DELETE', url: '/v1/banks/item-1', headers: w('r-1') });
+  assert.deepEqual(deps.db.prepare('SELECT stream_id FROM recurring_streams WHERE is_active = 0').pluck().all(), ['s1']);
+  assert.deepEqual((await bills()).map((b) => [b.ended, b.stopped]).sort(), [[false, false], [true, true]]);
+});
+
+test('a sync that started before its bank was removed brings back no visible account and no bills', async () => {
+  const { deps, plaid } = makeTestDeps();
+  const app = buildApp(deps);
+  plaid.recurring = [{ streamId: 's1', name: 'Synthetic Wren', frequency: 'MONTHLY', averageAmount: 14, lastAmount: 14, lastDate: '2026-03-01',
+    nextDate: null, isActive: true, status: 'MATURE', category: null, transactionIds: [] }];
+  const hold = () => {
+    const entered = Promise.withResolvers<void>();
+    const open = Promise.withResolvers<void>();
+    return { entered: entered.promise, open: open.resolve, wait: async () => { entered.resolve(); await open.promise; } };
+  };
+  const removeDuring = async (id: string, gate: ReturnType<typeof hold>) => {
+    const run = syncItem(deps, id);
+    await gate.entered;
+    await app.inject({ method: 'DELETE', url: `/v1/banks/${id}`, headers: w(`r-${id}`) });
+    gate.open();
+    return run;
+  };
+  const accounts = plaid.accountsGet.bind(plaid);
+  const recurring = plaid.recurringGet.bind(plaid);
+  seedItem(deps, { id: 'item-1', plaidItemId: 'p-1', institutionName: 'Synthetic Bank', accessToken: 'tok-1' });
+  const a = hold();
+  plaid.accountsGet = async () => { await a.wait(); return accounts(); };
+  await removeDuring('item-1', a);
+  assert.equal(deps.db.prepare('SELECT COUNT(*) FROM accounts WHERE item_id IS NOT NULL').pluck().get(), 0);
+  plaid.accountsGet = accounts;
+  seedItem(deps, { id: 'item-2', plaidItemId: 'p-2', institutionName: 'Synthetic Union', accessToken: 'tok-2' });
+  const r = hold();
+  plaid.recurringGet = async () => { await r.wait(); return recurring(); };
+  await removeDuring('item-2', r);
+  assert.deepEqual(deps.db.prepare('SELECT hidden FROM accounts WHERE item_id IS NOT NULL').pluck().all(), [1]);
+  assert.equal(deps.db.prepare('SELECT COUNT(*) FROM recurring_streams').pluck().get(), 0);
+});
+
+test('a bank Plaid no longer knows is removed here; an over-limit Item that Plaid fails to remove is still refused; relinking a removed Item revives it', async () => {
+  const { deps, plaid } = makeTestDeps();
+  const app = buildApp(deps);
+  seedItem(deps, { id: 'item-1', plaidItemId: 'p-1', institutionName: 'Synthetic Bank', accessToken: 'tok-1' });
+  seedAccount(deps.db, { id: 'shown', itemId: 'item-1' });
+  seedAccount(deps.db, { id: 'kept-hidden', itemId: 'item-1', hidden: true });
+  plaid.itemRemove = async () => { throw new PlaidError('ITEM_NOT_FOUND'); };
+  assert.equal((await app.inject({ method: 'DELETE', url: '/v1/banks/item-1', headers: w('r-1') })).statusCode, 200);
+  assert.ok(deps.db.prepare("SELECT removed_at FROM items WHERE id = 'item-1'").pluck().get());
+  plaid.itemRemove = async () => { throw new PlaidError('INTERNAL_SERVER_ERROR'); };
+  seedItem(deps, { id: 'item-2', plaidItemId: 'p-2', institutionName: 'Synthetic Union', accessToken: 'tok-2' });
+  assert.equal((await app.inject({ method: 'DELETE', url: '/v1/banks/item-2', headers: w('r-2') })).statusCode, 502);
+  const start = async (key: string) => {
+    const s = (await app.inject({ method: 'POST', url: '/v1/plaid/link-sessions', headers: w(key), payload: { mode: 'create' } })).json();
+    const linkToken = deps.db.prepare('SELECT link_token FROM link_sessions WHERE id = ?').pluck().get(s.sessionId) as string;
+    plaid.linkResults.set(linkToken, { status: 'complete', publicToken: `pub-${key}`, institutionName: 'Synthetic Bank' });
+    return () => app.inject({ method: 'POST', url: `/v1/plaid/link-sessions/${s.sessionId}/complete`, headers: w(`c-${key}`), payload: {} });
+  };
+  deps.db.prepare("UPDATE items SET plaid_item_id = 'plaid-item-pub-a' WHERE id = 'item-1'").run();
+  deps.config.plaidItemLimit = 3;
+  const [a, b] = [await start('a'), await start('b')];
+  assert.equal((await a()).statusCode, 200);
+  assert.equal(deps.db.prepare("SELECT removed_at FROM items WHERE id = 'item-1'").pluck().get(), null);
+  assert.deepEqual(deps.db.prepare("SELECT id, hidden FROM accounts WHERE id IN ('shown', 'kept-hidden') ORDER BY id").raw().all(), [['kept-hidden', 1], ['shown', 0]]);
+  deps.config.plaidItemLimit = 2;
+  const over = await b();
+  assert.deepEqual([over.statusCode, over.json().code], [409, 'ITEM_LIMIT_REACHED']);
+});
+
+test('holdings fetched before a bank was removed are not stored', async () => {
+  const { deps, plaid } = makeTestDeps();
+  seedItem(deps, { id: 'item-1', plaidItemId: 'p-1', institutionName: 'Synthetic Bank', accessToken: 'tok-1' });
+  seedAccount(deps.db, { id: 'inv', itemId: 'item-1', plaidAccountId: 'pa-inv', type: 'investment' });
+  plaid.holdings = { holdings: [{ accountId: 'pa-inv', securityId: 'sec', quantity: 1, price: 10, value: 10, costBasis: 5 }],
+    securities: [{ securityId: 'sec', name: 'Synthetic Fund', ticker: 'SYNF', type: 'etf', isCash: false, closePrice: 10 }] };
+  const real = plaid.investmentsHoldingsGet.bind(plaid);
+  plaid.investmentsHoldingsGet = async () => {
+    deps.db.prepare("UPDATE items SET removed_at = 'x' WHERE id = 'item-1'").run();
+    return real();
+  };
+  await syncHoldings(deps, 'item-1', 'tok-1');
+  assert.equal(deps.db.prepare('SELECT COUNT(*) FROM holdings').pluck().get(), 0);
 });

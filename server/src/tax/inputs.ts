@@ -13,10 +13,10 @@ export function getScenario(db: Db, year: number): TaxScenario {
   return { year, moveDate: null, moveTo: null, relocationCents: null, bonusCents: null, k401Cents: null, rothCents: null, updatedAt: null, ...row };
 }
 
-/** Plaid investment amounts are positive when cash leaves the account, so money coming into a Roth account is negative. A deposit or
- *  transfer-in (not a transfer out of another Roth account within a week, which only moves money between Roths) is a contribution source. */
+/** Plaid investment amounts are positive when cash leaves the account, so money coming into a Roth account is negative. A deposit, a
+ *  contribution or a transfer-in (not a transfer out of another Roth account within a week, which only moves money between Roths) is a contribution source. */
 const SOURCES = `SELECT t.id, t.date, -t.amount_cents AS cents FROM investment_transactions t JOIN accounts a ON a.id = t.account_id
-  WHERE a.type = 'investment' AND a.subtype = 'roth' AND t.amount_cents < 0 AND ((t.type = 'cash' AND t.subtype = 'deposit') OR t.type = 'transfer')
+  WHERE a.type = 'investment' AND a.subtype = 'roth' AND t.amount_cents < 0 AND ((t.type = 'cash' AND t.subtype IN ('deposit', 'contribution')) OR t.type = 'transfer')
     AND NOT (t.type = 'transfer' AND EXISTS (SELECT 1 FROM investment_transactions o JOIN accounts b ON b.id = o.account_id
       WHERE b.subtype = 'roth' AND o.account_id <> t.account_id AND o.type = 'transfer' AND o.amount_cents = -t.amount_cents
         AND abs(julianday(o.date) - julianday(t.date)) <= 7))`;

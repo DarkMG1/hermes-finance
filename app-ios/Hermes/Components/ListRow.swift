@@ -36,5 +36,6 @@ struct SelectionRow: View {
             if selected { Image(systemName: "checkmark").foregroundStyle(Palette.accent) }
         }
         .contentShape(Rectangle())
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

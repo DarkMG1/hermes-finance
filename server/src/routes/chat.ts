@@ -75,6 +75,8 @@ export function chatRoutes(app: FastifyInstance, deps: Deps): void {
     // a resend after a dropped connection gets the stored answer, not a second one
     const stored = prior?.assistant?.status === 'done' || prior?.assistant?.status === 'stopped'
       ? chat.messages.find((m) => m.id === prior.assistant!.id) : undefined;
+    // each answer can run many paid rounds: two at once across all chats
+    if (!stored && busy.size >= 2) throw chatBusy();
     const now = deps.now().toISOString();
     // a failed answer is replaced together with its question, so a rerun of the same clientId keeps one user row
     const assistantId = stored ? null : db.transaction(() => {
@@ -117,5 +119,5 @@ export function chatRoutes(app: FastifyInstance, deps: Deps): void {
     }
   });
 
-  app.get('/v1/ai/usage', async () => usage(db, deps.now()));
+  app.get('/v1/ai/usage', async () => ({ ...usage(db, deps.now()), capCents: deps.config.aiMonthlyCapUsd * 100 }));
 }

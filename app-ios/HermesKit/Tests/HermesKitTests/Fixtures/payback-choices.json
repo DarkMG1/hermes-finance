@@ -17,5 +17,6 @@
       "lineId": "line-2",
       "amountCents": 1000
     }
-  ]
+  ],
+  "capacityCents": 1000
 }

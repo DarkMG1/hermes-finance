@@ -88,10 +88,17 @@ public enum Redaction {
     private static func spans(_ row: [(index: Int, line: TextLine)], accounts: Bool, labelled: Bool) -> [(index: Int, range: Range<Int>)] {
         var text = ""
         var starts: [Int] = []
+        var prev: TextLine?
         for (_, line) in row {
-            if !text.isEmpty, !"-\u{2013}\u{2014}.".contains(text.last!), !"-\u{2013}\u{2014}.".contains(line.text.first ?? " ") { text += " " }
+            if let prev, let last = text.last {
+                let first = line.text.first ?? " "
+                // a dot joins only a piece that touches: an SSN with ".5 Wages" further along the row is not an amount
+                let touches = line.box.x - (prev.box.x + prev.box.w) < prev.box.w / Double(max(prev.text.count, 1))
+                if !"-\u{2013}\u{2014}.".contains(last), !"-\u{2013}\u{2014}".contains(first), first != "." || !touches { text += " " }
+            }
             starts.append(text.utf16.count)
             text += line.text
+            prev = line
         }
         let all = NSRange(location: 0, length: text.utf16.count), ns = text as NSString
         let digits = { (r: NSRange) in ns.substring(with: r).filter(\.isASCII).filter(\.isNumber).count }

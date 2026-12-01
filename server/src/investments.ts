@@ -36,6 +36,7 @@ async function syncInvestmentTransactions(deps: Deps, itemId: string, token: str
     const nowIso = deps.now().toISOString();
     const reportedAccounts = data.accountIds.map((id) => accountIds.get(id)).filter((id) => id !== undefined);
     db.transaction(() => {
+      if (db.prepare('SELECT removed_at FROM items WHERE id = ?').pluck().get(itemId)) return;
       upsertSecurities(db, data.securities, nowIso);
       db.prepare(`DELETE FROM investment_transactions WHERE account_id IN (SELECT value FROM json_each(?)) AND date BETWEEN ? AND ?
         AND id NOT IN (SELECT value FROM json_each(?))`)
@@ -80,6 +81,7 @@ export async function syncHoldings(deps: Deps, itemId: string, token: string): P
     const nowIso = deps.now().toISOString();
     const day = localDay(deps.now());
     db.transaction(() => {
+      if (db.prepare('SELECT removed_at FROM items WHERE id = ?').pluck().get(itemId)) return;
       upsertSecurities(db, data.securities, nowIso);
       // replace, so a position sold since the last sync disappears, from today's snapshot too
       for (const a of accounts) {
@@ -166,7 +168,7 @@ export function getInvestments(db: Db, accountIds?: string[]): Investments {
   const costBasisCents = holdings.length === 0 ? null : sumKnown(holdings.map((h) => h.costBasisCents));
   const totalCents = holdings.reduce((a, h) => a + h.valueCents, 0);
   const asOf = rows.reduce<string | null>((a, r) => (a === null || r.updatedAt > a ? r.updatedAt : a), null);
-  const reconnect = (db.prepare("SELECT id, institution_name FROM items WHERE investments_status = 'consent_required' ORDER BY institution_name").all() as
+  const reconnect = (db.prepare("SELECT id, institution_name FROM items WHERE investments_status = 'consent_required' AND removed_at IS NULL ORDER BY institution_name").all() as
     { id: string; institution_name: string }[]).map((i) => ({ itemId: i.id, institutionName: i.institution_name }));
   return { totalCents, costBasisCents, gainCents: costBasisCents === null ? null : totalCents - costBasisCents, asOf, holdings, reconnect };
 }
