@@ -80,8 +80,7 @@ export function documentPage(db: Db, id: string, n: number): Buffer | null {
  *  then by pay date, then any of its stubs left: same amounts first, then by pay date). Otherwise one
  *  plainly saved already: a stub by the duplicate test (pay date, gross, net; the draft's employer's job first), a form by year, kind and
  *  payer (case and edge spaces ignored), a return by year and jurisdiction, a W-4 or state form of the only job with the draft's employer.
- *  A fresh offer is the employer's job with the draft's start date, or the employer's only job when either start date is missing: a second
- *  offer from an employer, with another start date, is a new job. */
+ *  A fresh offer is the employer's one job with the draft's start date: a second offer from an employer, with another start date, is a new job. */
 export function withRecordIds(db: Db, r: ProfileReadResult, documentId?: string): ProfileReadResult {
   const ids = (sql: string, ...args: unknown[]) => db.prepare(sql).pluck().all(...args) as string[];
   const linked = (type: DocumentRecordType) => (documentId ? ids('SELECT record_id FROM document_links WHERE document_id = ? AND record_type = ? ORDER BY record_id', documentId, type)[0] : undefined);
@@ -120,9 +119,8 @@ export function withRecordIds(db: Db, r: ProfileReadResult, documentId?: string)
       return matched(r, linked('state_w4') ?? (job && `${job}:${r.draft.state}`));
     }
     case 'offer': {
-      const jobs = (dated: string) => ids(`SELECT id FROM jobs WHERE lower(trim(employer)) = lower(trim(?)) AND ${dated}`, r.draft.employer, r.draft.startDate);
-      const [same, open] = [jobs('start_date = ?'), jobs('(start_date IS NULL OR ? IS NULL)')];
-      return matched(r, linked('job') ?? (same.length === 1 ? same[0] : same.length === 0 && open.length === 1 ? open[0] : undefined));
+      const same = ids('SELECT id FROM jobs WHERE lower(trim(employer)) = lower(trim(?)) AND start_date = ?', r.draft.employer, r.draft.startDate);
+      return matched(r, linked('job') ?? (same.length === 1 ? same[0] : undefined));
     }
   }
 }

@@ -354,7 +354,7 @@ test('reading a single-record kind returns the record it updates: the linked one
   const offerDoc = await read(1, 'offer');
   const offer = (await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'offered', documentId: offerDoc })).json().id as string;
   assert.equal((await rereadOf(app, offerDoc)).json().recordId, offer);
-  // a fresh one: the employer's job with its start date, or the employer's only job when a start date is missing
+  // a fresh one: the employer's one job with its start date
   const add = async (employer: string, startDate?: string) => {
     const res = await send('POST', '/v1/jobs', { employer, status: 'accepted', startDate });
     assert.equal(res.statusCode, 201, res.body);
@@ -366,15 +366,12 @@ test('reading a single-record kind returns the record it updates: the linked one
   const fullTime = await add('Synthetic Other', '2026-09-07');
   assert.deepEqual([await found(' synthetic other ', '2026-05-18'), await found('Synthetic Other', '2026-09-07')], [intern, fullTime]);
   assert.equal(await found('Synthetic Other', '2026-11-02'), undefined, 'another start date is a new job');
-  assert.equal(await found('Synthetic Other'), undefined, 'no start date read and two jobs');
   await add('Synthetic Other', '2026-05-18');
   assert.equal(await found('Synthetic Other', '2026-05-18'), undefined, 'two jobs start that day');
-  const undated = await add('Synthetic Third');
-  assert.equal(await found('Synthetic Third', '2026-05-18'), undated, 'the only job has no start date');
   await add('Synthetic Third');
-  assert.equal(await found('Synthetic Third', '2026-05-18'), undefined, 'two undated jobs');
   const dated = await add('Synthetic Fourth', '2026-01-05');
-  assert.deepEqual([await found('Synthetic Fourth'), await found('Synthetic Fourth', '2026-02-02')], [dated, undefined]);
+  assert.deepEqual([await found('Synthetic Third', '2026-05-18'), await found('Synthetic Third'), await found('Synthetic Fourth')], [undefined, undefined, undefined], 'a missing start date matches nothing');
+  assert.equal(await found('Synthetic Fourth', '2026-01-05'), dated);
 });
 
 test('PATCH replaces a record\'s document (an old one linked nowhere else goes); a bad documentId saves nothing', async () => {
