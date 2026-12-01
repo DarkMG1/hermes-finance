@@ -102,7 +102,7 @@ private func json(_ data: Data?) throws -> [String: JSONValue] { try JSONDecoder
     #expect(try json(r[1].body) == ["k401Cents": .number(5)])
     #expect(try json(r[2].body) == ["bonusCents": .number(7)])
     #expect(try json(r[4].body) == ["taxYear": .number(2026)] && r[5].body == nil)
-    #expect(try json(r[6].body)["quantity"] == .number(1.5))
+    #expect(try json(r[6].body)["quantity"] == .number(1.5) && json(r[6].body)["receivedId"] == nil)
     #expect(try json(r[8].body) == ["method": .string("hifo")])
     #expect(try json(r[9].body) == ["method": .null])
     #expect(r.map { $0.headers["Idempotency-Key"] } == [nil, "k8", "k9", "k1", "k2", "k3", "k4", "k5", "k6", "k7", nil])
@@ -159,4 +159,20 @@ private func json(_ data: Data?) throws -> [String: JSONValue] { try JSONDecoder
     json["returns"] = returns
     let bare = try JSONDecoder().decode(TaxProjection.self, from: JSONSerialization.data(withJSONObject: json))
     #expect(bare.incompleteReason == "a return's tax isn't in the total" && bare.meetsSafeHarbor == nil)
+}
+
+@Test func brokerImportPostsTheReportAndDecodesTheSummary() async throws {
+    let notFound = Data(#"{"code":"NOT_FOUND","message":"not found"}"#.utf8)
+    let transport = FakeTransport([try ok("broker-import"), .success(HTTPResponse(status: 404, body: notFound))])
+    let c = client(transport)
+    let r = try await c.importBrokerHistory(accountId: "a", csv: "x", dryRun: true, idempotencyKey: "k1")
+    #expect(r.dryRun && r.plaidFrom == "2025-10-01" && r.rows == ["buy": 1, "contribution": 1] && r.boundaryMatched == 0 && r.coveredByPlaid == 0)
+    #expect(r.securities.map(\.label) == ["SYNO"] && r.securities.first?.status == "verified" && r.securities.first?.importedShares == 6)
+    #expect(r.contributions.isEmpty && r.notImported.first?.code == "ZZZ")
+    #expect(r.supersededLots == [.init(ticker: "SYNO", acquiredOn: "2020-05-01", quantity: 2, costCents: 20000)])
+    let req = try #require(transport.requests.first)
+    #expect(req.method == "POST" && req.url.path == "/v1/imports/broker-activity" && req.headers["Idempotency-Key"] == "k1")
+    #expect(try json(req.body) == ["accountId": .string("a"), "csv": .string("x"), "dryRun": .bool(true)])
+    // an older server has no such route
+    await #expect(throws: ClientError.self) { try await c.importBrokerHistory(accountId: "a", csv: "x", dryRun: true, idempotencyKey: "k2") }
 }

@@ -13,15 +13,15 @@ const COLUMNS = {
 } as const;
 type Column = keyof typeof COLUMNS;
 const REQUIRED: Column[] = ['transactionDate', 'description', 'type', 'amount'];
-const MAX_ROWS = 20_000;
-const MAX_FIELD = 500;
+export const MAX_ROWS = 20_000;
+export const MAX_FIELD = 500;
 
 type AppleCardRow = {
   transactionDate: string; clearingDate: string | null; description: string; merchant: string | null;
   category: string | null; type: string; amountCents: number;
 };
 
-function bad(message: string): never {
+export function bad(message: string): never {
   throw new ApiError(400, 'INVALID_CSV', message, 'csv');
 }
 
@@ -47,16 +47,16 @@ export function parseCsv(text: string): string[][] {
   return rows.filter((r) => r.some((f) => f.trim() !== ''));
 }
 
-function usDate(value: string, rowNo: number, column: string, latest: string): string {
+export function usDate(value: string, rowNo: number, column: string, latest: string, earliest = '2015-01-01'): string {
   const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(value);
   const iso = m ? `${m[3]}-${(m[1] ?? '').padStart(2, '0')}-${(m[2] ?? '').padStart(2, '0')}` : '';
   const t = Date.parse(`${iso}T00:00:00Z`);
   if (!m || Number.isNaN(t) || new Date(t).toISOString().slice(0, 10) !== iso) bad(`row ${rowNo}: ${column} must be MM/DD/YYYY`);
-  if (iso < '2015-01-01' || iso > latest) bad(`row ${rowNo}: ${column} must be from 2015 to a year from today`);
+  if (iso < earliest || iso > latest) bad(`row ${rowNo}: ${column} must be from ${earliest.slice(0, 4)} to a year from today`);
   return iso;
 }
 
-function cents(value: string, rowNo: number): number {
+export function cents(value: string, rowNo: number): number {
   const m = /^(-)?\$?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?$/.exec(value);
   if (!m) bad(`row ${rowNo}: Amount is not a number`);
   const n = Number((m[2] ?? '').replaceAll(',', '')) * 100 + Number((m[3] ?? '').padEnd(2, '0'));

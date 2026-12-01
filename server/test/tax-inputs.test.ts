@@ -62,7 +62,7 @@ test('roth contribution taxYear may be the deposit year or the year before only 
   assert.equal((await get('/v1/tax/roth-contributions')).statusCode, 400);
 });
 
-test('roth deposits into a roth account are suggested once', async () => {
+test('roth deposits and transfers-in are suggested once; Plaid\'s cash contribution rows (the broker\'s IRA match) are not, nor an earlier suggestion made from one', async () => {
   const { get, send, db } = setup();
   seedAccount(db, { id: 'roth', type: 'investment', subtype: 'roth' });
   seedAccount(db, { id: 'brk', type: 'investment', subtype: 'brokerage' });
@@ -72,16 +72,16 @@ test('roth deposits into a roth account are suggested once', async () => {
   ins.run('w1', 'roth', '2026-05-11', 'cash', 'withdrawal', 20000, 'x');
   ins.run('c1', 'roth', '2026-06-01', 'cash', 'contribution', -30000, 'x');
   ins.run('b1', 'brk', '2026-02-10', 'cash', 'deposit', -999, 'x');
+  db.prepare("INSERT INTO roth_contributions (id, date, amount_cents, tax_year, transaction_id) VALUES ('roth-c1', '2026-06-01', 30000, 2026, 'c1')").run();
   const list = async (y: number) => (await get(`/v1/tax/roth-contributions?taxYear=${y}`)).json().contributions as { id: string; amountCents: number; taxYear: number; transactionId: string }[];
   const a = await list(2026);
-  assert.deepEqual(a.map((c) => [c.transactionId, c.amountCents, c.taxYear]), [['d1', 600000, 2026], ['t1', 50000, 2026], ['c1', 30000, 2026]]);
+  assert.deepEqual(a.map((c) => [c.transactionId, c.amountCents, c.taxYear]), [['d1', 600000, 2026], ['t1', 50000, 2026]]);
   assert.deepEqual(await list(2026), a);
   assert.equal(db.prepare('SELECT COUNT(*) FROM roth_contributions').pluck().get(), 3);
   // moving one to the prior year sticks across lists; deleting one does not bring it back
   assert.equal((await send('PUT', `/v1/tax/roth-contributions/${a[0]!.id}`, { taxYear: 2025 })).json().taxYear, 2025);
   assert.deepEqual((await list(2025)).map((c) => c.transactionId), ['d1']);
   assert.equal((await send('DELETE', `/v1/tax/roth-contributions/${a[1]!.id}`)).statusCode, 200);
-  assert.equal((await send('DELETE', `/v1/tax/roth-contributions/${a[2]!.id}`)).statusCode, 200);
   assert.deepEqual(await list(2026), []);
 });
 

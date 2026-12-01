@@ -350,6 +350,24 @@ export const AppleCardImportResult = z.object({
 });
 export type AppleCardImportResult = z.infer<typeof AppleCardImportResult>;
 
+/** A broker's full account activity CSV for one investment account; dryRun returns the summary and writes nothing. */
+export const BrokerImportBody = z.object({ accountId: Id, csv: z.string().min(1).max(2_000_000), dryRun: z.boolean().optional() }).strict();
+export type BrokerImportBody = z.infer<typeof BrokerImportBody>;
+/** plaidFrom: the first day of the account's Plaid history (its first trade, split, contribution, dividend or interest); the report's rows settling from
+ *  then on (coveredByPlaid) come from the bank sync, as do boundaryMatched rows matched one to one to Plaid's rows (a contribution to its deposit or transfer-in anywhere; another row settling just before then). rows: rows imported by kind.
+ *  securities: verified (every held share has a known lot), partly (some still unverified) or unmatched (the history adds up to more shares than held).
+ *  contributions: Roth contributions by tax year; rothAlreadyEntered: imported ones already entered by hand, not counted again.
+ *  supersededLots: entered lots the imported purchases explain, set aside (kept, and back if the imported rows go). */
+export const BrokerImportResult = z.object({
+  dryRun: z.boolean(), plaidFrom: DateStr.nullable(),
+  securities: z.array(z.object({ securityId: Id, label: z.string(), importedShares: z.number(), heldShares: z.number(), status: z.enum(['verified', 'partly', 'unmatched']) })),
+  rows: z.record(z.string(), z.number().int()), contributions: z.array(z.object({ taxYear: z.number().int(), amountCents: Cents })),
+  rothAlreadyEntered: z.number().int(), notImported: z.array(z.object({ code: z.string(), count: z.number().int() })),
+  coveredByPlaid: z.number().int(), boundaryMatched: z.number().int(),
+  supersededLots: z.array(z.object({ ticker: z.string().nullable(), acquiredOn: DateStr, quantity: z.number(), costCents: Cents })),
+});
+export type BrokerImportResult = z.infer<typeof BrokerImportResult>;
+
 const Extra = z.number().int().min(0).max(10_000_000);
 
 /** What the receipt reader must return; zero-amount lines (free items) are dropped. */
@@ -627,7 +645,9 @@ export const PatchRothContributionBody = z.object({ date: DateInput.optional(), 
   .refine((b) => Object.keys(b).length > 0, { message: 'at least one field is required' });
 export type PatchRothContributionBody = z.infer<typeof PatchRothContributionBody>;
 /** A lot the owner enters for shares held before the investment history. */
-export const LotEntryBody = z.object({ accountId: Id, securityId: Id, acquiredOn: DateInput, quantity: z.number().positive().max(1e12), costCents: Money }).strict();
+/** receivedId: the imported "received" row whose shares the lot is (they can't be sold before it). */
+export const LotEntryBody = z.object({ accountId: Id, securityId: Id, acquiredOn: DateInput, quantity: z.number().positive().max(1e12), costCents: Money, receivedId: Id.optional() })
+  .strict();
 export type LotEntryBody = z.infer<typeof LotEntryBody>;
 /** null goes back to the method inferred from the holding's cost basis. */
 export const LotMethodBody = z.object({ method: z.enum(['fifo', 'hifo', 'specific']).nullable() }).strict();
@@ -649,7 +669,8 @@ export const Sale = z.object({
 export type Sale = z.infer<typeof Sale>;
 const LotMethod = z.enum(['fifo', 'hifo', 'specific']);
 /** All shares held before the trade history that no entered lot covers, where past sales took some (a fully sold position too): entering their lots (POST /v1/tax/lots) resolves those sales' cost. */
-export const UnresolvedShares = z.object({ accountId: Id, securityId: Id, ticker: z.string().nullable(), quantity: z.number() });
+/** receivedId/receivedOn: the shares of one imported received row, some sold: entering their lot (with receivedId) resolves those sales. */
+export const UnresolvedShares = z.object({ accountId: Id, securityId: Id, ticker: z.string().nullable(), quantity: z.number(), receivedId: Id.optional(), receivedOn: DateStr.optional() });
 export type UnresolvedShares = z.infer<typeof UnresolvedShares>;
 /** inferred: the owner hasn't set the account's method; basisMatched: the inferred method reproduces the broker's basis (false: FIFO by default). */
 export const TaxLots = z.object({

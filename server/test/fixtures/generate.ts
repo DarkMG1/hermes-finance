@@ -145,8 +145,8 @@ export async function buildFixtures(): Promise<Record<string, string>> {
   out['holding-history-estimated'] = await invGet('/v1/investments/holding-history?key=SYNA&range=1m');
   sec.run('sec-option', 'Synthetic Option', 'SYNX', 'derivative', 0);
   inv.db.prepare(`INSERT INTO investment_transactions VALUES
-    ('option-buy', 'acct-brokerage', 'sec-option', '2026-03-11', 'buy', 'buy', 1, 6000, 6000, 's'),
-    ('option-sell', 'acct-brokerage', 'sec-option', '2026-03-13', 'sell', 'sell', -1, -4000, 4000, 's')`).run();
+    ('option-buy', 'acct-brokerage', 'sec-option', '2026-03-11', 'buy', 'buy', 1, 6000, 6000, 's', NULL, NULL),
+    ('option-sell', 'acct-brokerage', 'sec-option', '2026-03-13', 'sell', 'sell', -1, -4000, 4000, 's', NULL, NULL)`).run();
   out['investments-history-excluded'] = await invGet('/v1/investments/history?range=1m');
   // the chat goes in last so the fixtures above stay as they are
   deps.claude = new FakeClaude([[start(), ...tool(0, 'tu1', 'spending', { period: 'month', date: '2026-03' }), ...end('tool_use')],
@@ -251,6 +251,12 @@ export async function buildFixtures(): Promise<Record<string, string>> {
   out['tax-inputs'] = await taxGet('/v1/tax/inputs/2026');
   out['tax-scenario'] = await taxGet('/v1/tax/scenario/2027');
   out['tax-lots'] = await taxGet('/v1/tax/lots');
+  out['broker-import'] = (await taxSend('POST', '/v1/imports/broker-activity', { accountId: 'acct-tax-brokerage', dryRun: true, csv: [
+    '"Activity Date","Process Date","Settle Date","Instrument","Description","Trans Code","Quantity","Price","Amount"',
+    '"3/3/2025","3/3/2025","3/4/2025","SYNO","Synthetic Old Fund\nCUSIP: 000000009","Buy","6","$100.00","($600.00)"',
+    '"2/3/2025","2/3/2025","2/3/2025","","Current Year Contribution","CFIR","","","$500.00"',
+    '"2/1/2025","2/1/2025","2/1/2025","","Synthetic mystery","ZZZ","","","$1.00"',
+  ].join('\n') })).json();
   rmSync(stateFile);
 
   // ids minted at runtime are replaced so the files are stable

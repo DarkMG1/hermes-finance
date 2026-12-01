@@ -222,6 +222,13 @@ public struct AppleCardImportBody: Encodable, Sendable, Equatable {
     public init(csv: String) { self.csv = csv }
 }
 
+public struct BrokerImportBody: Encodable, Sendable, Equatable {
+    public let accountId: String
+    public let csv: String
+    public let dryRun: Bool
+    public init(accountId: String, csv: String, dryRun: Bool) { (self.accountId, self.csv, self.dryRun) = (accountId, csv, dryRun) }
+}
+
 public struct CreatePersonBody: Encodable, Sendable, Equatable {
     public let name: String
     public let matchText: String?

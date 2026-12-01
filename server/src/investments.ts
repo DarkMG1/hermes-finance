@@ -2,6 +2,7 @@ import type { Holding, HoldingAccount, Investments, NetWorthHistory, NetWorthQue
 import type { Db } from './db.ts';
 import type { Deps } from './deps.ts';
 import { holdingKey, loadAccountEstimate } from './backfill.ts';
+import { relinkImported, trimImported } from './broker-import.ts';
 import { addDays } from './days.ts';
 import { localDay, MONTHS, minusMonths } from './networth.ts';
 import { PlaidError, type PlaidHoldings, type PlaidSecurity } from './plaid/port.ts';
@@ -39,7 +40,7 @@ async function syncInvestmentTransactions(deps: Deps, itemId: string, token: str
       if (db.prepare('SELECT removed_at FROM items WHERE id = ?').pluck().get(itemId)) return;
       upsertSecurities(db, data.securities, nowIso);
       db.prepare(`DELETE FROM investment_transactions WHERE account_id IN (SELECT value FROM json_each(?)) AND date BETWEEN ? AND ?
-        AND id NOT IN (SELECT value FROM json_each(?))`)
+        AND source IS NULL AND id NOT IN (SELECT value FROM json_each(?))`)
         .run(JSON.stringify(reportedAccounts), from, today, JSON.stringify(data.transactions.map((t) => t.id)));
       const upsert = db.prepare(`
         INSERT INTO investment_transactions (id, account_id, security_id, date, type, subtype, quantity, amount_cents, price_cents, updated_at)
@@ -52,6 +53,9 @@ async function syncInvestmentTransactions(deps: Deps, itemId: string, token: str
         if (!accountId) continue;
         upsert.run(t.id, accountId, t.securityId, t.date, t.type, t.subtype, t.quantity, cents(t.amount), t.price === null ? null : cents(t.price), nowIso);
       }
+      // an imported report only fills what Plaid's history doesn't hold, and its rows follow Plaid's securities
+      relinkImported(db);
+      trimImported(db, null);
     })();
   } catch (e) {
     const code = e instanceof PlaidError ? e.code : e instanceof Error ? e.message : String(e);
@@ -198,7 +202,7 @@ export function getHoldingHistory(db: Db, key: string, range: NetWorthQuery['ran
   // accounts that traded the group before their anchor count too, even with no snapshot of it (sold out before the first sync)
   const traded = (db.prepare(`
     SELECT DISTINCT t.account_id AS accountId FROM investment_transactions t JOIN accounts a ON a.id = t.account_id
-    WHERE a.hidden = 0 AND a.type = 'investment' AND t.security_id IN (${group.map(() => '?').join(', ')}) ${inAccounts(accountIds)}`)
+    WHERE a.hidden = 0 AND a.type = 'investment' AND t.source IS NULL AND t.security_id IN (${group.map(() => '?').join(', ')}) ${inAccounts(accountIds)}`)
     .all(...group, ...ids) as { accountId: string }[]).map((r) => r.accountId);
   const accounts = [...new Set([...mine.map((r) => r.accountId), ...traded])];
   const values = new Map<string, number>();

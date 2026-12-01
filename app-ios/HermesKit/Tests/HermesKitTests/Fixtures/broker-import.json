@@ -1,0 +1,35 @@
+{
+  "dryRun": true,
+  "plaidFrom": "2025-10-01",
+  "securities": [
+    {
+      "securityId": "sec-taxb",
+      "label": "SYNO",
+      "importedShares": 6,
+      "heldShares": 2,
+      "status": "verified"
+    }
+  ],
+  "rows": {
+    "contribution": 1,
+    "buy": 1
+  },
+  "contributions": [],
+  "rothAlreadyEntered": 0,
+  "notImported": [
+    {
+      "code": "ZZZ",
+      "count": 1
+    }
+  ],
+  "coveredByPlaid": 0,
+  "boundaryMatched": 0,
+  "supersededLots": [
+    {
+      "ticker": "SYNO",
+      "acquiredOn": "2020-05-01",
+      "quantity": 2,
+      "costCents": 20000
+    }
+  ]
+}
