@@ -36,6 +36,9 @@ root="$HOME/hermes"
 rel="$root/releases/$sha"
 envfile="$HOME/.config/hermes/hermes.env"
 test -f "$envfile" || { echo "deploy: missing $envfile" >&2; exit 1; }
+# before anything changes: the service is installed and this user may restart it, so a failure later lands in the rollback
+test -f /etc/systemd/system/hermes.service || { echo "deploy: hermes.service is not installed in /etc/systemd/system (see README)" >&2; exit 1; }
+sudo -n -l /usr/bin/systemctl restart hermes.service >/dev/null || { echo "deploy: no sudo rule to restart hermes.service (see README)" >&2; exit 1; }
 
 cd "$rel.tmp"
 /usr/bin/npm ci --omit=dev --no-audit --no-fund --loglevel=error
@@ -68,14 +71,15 @@ ln -sfn "$rel" "$root/current.new"
 mv -T "$root/current.new" "$root/current"
 printf 'HERMES_GIT_SHA=%s\n' "$sha" > "$root/release.env"
 
-sudo -n /usr/bin/systemctl restart hermes.service
-
 set -a
 # shellcheck source=/dev/null
 . "$envfile"
 set +a
 port="${HERMES_PORT:-5010}"
+restarted=1
+sudo -n /usr/bin/systemctl restart hermes.service || { restarted=0; echo "deploy: restarting hermes.service failed" >&2; }
 for _ in $(seq 1 30); do
+  [ "$restarted" = 1 ] || break
   if curl -fsS -H @- "http://127.0.0.1:${port:-5010}/v1/health" 2>/dev/null <<<"authorization: Bearer $HERMES_API_TOKEN" | grep -q "\"gitSha\":\"$sha\""; then
     echo "deploy: healthy at $sha (previous: ${prev:-none})"
     find "$root/releases" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | sort -rn | tail -n +6 | cut -d' ' -f2- | xargs -r rm -rf

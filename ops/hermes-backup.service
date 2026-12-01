@@ -12,8 +12,9 @@ UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=tmpfs
+# other homes stay hidden; /home/hermes is read-only except its data and backups
 BindReadOnlyPaths=/home/hermes
-ReadWritePaths=/home/hermes/hermes/data /home/hermes/hermes/backups
+BindPaths=/home/hermes/hermes/data /home/hermes/hermes/backups
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
@@ -23,8 +24,9 @@ ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 RestrictNamespaces=yes
 LockPersonality=yes
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 CapabilityBoundingSet=
 SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 SystemCallArchitectures=native
 # no MemoryDenyWriteExecute: Node JIT-compiles

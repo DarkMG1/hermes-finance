@@ -13,7 +13,7 @@ server {
   server_name hermes.example.com;
 
   client_max_body_size 3m;
-  limit_req zone=hermes burst=20 nodelay;
+  limit_req zone=hermes burst=40 nodelay;
   access_log /var/log/nginx/hermes.access.log hermes_noquery;
   # error lines quote the full request line, query string included
   error_log /var/log/nginx/hermes.error.log crit;

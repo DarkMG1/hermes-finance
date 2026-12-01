@@ -24,31 +24,68 @@ Host layout, all in the `hermes` user's home (`~` below): `~/hermes/releases/<sh
 `HERMES_DB_PATH`, `HERMES_BACKUP_DIR` and any other paths must be under `/home/hermes/hermes/data` or `/home/hermes/hermes/backups`
 to be writable, as the units allow nothing else). Units live in `ops/`.
 
-One-time host setup, as root (Node 24 with npm installed system-wide at `/usr/bin/node` and `/usr/bin/npm`;
-`<ssh user>` is the account you ssh in as, `<old home>` its home if Hermes ran there as a user service before):
+One-time host setup, in this order. `<ssh user>` is the account you ssh in as and `<ssh alias>` its ssh host alias; `<old home>`
+is that account's home when moving an install that ran there as a user service. Commands are run as root unless they say otherwise.
 
-    useradd --system --create-home --home-dir /home/hermes --shell /usr/sbin/nologin hermes
-    # moving an existing install: stop the old user units first, as <ssh user>:
-    #   systemctl --user disable --now hermes.service hermes-backup.timer
-    mkdir -p /home/hermes/.config
-    mv <old home>/hermes /home/hermes/hermes
-    mv <old home>/.config/hermes /home/hermes/.config/hermes
-    sed -i 's#<old home>/#/home/hermes/#g' /home/hermes/.config/hermes/hermes.env
-    ln -sfn "/home/hermes/hermes/releases/$(basename "$(readlink /home/hermes/hermes/current)")" /home/hermes/hermes/current
-    chown -R hermes:hermes /home/hermes && chmod 700 /home/hermes
-    cp /home/hermes/hermes/current/ops/hermes.service /home/hermes/hermes/current/ops/hermes-backup.service \
-       /home/hermes/hermes/current/ops/hermes-backup.timer /etc/systemd/system/
-    systemctl daemon-reload && systemctl enable --now hermes.service hermes-backup.timer
-    visudo -f /etc/sudoers.d/hermes
+1. Prerequisites: Node 24 with npm installed system-wide, and `age` on the `PATH`.
 
-with `/etc/sudoers.d/hermes` holding exactly these rules (the service user may restart, stop and start its own
-service and nothing else as root; the ssh user may run a script as `hermes`, never as root):
+       /usr/bin/node --version && /usr/bin/npm --version && command -v age
 
-    hermes ALL=(root) NOPASSWD: /usr/bin/systemctl restart hermes.service, /usr/bin/systemctl stop hermes.service, /usr/bin/systemctl start hermes.service
-    <ssh user> ALL=(hermes) NOPASSWD: /usr/bin/bash
+2. Create the service user.
 
-On a fresh host, skip the `mv`, `sed` and `ln` lines, write `/home/hermes/.config/hermes/hermes.env`, copy the units from a
-checkout's `ops/`, and run the first deploy before `systemctl enable --now`.
+       useradd --system --create-home --home-dir /home/hermes --shell /usr/sbin/nologin hermes
+
+3. Moving an existing install only: as `<ssh user>`, stop and remove the old user units.
+
+       systemctl --user disable --now hermes.service hermes-backup.timer
+       rm -f ~/.config/systemd/user/hermes*
+       systemctl --user daemon-reload
+
+4. Move the data and config, and point the env file and the `current` link at the new home.
+
+       mkdir -p /home/hermes/.config
+       mv <old home>/hermes /home/hermes/hermes
+       mv <old home>/.config/hermes /home/hermes/.config/hermes
+       sed -i 's#<old home>/#/home/hermes/#g' /home/hermes/.config/hermes/hermes.env
+       ln -sfn "/home/hermes/hermes/releases/$(basename "$(readlink /home/hermes/hermes/current)")" /home/hermes/hermes/current
+
+   On a fresh host instead: `mkdir -p /home/hermes/hermes /home/hermes/.config/hermes`, then write
+   `/home/hermes/.config/hermes/hermes.env` from `.env.example`.
+
+5. Hand it all to `hermes`; the env file holds secrets.
+
+       chown -R hermes:hermes /home/hermes
+       chmod 700 /home/hermes
+       chmod 600 /home/hermes/.config/hermes/hermes.env
+
+6. Sudo rules: the service user may restart, stop and start its own service and nothing else as root; the ssh user may
+   run a script as `hermes`, never as root. Check the file before relying on it.
+
+       cat > /etc/sudoers.d/hermes <<'RULES'
+       hermes ALL=(root) NOPASSWD: /usr/bin/systemctl restart hermes.service, /usr/bin/systemctl stop hermes.service, /usr/bin/systemctl start hermes.service
+       <ssh user> ALL=(hermes) NOPASSWD: /usr/bin/bash
+       RULES
+       chmod 440 /etc/sudoers.d/hermes
+       visudo -cf /etc/sudoers.d/hermes
+
+7. Install the units from your checkout of the release you are about to deploy (never from an old release's `ops/`).
+   From your machine, at that commit:
+
+       scp ops/hermes.service ops/hermes-backup.service ops/hermes-backup.timer <ssh alias>:/tmp/
+
+   Then on the host, as root:
+
+       install -m 644 /tmp/hermes.service /tmp/hermes-backup.service /tmp/hermes-backup.timer /etc/systemd/system/
+       systemctl daemon-reload
+       systemctl enable hermes.service
+
+8. First deploy, from your machine (it backs up an existing database, then starts the service):
+
+       HERMES_DEPLOY_HOST=<ssh alias> scripts/deploy.sh
+
+9. Turn on the nightly backups.
+
+       systemctl enable --now hermes-backup.timer
 
 Backups run nightly (`hermes-backup.timer`): an online SQLite backup, integrity-checked, encrypted with
 `age` to `HERMES_BACKUP_AGE_RECIPIENT`, keeping the newest of each of the last 14 days + 12 months,

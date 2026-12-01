@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 
 const deploy = readFileSync(new URL('../deploy.sh', import.meta.url), 'utf8');
 const rollback = deploy.slice(deploy.indexOf('echo "deploy: /v1/health did not report'), deploy.lastIndexOf('\nREMOTE'));
+const restartOn = deploy.slice(deploy.indexOf('set -a\n'), deploy.lastIndexOf('\nREMOTE'));
 
 // Run the real failure branch with fake service, schema, switch and health commands.
 function runRollback(scenario: string) {
@@ -22,6 +23,8 @@ sha=new
 before=22
 [ "$scenario" != unknown-before ] || before=unknown
 port=5010
+envfile="$root/host.env"
+: > "$envfile"
 HERMES_API_TOKEN=synthetic-health-token
 stopped=0
 stops=0
@@ -39,6 +42,7 @@ sudo() {
   elif [ "$1" = start ]; then
     stopped=0
   fi
+  [ "$scenario:$1" != restart-fails:restart ] || return 1
   [ "$scenario:$1" != start-fails:start ]
 }
 schema_version() {
@@ -55,7 +59,7 @@ curl() {
   if [ "$scenario" = unhealthy ] || [ "$scenario" = recovery-stop-fails ]; then echo '{"gitSha":"new"}'; else echo '{"gitSha":"old"}'; fi
 }
 sleep() { :; }
-${rollback}
+${scenario === 'restart-fails' ? restartOn : rollback}
 ` });
     return { ...result, root: dir, trace: readFileSync(join(dir, 'trace'), 'utf8').trim().split('\n') };
   } finally {
@@ -93,6 +97,7 @@ curl() {
 find() { :; }
 xargs() { :; }
 sleep() { :; }
+sudo() { :; }
 ${health}
 ` });
     assert.equal(r.status, 0, r.stderr);
@@ -165,4 +170,18 @@ ${check}
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stderr, /differ from \/etc\/systemd\/system: hermes-backup\.timer\n/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a failed restart goes into the rollback instead of exiting with the new release switched in', () => {
+  const r = runRollback('restart-fails');
+  assert.equal(r.status, 1);
+  assert.deepEqual(r.trace, ['service:restart', 'service:stop', 'schema:1', 'switch', 'move', 'service:start', 'health']);
+  assert.match(r.stderr, /restarting hermes\.service failed[\s\S]*rolled back to old/);
+});
+
+test('deploy checks the installed unit and the restart rule before the backup and the switch', () => {
+  const at = (s: string) => deploy.indexOf(s);
+  assert.ok(at('test -f /etc/systemd/system/hermes.service') > 0 && at('sudo -n -l /usr/bin/systemctl restart hermes.service') > 0);
+  assert.ok(at('sudo -n -l /usr/bin/systemctl restart hermes.service') < at('backup-cli.ts backup'));
+  assert.ok(at('sudo -n -l /usr/bin/systemctl restart hermes.service') < at('mv -T "$root/current.new" "$root/current"'));
 });
