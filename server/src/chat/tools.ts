@@ -194,7 +194,7 @@ const describe = (d: Deps, type: DocumentRecordType, id: string): string | null 
 export const TOOLS: ToolDef[] = [...ENTRIES.values()].map((e) => e.def);
 const LOCKED = 'the financial profile is locked; ask the owner to unlock it, then ask again';
 
-const ARRAY_KEYS = ['documents', 'transactions', 'rows', 'items', 'points', 'holdings', 'history', 'messages', 'results', 'stubs', 'sales', 'lots', 'unresolved', 'notes', 'waysToSave', 'headsUp', 'returns'];
+const ARRAY_KEYS = ['documents', 'transactions', 'rows', 'items', 'points', 'holdings', 'history', 'messages', 'results', 'stubs', 'sales', 'lots', 'unresolved', 'waysToSave', 'headsUp', 'returns'];
 const TEXT_KEYS = new Set(['notes', 'name', 'payee', 'bankDescription', 'merchantName', 'matchText']);
 
 

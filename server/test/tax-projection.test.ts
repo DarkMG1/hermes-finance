@@ -561,6 +561,18 @@ test('a pay stub withholding for two states: each return gets its own withholdin
   assert.equal(line(ret(p, 'federal'), 'wages'), $(12_000));
 });
 
+test('printed state wages are already net of the 401(k); only wages taken from the gross get it taken off', async () => {
+  const { deps, send } = await setup();
+  await send('PUT', '/v1/tax/inputs/2026', { k401Cents: $(1_200) });
+  const job = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'past', startDate: '2025-01-01', endDate: '2026-02-28' });
+  for (const payDate of ['2026-01-09', '2026-01-23', '2026-02-06', '2026-02-20']) {
+    await send('POST', '/v1/pay-stubs', { jobId: job.id, payDate, grossCents: $(3_000), federalCents: $(300), stateCents: $(80), netCents: $(2_620),
+      states: [{ state: 'XA', withheldCents: $(50) }, { state: 'XB', withheldCents: $(30), wagesCents: $(1_000) }] });
+  }
+  const p = project(deps, 2026, TODAY);
+  assert.deepEqual([line(ret(p, 'XB'), 'stateIncome'), line(ret(p, 'XA'), 'stateIncome'), line(ret(p, 'federal'), 'wages')], [$(4_000), $(10_800), $(10_800)]);
+});
+
 test('two nonresident state lines without wages both tax the whole pay, and the projection says no credit is counted', async () => {
   const { deps, send } = await setup();
   await send('PUT', '/v1/profile', { state: null });

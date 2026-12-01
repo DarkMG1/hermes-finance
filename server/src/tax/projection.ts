@@ -6,7 +6,7 @@ import { advise, usd } from './advice.ts';
 import { computeFederal } from './federal.ts';
 import { federalFigures, stateFigures } from './figures.ts';
 import { getScenario, getTaxInputs } from './inputs.ts';
-import { buildLots, planSales, SHELTERED, type Sale } from './lots.ts';
+import { buildLots, INVESTMENT, planSales, SHELTERED, type Sale } from './lots.ts';
 import { futurePaychecks, stubLines, type Paycheck } from './paychecks.ts';
 import { computeState, type Residency, type StateInput } from './state.ts';
 import type { ReturnResult, TaxNote, TaxProjection, WhatIf } from './types.ts';
@@ -141,7 +141,7 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
   // ordinary dividends, long-term distributions long-term gains, interest interest
   const incomeYear = future ? thisYear : year;
   const cash = (db.prepare(`SELECT t.date, -t.amount_cents AS cents, lower(t.subtype) AS kind, a.subtype FROM investment_transactions t JOIN accounts a ON a.id = t.account_id
-    WHERE a.type = 'investment' AND t.type = 'cash' AND (lower(t.subtype) LIKE ? OR lower(t.subtype) = 'interest' OR lower(t.subtype) LIKE '%capital gain%')
+    WHERE ${INVESTMENT} AND t.type = 'cash' AND (lower(t.subtype) LIKE ? OR lower(t.subtype) = 'interest' OR lower(t.subtype) LIKE '%capital gain%')
       AND t.date BETWEEN ? AND ?`)
     .all(`%${PAYOUT}%`, `${incomeYear}-01-01`, `${incomeYear}-12-31`) as { date: string; cents: number; kind: string; subtype: string | null }[])
     .filter((d) => !SHELTERED.has((d.subtype ?? '').toLowerCase())).map((d) => ({ date: `${year}${d.date.slice(4)}`, cents: d.cents, kind: d.kind }));
@@ -228,19 +228,18 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
   const resident = (code: string | null, date: string) => residency.some((r) => r.code === code && r.from <= date && date <= r.to);
   const payItems = (p: (typeof pay)[number]): StateInput['incomeByPeriod'] => {
     const wagesCents = -Math.round(paid * share) + Math.round((paid += p.grossCents) * share);
-    const of = (cents: number) => (p.grossCents ? Math.round(cents * wagesCents / p.grossCents) : 0);
     const [first, ...rest] = p.states;
     const item = (cents: number, sourceState: string | null) => ({ wagesCents: cents, investmentCents: 0, sourceState, date: p.date });
     // the first line's state taxes its printed wages (else all of them), the rest of the pay only where lived; each further line taxes its own
-    // printed wages, else all of them (a resident state's line taxes all wages)
-    const own = first?.wagesCents != null && first.wagesCents < p.grossCents ? of(first.wagesCents) : wagesCents;
+    // printed wages, else all of them (a resident state's line taxes all wages); printed wages are already net of pre-tax deductions
+    const own = Math.min(first?.wagesCents ?? wagesCents, wagesCents);
     for (const l of rest) {
       if (first?.state && !resident(first.state, p.date) && !resident(l.state, p.date) && l.wagesCents === null) {
         ask(`${first.state} and ${l.state} both tax the same pay (no ${l.state} wages on the stub); no credit between two nonresident returns is counted`);
       }
     }
     return [item(own, first?.state ?? null), ...(own === wagesCents ? [] : [item(wagesCents - own, null)]),
-      ...rest.map((l) => ({ ...item(of(l.wagesCents ?? p.grossCents), l.state), extra: true as const }))];
+      ...rest.map((l) => ({ ...item(l.wagesCents ?? wagesCents, l.state), extra: true as const }))];
   };
   const items: StateInput['incomeByPeriod'] = [
     ...pay.flatMap(payItems),

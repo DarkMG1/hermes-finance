@@ -136,3 +136,28 @@ test('calling it even on an overpayment goes to Gifts and the extra never pays a
   assert.deepEqual([p.person.balanceCents, p.openItems.map((i: { leftCents: number }) => i.leftCents)], [1000, [1000]]);
   assert.equal((await get('/v1/transactions/later')).iou.leftCents, 1000);
 });
+
+test('after an overpayment is written off, the payback links only what it has left', async () => {
+  const { get, send, deps } = setup();
+  seedPerson(deps.db, { id: 'p2', name: 'Synthetic Wren' });
+  seedTxn(deps.db, { id: 'tickets', accountId: 'a1', date: '2026-03-02', amountCents: -520, personId: 'p2', source: 'plaid', sourceId: 't1' });
+  seedTxn(deps.db, { id: 'paid', accountId: 'a1', date: '2026-03-03', amountCents: 600, personId: 'p2', source: 'plaid', sourceId: 't2' });
+  await send('POST', '/v1/people/p2/forgive', { amountCents: 80, date: '2026-03-04' });
+  seedTxn(deps.db, { id: 'later', accountId: 'a1', date: '2026-03-01', amountCents: -1000, personId: 'p2', source: 'plaid', sourceId: 't3' });
+  assert.equal((await get('/v1/transactions/paid/payback?personId=p2')).capacityCents, 520);
+  const put = (cents: number) => send('PUT', '/v1/transactions/paid/payback', { personId: 'p2', items: [{ transactionId: 'later', amountCents: cents }] });
+  assert.equal((await put(600)).statusCode, 400);
+  assert.equal((await put(520)).statusCode, 200);
+  const p = await get('/v1/people/p2');
+  assert.deepEqual([p.person.balanceCents, p.openItems.map((i: { leftCents: number }) => i.leftCents)], [1000, [480, 520]]);
+});
+
+test('calling it even goes to Gifts when part of the leftover is an overpayment, even with a newer row they paid', async () => {
+  const { send, deps } = setup();
+  seedPerson(deps.db, { id: 'p2', name: 'Synthetic Wren' });
+  seedTxn(deps.db, { id: 'tickets', accountId: 'a1', date: '2026-03-02', amountCents: -500, personId: 'p2', source: 'plaid', sourceId: 't1' });
+  seedTxn(deps.db, { id: 'paid', accountId: 'a1', date: '2026-03-03', amountCents: 600, personId: 'p2', source: 'plaid', sourceId: 't2' });
+  seedTxn(deps.db, { id: 'snack', accountId: 'manual', date: '2026-03-04', amountCents: -30, categoryId: 'c-food', paidByPersonId: 'p2' });
+  const t = (await send('POST', '/v1/people/p2/forgive', { amountCents: 130, date: '2026-03-05' })).json();
+  assert.equal(t.splitLines[1].categoryId, deps.db.prepare("SELECT id FROM categories WHERE name = 'Gifts'").pluck().get());
+});

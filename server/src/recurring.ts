@@ -14,6 +14,7 @@ export async function refreshRecurring(deps: Deps, itemId: string, accessToken: 
     const streams = await deps.plaid.recurringGet(accessToken);
     const now = deps.now().toISOString();
     deps.db.transaction(() => {
+      if (deps.db.prepare('SELECT removed_at FROM items WHERE id = ?').pluck().get(itemId)) return;
       deps.db.prepare('DELETE FROM recurring_streams WHERE item_id = ?').run(itemId);
       const insert = deps.db.prepare(`INSERT INTO recurring_streams (stream_id, item_id, name, frequency, average_cents, last_cents, last_date, next_date, is_active, status, updated_at, transaction_ids)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);

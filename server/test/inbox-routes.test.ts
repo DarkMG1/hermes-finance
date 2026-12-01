@@ -154,13 +154,15 @@ test('inbox capacity rejects new uploads at 200 while retries and freeing a slot
   assert.equal(db.prepare('SELECT COUNT(*) FROM inbox_receipts').pluck().get(), 200);
 });
 
-test('receipt reads run two at a time and count against a daily limit that delete and re-upload cannot reset', async () => {
+test('receipt reads run two at a time and count against a daily limit that delete, re-upload and a restart cannot reset', async () => {
   const { put, del, post, reader, deps } = setup();
   const gate = Promise.withResolvers<void>();
   let running = 0;
   let peak = 0;
   const original = reader.read.bind(reader);
-  reader.read = async () => { running += 1; peak = Math.max(peak, running); await gate.promise; running -= 1; return original(); };
+  // each read is recorded in ai_usage, as the Claude client does
+  const usage = deps.db.prepare("INSERT INTO ai_usage (at, month, key, feature, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_microdollars) VALUES (?, '2026-03', 'main', 'receipt', 'm', 0, 0, 0, 0, 0)");
+  reader.read = async () => { running += 1; peak = Math.max(peak, running); await gate.promise; running -= 1; usage.run(deps.now().toISOString()); return original(); };
   for (let i = 0; i < 5; i += 1) await put(`synthetic-busy-${i}`);
   await settle();
   assert.deepEqual([running, reader.calls], [2, 0]);

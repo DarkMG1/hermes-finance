@@ -4,7 +4,7 @@ import { buildApp } from '../src/app.ts';
 import { getNetWorth, inTransit, localDay, snapshotBalances } from '../src/networth.ts';
 import { addDays } from '../src/days.ts';
 import { syncItem } from '../src/sync/run.ts';
-import { AUTH, makeTestDeps, seedAccount, seedItem, seedTxn } from './helpers.ts';
+import { AUTH, makeTestDeps, seedAccount, seedCategory, seedItem, seedTxn } from './helpers.ts';
 import type { Db } from '../src/db.ts';
 
 const rows = (db: Db) => db.prepare('SELECT account_id, date, balance_cents FROM balance_snapshots ORDER BY account_id, date').all();
@@ -317,37 +317,101 @@ test('net worth probes a missing investment estimate once per account', (t) => {
 
 const PAYMENT = { bankDescription: 'SYNTHETIC CARD PAYMENT', plaidCategory: 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT' };
 
-test('a card payment shows no net worth spike before or after its checking debit posts; a pending debit does not match', async () => {
+/** A linked checking account and a card paid from it once on 2026-02-10. */
+function paidBefore() {
   const { deps } = makeTestDeps();
   const { db } = deps;
-  deps.now = () => new Date('2026-03-14T12:00:00');
-  seedAccount(db, { id: 'chk', balanceCents: 10000 });
+  seedItem(deps, { id: 'it', plaidItemId: 'pit', institutionName: 'Synthetic Bank', accessToken: 'x' });
+  seedAccount(db, { id: 'chk', itemId: 'it', balanceCents: 0 });
   seedAccount(db, { id: 'card', type: 'credit', balanceCents: 0 });
+  seedTxn(db, { id: 'p0', accountId: 'card', date: '2026-02-10', amountCents: 100, ...PAYMENT });
+  seedTxn(db, { id: 'd0', accountId: 'chk', date: '2026-02-11', amountCents: -100, ...PAYMENT });
+  return { deps, db };
+}
+
+test('a card payment shows no net worth spike before or after its checking debit posts; a pending debit does not match', async () => {
+  const { deps, db } = paidBefore();
+  deps.now = () => new Date('2026-03-14T12:00:00');
+  db.prepare("UPDATE accounts SET balance_current_cents = 10000 WHERE id = 'chk'").run();
   snap(db, 'chk', '2026-03-13', 10000);
   snap(db, 'card', '2026-03-13', 3000);
   seedTxn(db, { id: 'pay', accountId: 'card', date: '2026-03-14', amountCents: 3000, ...PAYMENT });
   snap(db, 'chk', '2026-03-14', 10000);
   snap(db, 'card', '2026-03-14', 0);
-  assert.deepEqual(getNetWorth(db, 'all', '2026-03-14').points.map((p) => p.netWorthCents), [7000, 7000]);
+  assert.deepEqual(getNetWorth(db, 'all', '2026-03-14').points.slice(-2).map((p) => p.netWorthCents), [7000, 7000]);
   assert.equal((await buildApp(deps).inject({ method: 'GET', url: '/v1/home', headers: AUTH })).json().netWorthCents, 7000);
   seedTxn(db, { id: 'pend', accountId: 'chk', date: '2026-03-15', amountCents: -3000, pending: true, ...PAYMENT });
-  seedTxn(db, { id: 'debit', accountId: 'chk', date: '2026-03-16', amountCents: -3000 });
+  seedTxn(db, { id: 'debit', accountId: 'chk', date: '2026-03-16', amountCents: -3000, ...PAYMENT });
   for (const [day, chk] of [['2026-03-15', 10000], ['2026-03-16', 7000], ['2026-03-17', 7000]] as const) {
     snap(db, 'chk', day, chk);
     snap(db, 'card', day, 0);
   }
-  assert.deepEqual(getNetWorth(db, 'all', '2026-03-17').points.map((p) => p.netWorthCents), [7000, 7000, 7000, 7000, 7000]);
+  assert.deepEqual(getNetWorth(db, 'all', '2026-03-17').points.slice(-5).map((p) => p.netWorthCents), [7000, 7000, 7000, 7000, 7000]);
 });
 
-test('an unmatched card payment is in transit for 7 days; one debit matches only one of two equal payments', () => {
-  const { deps: { db } } = makeTestDeps();
-  seedAccount(db, { id: 'chk', balanceCents: 0 });
-  seedAccount(db, { id: 'card', type: 'credit', balanceCents: 0 });
-  seedTxn(db, { id: 'lone', accountId: 'card', date: '2026-03-01', amountCents: 900, ...PAYMENT });
+test('an unmatched card payment is in transit for 7 days only after the card was paid from a linked account; one debit matches one payment', () => {
+  const { db } = paidBefore();
   seedTxn(db, { id: 'p1', accountId: 'card', date: '2026-03-10', amountCents: 500, ...PAYMENT });
   seedTxn(db, { id: 'p2', accountId: 'card', date: '2026-03-11', amountCents: 500, ...PAYMENT });
-  seedTxn(db, { id: 'debit', accountId: 'chk', date: '2026-03-12', amountCents: -500 });
-  const transit = inTransit(db);
-  assert.deepEqual(['2026-02-28', '2026-03-01', '2026-03-07', '2026-03-08'].map(transit), [0, 900, 900, 0]);
-  assert.deepEqual(['2026-03-10', '2026-03-11', '2026-03-12', '2026-03-17', '2026-03-18'].map(transit), [500, 1000, 500, 500, 0]);
+  seedTxn(db, { id: 'debit', accountId: 'chk', date: '2026-03-12', amountCents: -500, ...PAYMENT });
+  assert.deepEqual(['2026-03-10', '2026-03-11', '2026-03-12', '2026-03-17', '2026-03-18'].map(inTransit(db)), [500, 1000, 500, 500, 0]);
+  // a card never paid from a linked account (or not in 120 days): no debit is coming, no adjustment
+  seedAccount(db, { id: 'card2', type: 'credit', balanceCents: 0 });
+  seedTxn(db, { id: 'lone', accountId: 'card2', date: '2026-03-20', amountCents: 900, ...PAYMENT });
+  seedTxn(db, { id: 'late', accountId: 'card', date: '2026-08-01', amountCents: 900, ...PAYMENT });
+  assert.deepEqual(['2026-03-20', '2026-08-01'].map(inTransit(db)), [0, 0]);
+});
+
+test('only a payment-like debit matches, by bank dates; a pending card payment is never in transit', () => {
+  const { db } = paidBefore();
+  seedCategory(db, { id: 'c-shop', name: 'Synthetic Shopping' });
+  seedTxn(db, { id: 'p1', accountId: 'card', date: '2026-03-10', amountCents: 700, ...PAYMENT });
+  seedTxn(db, { id: 'buy', accountId: 'chk', date: '2026-03-11', amountCents: -700, categoryId: 'c-shop', plaidCategory: 'TRANSFER_OUT_ACCOUNT_TRANSFER' });
+  seedTxn(db, { id: 'debit', accountId: 'chk', date: '2026-03-13', amountCents: -700, plaidCategory: 'TRANSFER_OUT_ACCOUNT_TRANSFER' });
+  db.prepare("UPDATE transactions SET bank_date = date, date = '2026-03-30', date_owner_set = 1 WHERE id IN ('p1', 'debit')").run();
+  seedTxn(db, { id: 'pend', accountId: 'card', date: '2026-03-10', amountCents: 300, pending: true, ...PAYMENT });
+  assert.deepEqual(['2026-03-10', '2026-03-12', '2026-03-13', '2026-03-30'].map(inTransit(db)), [700, 700, 0, 0]);
+});
+
+test('an imported card payment counts from the day it reached Hermes: today, not its weeks-old date; an old matched one never', () => {
+  const { db } = paidBefore();
+  const seen = (id: string, at: string) => db.prepare('UPDATE transactions SET created_at = ? WHERE id = ?').run(at, id);
+  seedTxn(db, { id: 'old', accountId: 'card', date: '2026-02-20', amountCents: 400, ...PAYMENT });
+  seedTxn(db, { id: 'old-debit', accountId: 'chk', date: '2026-02-21', amountCents: -400, ...PAYMENT });
+  seedTxn(db, { id: 'pay', accountId: 'card', date: '2026-03-11', amountCents: 600, ...PAYMENT });
+  seen('old', '2026-03-14T12:00:00');
+  seen('pay', '2026-03-14T12:00:00');
+  // the old one's debit came first: the card showed it only on import, so the debit is added back for its first week
+  assert.deepEqual(['2026-02-20', '2026-02-21', '2026-02-28', '2026-03-11', '2026-03-13', '2026-03-14', '2026-03-17'].map(inTransit(db)),
+    [0, -400, 0, 0, 0, 600, 600]);
+  seedTxn(db, { id: 'debit', accountId: 'chk', date: '2026-03-15', amountCents: -600, ...PAYMENT });
+  assert.deepEqual(['2026-03-14', '2026-03-15'].map(inTransit(db)), [600, 0]);
+});
+
+test('a Plaid card payment keeps the total flat whichever side posts first', () => {
+  for (const [cardDay, debitDay] of [['2026-03-10', '2026-03-12'], ['2026-03-12', '2026-03-10']] as const) {
+    const { db } = paidBefore();
+    seedTxn(db, { id: 'pay', accountId: 'card', date: cardDay, amountCents: 3000, ...PAYMENT });
+    seedTxn(db, { id: 'debit', accountId: 'chk', date: debitDay, amountCents: -3000, ...PAYMENT });
+    for (const day of ['2026-03-09', '2026-03-10', '2026-03-11', '2026-03-12', '2026-03-13']) {
+      snap(db, 'chk', day, day < debitDay ? 10000 : 7000);
+      snap(db, 'card', day, day < cardDay ? 3000 : 0);
+    }
+    const points = getNetWorth(db, 'all', '2026-03-13').points.filter((p) => p.date >= '2026-03-09');
+    assert.deepEqual(points.map((p) => p.netWorthCents), [7000, 7000, 7000, 7000, 7000], cardDay);
+  }
+});
+
+test('a card-payment debit with no card row yet is added back for 7 days only when the account paid a linked card before', () => {
+  const { db } = paidBefore();
+  seedTxn(db, { id: 'debit', accountId: 'chk', date: '2026-03-10', amountCents: -800, ...PAYMENT });
+  seedTxn(db, { id: 'transfer', accountId: 'chk', date: '2026-03-10', amountCents: -900, plaidCategory: 'TRANSFER_OUT_ACCOUNT_TRANSFER' });
+  assert.deepEqual(['2026-03-09', '2026-03-10', '2026-03-16', '2026-03-17'].map(inTransit(db)), [0, -800, -800, 0]);
+  const { deps: { db: fresh } } = makeTestDeps();
+  fresh.prepare("INSERT INTO items (id, plaid_item_id, institution_name, access_token_enc) VALUES ('it', 'pit', 'Synthetic Bank', 'x')").run();
+  seedAccount(fresh, { id: 'chk', itemId: 'it', balanceCents: 0 });
+  seedAccount(fresh, { id: 'card', type: 'credit', balanceCents: 0 });
+  seedTxn(fresh, { id: 'debit', accountId: 'chk', date: '2026-03-10', amountCents: -800, ...PAYMENT });
+  seedTxn(fresh, { id: 'pay', accountId: 'card', date: '2026-03-20', amountCents: 500, ...PAYMENT });
+  assert.deepEqual(['2026-03-10', '2026-03-20'].map(inTransit(fresh)), [0, 0], 'no evidence either way: no adjustment');
 });

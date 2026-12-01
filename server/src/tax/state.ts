@@ -35,7 +35,7 @@ export function computeState(input: StateInput, model: StateModel | null): Retur
     const amount = i.wagesCents + i.investmentCents;
     if (i.extra) {
       if (!resident && i.sourceState === code) taxed += amount;
-      if (resident && i.sourceState !== code) doubled += amount;
+      if (resident && i.sourceState && i.sourceState !== code) doubled += amount;
       continue;
     }
     if (resident || i.sourceState === code) taxed += amount;

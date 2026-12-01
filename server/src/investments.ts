@@ -36,6 +36,7 @@ async function syncInvestmentTransactions(deps: Deps, itemId: string, token: str
     const nowIso = deps.now().toISOString();
     const reportedAccounts = data.accountIds.map((id) => accountIds.get(id)).filter((id) => id !== undefined);
     db.transaction(() => {
+      if (db.prepare('SELECT removed_at FROM items WHERE id = ?').pluck().get(itemId)) return;
       upsertSecurities(db, data.securities, nowIso);
       db.prepare(`DELETE FROM investment_transactions WHERE account_id IN (SELECT value FROM json_each(?)) AND date BETWEEN ? AND ?
         AND id NOT IN (SELECT value FROM json_each(?))`)

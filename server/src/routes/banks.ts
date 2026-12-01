@@ -7,10 +7,11 @@ import { parseBody } from '../validate.ts';
 import { idempotentAsync } from '../idempotency.ts';
 import { decryptToken, encryptToken } from '../crypto.ts';
 import { syncItem } from '../sync/run.ts';
-import type { LinkTokenOpts } from '../plaid/port.ts';
+import { PlaidError, type LinkTokenOpts } from '../plaid/port.ts';
 import { listBanks } from './sync.ts';
 
 const SESSION_TTL_MS = 30 * 60 * 1000;
+const GONE = new Set(['ITEM_NOT_FOUND', 'INVALID_ACCESS_TOKEN']);
 // Plaid's lifetime limit counts removed Items too
 const itemsUsed = (deps: Deps) => deps.db.prepare('SELECT COUNT(*) FROM items').pluck().get() as number;
 
@@ -34,7 +35,9 @@ export function bankRoutes(app: FastifyInstance, deps: Deps): void {
       const item = db.prepare('SELECT access_token_enc, removed_at FROM items WHERE id = ?').get(req.params.id) as { access_token_enc: string; removed_at: string | null } | undefined;
       if (!item) throw new ApiError(404, 'NOT_FOUND', 'bank not found');
       if (!item.removed_at) {
-        await deps.plaid.itemRemove(decryptToken(item.access_token_enc, deps.config.tokenKey));
+        // already gone at Plaid: mark it removed here too
+        await deps.plaid.itemRemove(decryptToken(item.access_token_enc, deps.config.tokenKey))
+          .catch((e) => { if (!(e instanceof PlaidError && GONE.has(e.code))) throw e; });
         db.transaction(() => {
           db.prepare('UPDATE items SET removed_at = ? WHERE id = ?').run(deps.now().toISOString(), req.params.id);
           db.prepare('UPDATE accounts SET hidden = 1 WHERE item_id = ?').run(req.params.id);
@@ -95,13 +98,13 @@ export function bankRoutes(app: FastifyInstance, deps: Deps): void {
           // checked again here, atomically: two links started below the limit can't both add an Item
           if (!existing && itemsUsed(deps) >= deps.config.plaidItemLimit) return null;
           const id = existing?.id ?? randomUUID();
-          if (existing) db.prepare("UPDATE items SET access_token_enc = ?, status = 'ok', last_error_code = NULL WHERE id = ?").run(enc, id);
+          if (existing) db.prepare("UPDATE items SET access_token_enc = ?, status = 'ok', last_error_code = NULL, removed_at = NULL WHERE id = ?").run(enc, id);
           else db.prepare('INSERT INTO items (id, plaid_item_id, institution_name, access_token_enc) VALUES (?, ?, ?, ?)').run(id, ex.itemId, result.institutionName ?? 'Bank', enc);
           db.prepare('UPDATE link_sessions SET item_id = ?, completed_at = ? WHERE id = ?').run(id, deps.now().toISOString(), s.id);
           return id;
         })();
         if (!itemId) {
-          await deps.plaid.itemRemove(ex.accessToken);
+          await deps.plaid.itemRemove(ex.accessToken).catch(() => console.error(`[hermes] removing Plaid item ${ex.itemId} over the limit failed: remove it by hand`));
           throw itemLimitReached(deps);
         }
       } else {

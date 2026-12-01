@@ -32,22 +32,48 @@ export function minusMonths(day: string, n: number): string {
 
 const CARD_PAYMENT = 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT';
 
-/** Cents of card payments on a day that the card already shows but no checking debit has posted for yet. A card payment is a
- *  positive (money in) card row; its debit is the opposite amount from 3 days before to 7 after; unmatched it counts for 7 days. */
+/** Cents a card payment is counted twice (positive) or not at all (negative) on a day, by the bank's dates: the card and the checking
+ *  account show it on different days. A card payment is a posted positive card row; its debit a payment-like posted row on a linked
+ *  checking account (a transfer category, or uncategorized with Plaid's transfer-out or loan-payment category) of the opposite amount
+ *  from 3 days before to 7 after; each row pairs once. The card shows it from its date, or from the day it reached Hermes if later (an
+ *  imported statement moves the balance then). Card first: counted until the debit posts; unmatched, for 7 days only when the card was
+ *  paid from a linked account in the previous 120 days. Checking first: added back until the card shows it, at most 7 days; unmatched,
+ *  only for a debit Plaid calls a card payment from an account that paid a card in the previous 120 days. */
 export function inTransit(db: Db): (day: string) => number {
-  const payments = db.prepare(`SELECT t.date, t.amount_cents AS cents FROM transactions t JOIN accounts a ON a.id = t.account_id
-    WHERE a.type = 'credit' AND a.hidden = 0 AND t.removed_at IS NULL AND t.amount_cents > 0 AND t.plaid_category = ? ORDER BY t.date, t.id`)
-    .all(CARD_PAYMENT) as { date: string; cents: number }[];
-  const debits = db.prepare(`SELECT t.id, t.date FROM transactions t JOIN accounts a ON a.id = t.account_id
-    WHERE a.type = 'depository' AND a.hidden = 0 AND t.pending = 0 AND t.removed_at IS NULL AND t.amount_cents = ? AND t.date BETWEEN ? AND ?
-    ORDER BY t.plaid_category IS ? DESC, ABS(julianday(t.date) - julianday(?)), t.id`);
+  const payments = db.prepare(`SELECT t.account_id AS account, COALESCE(t.bank_date, t.date) AS date, date(t.created_at, 'localtime') AS seen, t.amount_cents AS cents
+    FROM transactions t JOIN accounts a ON a.id = t.account_id
+    WHERE a.type = 'credit' AND a.hidden = 0 AND t.removed_at IS NULL AND t.pending = 0 AND t.amount_cents > 0 AND t.plaid_category = ?
+    ORDER BY 2, t.id`).all(CARD_PAYMENT) as { account: string; date: string; seen: string | null; cents: number }[];
+  const debits = db.prepare(`SELECT t.id, t.account_id AS account, COALESCE(t.bank_date, t.date) AS date, -t.amount_cents AS cents,
+      t.plaid_category IS ? AND (c.id IS NULL OR c.is_transfer = 1) AS card
+    FROM transactions t JOIN accounts a ON a.id = t.account_id LEFT JOIN categories c ON c.id = t.category_id
+    WHERE a.type = 'depository' AND a.hidden = 0 AND a.item_id IS NOT NULL AND t.pending = 0 AND t.removed_at IS NULL AND t.amount_cents < 0
+      AND (c.is_transfer = 1 OR (t.category_id IS NULL AND (t.plaid_category GLOB 'TRANSFER_OUT*' OR t.plaid_category GLOB 'LOAN_PAYMENTS*')))
+    ORDER BY t.id`).all(CARD_PAYMENT) as { id: string; account: string; date: string; cents: number; card: number }[];
   const claimed = new Set<string>();
-  const spans = payments.map((p) => {
-    const until = addDays(p.date, 7);
-    const debit = (debits.all(-p.cents, addDays(p.date, -3), until, CARD_PAYMENT, p.date) as { id: string; date: string }[]).find((d) => !claimed.has(d.id));
-    if (debit) claimed.add(debit.id);
-    return { from: p.date, to: debit && debit.date < until ? debit.date : until, cents: p.cents };
+  const paid = new Map<string, string[]>();
+  const record = (account: string, date: string) => paid.set(account, [...(paid.get(account) ?? []), date]);
+  const before = (account: string, date: string) => (paid.get(account) ?? []).some((d) => d < date && d >= addDays(date, -120));
+  const gap = (a: string, b: string) => Math.abs(Date.parse(a) - Date.parse(b));
+  const pairs = payments.map((p) => {
+    const debit = debits.filter((d) => d.cents === p.cents && !claimed.has(d.id) && d.date >= addDays(p.date, -3) && d.date <= addDays(p.date, 7))
+      .sort((a, b) => b.card - a.card || gap(a.date, p.date) - gap(b.date, p.date))[0];
+    if (debit) {
+      claimed.add(debit.id);
+      record(p.account, p.date);
+      record(debit.account, debit.date);
+    }
+    return { p, from: p.seen && p.seen > p.date ? p.seen : p.date, debit };
   });
+  const back = (date: string, until: string, cents: number) => {
+    const week = addDays(date, 7);
+    return { from: date, to: until < week ? until : week, cents: -cents };
+  };
+  const spans = [
+    ...pairs.map(({ p, from, debit }) => (!debit ? { from, to: before(p.account, p.date) ? addDays(p.date, 7) : from, cents: p.cents }
+      : from <= debit.date ? { from, to: debit.date, cents: p.cents } : back(debit.date, from, p.cents))),
+    ...debits.filter((d) => d.card && !claimed.has(d.id) && before(d.account, d.date)).map((d) => back(d.date, '9999-12-31', d.cents)),
+  ];
   return (day) => spans.reduce((sum, s) => (s.from <= day && day < s.to ? sum + s.cents : sum), 0);
 }
 

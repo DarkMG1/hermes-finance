@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import { buildApp } from '../src/app.ts';
 import { decryptToken } from '../src/crypto.ts';
+import { PlaidError } from '../src/plaid/port.ts';
+import { syncItem } from '../src/sync/run.ts';
 import { makeTestDeps, AUTH, seedAccount, seedItem, seedTxn } from './helpers.ts';
 
 const w = (key: string) => ({ ...AUTH, 'idempotency-key': key });
@@ -245,4 +247,63 @@ test('removing a bank ends its Plaid bills at once', async () => {
   await app.inject({ method: 'DELETE', url: '/v1/banks/item-1', headers: w('r-1') });
   assert.deepEqual(deps.db.prepare('SELECT stream_id FROM recurring_streams WHERE is_active = 0').pluck().all(), ['s1']);
   assert.deepEqual((await bills()).map((b) => [b.ended, b.stopped]).sort(), [[false, false], [true, true]]);
+});
+
+test('a sync that started before its bank was removed brings back no visible account and no bills', async () => {
+  const { deps, plaid } = makeTestDeps();
+  const app = buildApp(deps);
+  plaid.recurring = [{ streamId: 's1', name: 'Synthetic Wren', frequency: 'MONTHLY', averageAmount: 14, lastAmount: 14, lastDate: '2026-03-01',
+    nextDate: null, isActive: true, status: 'MATURE', category: null, transactionIds: [] }];
+  const hold = () => {
+    const entered = Promise.withResolvers<void>();
+    const open = Promise.withResolvers<void>();
+    return { entered: entered.promise, open: open.resolve, wait: async () => { entered.resolve(); await open.promise; } };
+  };
+  const removeDuring = async (id: string, gate: ReturnType<typeof hold>) => {
+    const run = syncItem(deps, id);
+    await gate.entered;
+    await app.inject({ method: 'DELETE', url: `/v1/banks/${id}`, headers: w(`r-${id}`) });
+    gate.open();
+    return run;
+  };
+  const accounts = plaid.accountsGet.bind(plaid);
+  const recurring = plaid.recurringGet.bind(plaid);
+  seedItem(deps, { id: 'item-1', plaidItemId: 'p-1', institutionName: 'Synthetic Bank', accessToken: 'tok-1' });
+  const a = hold();
+  plaid.accountsGet = async () => { await a.wait(); return accounts(); };
+  await removeDuring('item-1', a);
+  assert.equal(deps.db.prepare('SELECT COUNT(*) FROM accounts WHERE item_id IS NOT NULL').pluck().get(), 0);
+  plaid.accountsGet = accounts;
+  seedItem(deps, { id: 'item-2', plaidItemId: 'p-2', institutionName: 'Synthetic Union', accessToken: 'tok-2' });
+  const r = hold();
+  plaid.recurringGet = async () => { await r.wait(); return recurring(); };
+  await removeDuring('item-2', r);
+  assert.deepEqual(deps.db.prepare('SELECT hidden FROM accounts WHERE item_id IS NOT NULL').pluck().all(), [1]);
+  assert.equal(deps.db.prepare('SELECT COUNT(*) FROM recurring_streams').pluck().get(), 0);
+});
+
+test('a bank Plaid no longer knows is removed here; an over-limit Item that Plaid fails to remove is still refused; relinking a removed Item revives it', async () => {
+  const { deps, plaid } = makeTestDeps();
+  const app = buildApp(deps);
+  seedItem(deps, { id: 'item-1', plaidItemId: 'p-1', institutionName: 'Synthetic Bank', accessToken: 'tok-1' });
+  plaid.itemRemove = async () => { throw new PlaidError('ITEM_NOT_FOUND'); };
+  assert.equal((await app.inject({ method: 'DELETE', url: '/v1/banks/item-1', headers: w('r-1') })).statusCode, 200);
+  assert.ok(deps.db.prepare("SELECT removed_at FROM items WHERE id = 'item-1'").pluck().get());
+  plaid.itemRemove = async () => { throw new PlaidError('INTERNAL_SERVER_ERROR'); };
+  seedItem(deps, { id: 'item-2', plaidItemId: 'p-2', institutionName: 'Synthetic Union', accessToken: 'tok-2' });
+  assert.equal((await app.inject({ method: 'DELETE', url: '/v1/banks/item-2', headers: w('r-2') })).statusCode, 502);
+  const start = async (key: string) => {
+    const s = (await app.inject({ method: 'POST', url: '/v1/plaid/link-sessions', headers: w(key), payload: { mode: 'create' } })).json();
+    const linkToken = deps.db.prepare('SELECT link_token FROM link_sessions WHERE id = ?').pluck().get(s.sessionId) as string;
+    plaid.linkResults.set(linkToken, { status: 'complete', publicToken: `pub-${key}`, institutionName: 'Synthetic Bank' });
+    return () => app.inject({ method: 'POST', url: `/v1/plaid/link-sessions/${s.sessionId}/complete`, headers: w(`c-${key}`), payload: {} });
+  };
+  deps.db.prepare("UPDATE items SET plaid_item_id = 'plaid-item-pub-a' WHERE id = 'item-1'").run();
+  deps.config.plaidItemLimit = 3;
+  const [a, b] = [await start('a'), await start('b')];
+  assert.equal((await a()).statusCode, 200);
+  assert.equal(deps.db.prepare("SELECT removed_at FROM items WHERE id = 'item-1'").pluck().get(), null);
+  deps.config.plaidItemLimit = 2;
+  const over = await b();
+  assert.deepEqual([over.statusCode, over.json().code], [409, 'ITEM_LIMIT_REACHED']);
 });

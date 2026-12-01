@@ -85,6 +85,18 @@ test('a read at the monthly AI cap is a 402 AI_BUDGET_REACHED without calling Cl
   assert.equal(calls, 0);
 });
 
+test('the daily read limit counts reads recorded in ai_usage, so a restart does not reset it', async () => {
+  const { deps } = makeTestDeps();
+  let calls = 0;
+  deps.receiptReader = { read: async () => { calls += 1; throw new Error('unreachable'); } };
+  const at = new Date(deps.now().getTime() - 3_600_000).toISOString();
+  const add = deps.db.prepare(`INSERT INTO ai_usage (at, month, key, feature, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_microdollars)
+    VALUES (?, 'x', 'main', 'receipt', 'm', 0, 0, 0, 0, 0)`);
+  for (let i = 0; i < 200; i += 1) add.run(at);
+  await assert.rejects(readReceipt(deps, 'transaction:t1', JPEG), (e: ApiError) => e.status === 429 && e.code === 'READ_LIMIT');
+  assert.equal(calls, 0);
+});
+
 const base = { HERMES_API_TOKEN: 'x'.repeat(32), HERMES_TOKEN_KEY: Buffer.alloc(32).toString('base64'), HERMES_DB_PATH: '/tmp/x.db', PLAID_CLIENT_ID: 'a', PLAID_SECRET: 'b' };
 
 test('config: the key turns reading on; the model defaults to Sonnet 5.5', () => {

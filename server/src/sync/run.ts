@@ -50,6 +50,8 @@ export async function syncItem(deps: Deps, itemId: string): Promise<ItemResult> 
     const accounts = await deps.plaid.accountsGet(token);
     const nowIso = deps.now().toISOString();
     const counts = db.transaction(() => {
+      // the bank was removed while this sync waited on Plaid: nothing it fetched may come back
+      if (db.prepare('SELECT removed_at FROM items WHERE id = ?').pluck().get(itemId)) return null;
       upsertAccounts(db, itemId, accounts, nowIso);
       snapshotBalances(db, localDay(deps.now()));
       const c = applyPages(db, pages, { itemId, cutoverDate: getCutoverDate(db), nowIso });
@@ -64,6 +66,7 @@ export async function syncItem(deps: Deps, itemId: string): Promise<ItemResult> 
       db.prepare('DELETE FROM link_sessions WHERE expires_at < ?').run(cutoff);
       return c;
     })();
+    if (!counts) return { ...base, result: 'ok' };
     try {
       matchInbox(deps);
     } catch {
