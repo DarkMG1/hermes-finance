@@ -48,14 +48,15 @@ struct PersonView: View {
                         Text("Spent on them \(Money.format(spent))" + (forgiven > 0 ? " · Forgiven \(Money.format(forgiven))" : ""))
                             .textStyle(.caption, color: Palette.secondaryText)
                     }
-                    if detail.person.balanceCents != 0, detail.forgivenCents != nil {
-                        Button("Call it even") { confirmEven = true }
-                            .disabled(evenBusy)
+                }
+                if detail.person.balanceCents != 0, detail.forgivenCents != nil {
+                    HStack(spacing: Space.s) {
+                        HButton(title: "Call it even", kind: .secondary, busy: evenBusy) { confirmEven = true }
                             // on the button: on iOS 26 a dialog on a container is copied to every row
                             .confirmationDialog(evenQuestion(detail), isPresented: $confirmEven, titleVisibility: .visible) {
                                 Button("Call it even") { Task { await callEven(detail.person) } }
                             }
-                        if detail.person.balanceCents > 0 { Button("Forgive…") { forgiving = detail.person } }
+                        if detail.person.balanceCents > 0 { HButton(title: "Forgive…", kind: .secondary) { forgiving = detail.person } }
                     }
                 }
                 if let openItems = detail.openItems, !openItems.isEmpty {
