@@ -7,13 +7,14 @@
     "amountCents": 6500000,
     "federalWithheldCents": 800000,
     "state": "XA",
-    "stateWithheldCents": null,
-    "ssWagesCents": null,
-    "medicareWagesCents": null
+    "stateWithheldCents": 270000,
+    "ssWagesCents": 7000000,
+    "medicareWagesCents": 7000000
   },
   "uncertain": [
     "state"
   ],
   "recordId": "form-1",
-  "documentId": "fixture-document"
+  "documentId": "fixture-document",
+  "saved": true
 }

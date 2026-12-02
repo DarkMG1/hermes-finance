@@ -321,16 +321,16 @@ test('a state form moved to another state keeps its document once the old state 
 });
 
 test('reading a single-record kind returns the record it updates: the linked one on a re-read, an obvious existing one on a fresh read', async () => {
-  const { app, send, read, job, profileReader, deps } = setup();
+  const { app, send, read, job, profileReader, deps, docs, exists } = setup();
   const jobId = await job();
   const single = (kind: ProfileKind, draft: object) => { profileReader.next = { kind, draft: ProfileDrafts[kind].parse(draft), uncertain: [], model: 'fake-model' } as never; };
   const freshRead = async (kind: ProfileKind) => (await app.inject({ method: 'POST', url: '/v1/profile/read', headers: AUTH, payload: { kind, pages: [page(1).toString('base64')] } })).json();
   const returnId = () => deps.db.prepare('SELECT id FROM tax_returns').pluck().get() as string;
   const formId = () => deps.db.prepare('SELECT id FROM tax_forms').pluck().get() as string;
   for (const [kind, draft, method, url, body, recordId] of [
-    ['w4', { employer: 'synthetic employer ', filingStatus: 'single' }, 'PUT', `/v1/jobs/${jobId}/w4`, { filingStatus: 'single' }, () => jobId],
+    ['w4', { employer: 'synthetic employer ', filingStatus: 'single', exempt: false }, 'PUT', `/v1/jobs/${jobId}/w4`, { filingStatus: 'single', exempt: false, deductionsCents: 300 }, () => jobId],
     ['state_w4', { employer: 'SYNTHETIC EMPLOYER', state: 'XA', allowances: 1 }, 'PUT', `/v1/jobs/${jobId}/state-w4/XA`, { allowances: 1 }, () => `${jobId}:XA`],
-    ['tax_return', { year: 2025, jurisdiction: 'federal' }, 'PUT', '/v1/tax-returns', { year: 2025, jurisdiction: 'federal' }, returnId],
+    ['tax_return', { year: 2025, jurisdiction: 'federal', claimedAsDependent: true }, 'PUT', '/v1/tax-returns', { year: 2025, jurisdiction: 'federal', claimedAsDependent: true, agiCents: 300 }, returnId],
     ['tax_form', { year: 2025, kind: 'w2', payer: 'Synthetic Employer', amountCents: 100 }, 'POST', '/v1/tax-forms', { year: 2025, kind: 'w2', payer: 'SYNTHETIC EMPLOYER', amountCents: 100 }, formId],
   ] as const) {
     single(kind, draft);
@@ -340,7 +340,23 @@ test('reading a single-record kind returns the record it updates: the linked one
     const again = await rereadOf(app, first.documentId);
     assert.equal(again.statusCode, 200, again.body);
     assert.deepEqual([again.json().recordId, again.json().documentId], [recordId(), first.documentId], `${kind}: re-read`);
-    assert.equal((await freshRead(kind)).recordId, recordId(), `${kind}: fresh read finds the saved one`);
+    // the same values: the new pages are kept with the record, in place of the old, and nothing is left to review
+    const same = await freshRead(kind);
+    assert.deepEqual([same.recordId, same.saved], [recordId(), true], `${kind}: fresh read finds the saved one`);
+    assert.deepEqual((await docs(kind, recordId())).map((d) => d.id), [same.documentId], `${kind}: kept`);
+    assert.ok(!exists(first.documentId), `${kind}: the old pages go`);
+    // a value the pages don't show is no difference, and comes back as saved for a review
+    if (kind === 'w4') assert.equal(same.draft.deductionsCents, 300);
+    if (kind === 'tax_return') assert.equal(same.draft.agiCents, 300);
+    // pages showing only what found the record are reviewed
+    single(kind, Object.fromEntries(Object.entries(draft).filter(([k]) => ['employer', 'year', 'jurisdiction', 'kind', 'payer', 'state'].includes(k))));
+    assert.deepEqual([(await freshRead(kind)).recordId, (await freshRead(kind)).saved], [recordId(), undefined], `${kind}: nothing but the match`);
+    // one value differs: reviewed
+    const [field, other] = kind === 'tax_form' ? ['amountCents', 200] : kind === 'tax_return' ? ['wagesCents', 5] : ['extraWithholdingCents', 5];
+    single(kind, { ...draft, [field]: other });
+    const differs = await freshRead(kind);
+    assert.deepEqual([differs.recordId, differs.saved], [recordId(), undefined], `${kind}: a different value is reviewed`);
+    assert.deepEqual((await docs(kind, recordId())).map((d) => d.id), [same.documentId], `${kind}: not kept unreviewed`);
   }
   // a state form for another state, or a W-4 when two jobs share the employer name, isn't obvious
   single('state_w4', { employer: 'SYNTHETIC EMPLOYER', state: 'XB' });

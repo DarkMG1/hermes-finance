@@ -4,25 +4,26 @@
     "year": 2025,
     "jurisdiction": "federal",
     "filingStatus": "single",
-    "wagesCents": null,
+    "wagesCents": 6500000,
     "totalIncomeCents": 6520000,
-    "agiCents": null,
-    "deductionKind": null,
-    "deductionCents": null,
-    "taxableIncomeCents": null,
+    "agiCents": 6520000,
+    "deductionKind": "standard",
+    "deductionCents": 1500000,
+    "taxableIncomeCents": 5020000,
     "totalTaxCents": 650000,
-    "creditsCents": null,
-    "withholdingCents": null,
+    "creditsCents": 0,
+    "withholdingCents": 800000,
     "refundCents": 150000,
-    "capitalGainsCents": null,
-    "capitalLossCarryoverCents": null,
-    "capitalLossCarryoverShortCents": null,
-    "capitalLossCarryoverLongCents": null,
-    "claimedAsDependent": null
+    "capitalGainsCents": 20000,
+    "capitalLossCarryoverCents": 0,
+    "capitalLossCarryoverShortCents": 5000,
+    "capitalLossCarryoverLongCents": 15000,
+    "claimedAsDependent": false
   },
   "uncertain": [
     "agiCents"
   ],
   "recordId": "return-1",
-  "documentId": "fixture-document"
+  "documentId": "fixture-document",
+  "saved": true
 }

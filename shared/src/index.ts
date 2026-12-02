@@ -768,7 +768,9 @@ export type ProfileReadBody = z.infer<typeof ProfileReadBody>;
 export const ProfileUncertain = z.array(z.string().max(100)).max(100).default([]).catch([]);
 /** documentId: the kept pages of this read (older servers keep none). recordId: the saved record this draft updates (PATCH, or the PUT of a
  *  W-4, state form or tax return; a W-4's is its job id, a state form's "<job id>:<state>"); absent means a new one. */
-const Matched = { ...DocRef, recordId: z.string().optional() };
+const Matched = { ...DocRef, recordId: z.string().optional(),
+  /** a fresh read whose every value is the saved record's: its pages are kept with that record already */
+  saved: z.boolean().optional() };
 export const ProfileReadResult = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('tax_return'), draft: ProfileDrafts.tax_return, uncertain: ProfileUncertain, ...Matched }),
   z.object({ kind: z.literal('tax_form'), draft: ProfileDrafts.tax_form, uncertain: ProfileUncertain, ...Matched }),

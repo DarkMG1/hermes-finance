@@ -195,7 +195,7 @@ struct ProfileCaptureFlow: View {
     /// reads skipped as already saved whose pages aren't attached yet, each with its own key so a retry isn't applied twice
     @State private var attach: [(read: ProfileReadResult, key: String)] = []
     @State private var attaching = false
-    /// the saved job an offer's letter went to, and the read, for a review of its values when asked for
+    /// the saved job an offer's letter went to, and the read kept without a review, for a review of its values when asked for
     @State private var attachedTo: String?
     @State private var kept: ProfileReadResult?
     /// an offer's matched job went before its letter was attached: reviewed as a new job
@@ -230,8 +230,8 @@ struct ProfileCaptureFlow: View {
             } else if let skipped {
                 NavigationStack {
                     ContentUnavailableView(skipped == 1 ? "Already saved" : "All \(skipped) already saved", systemImage: "checkmark.circle",
-                                           description: Text(capture.kind == .offer
-                                               ? offerKept
+                                           description: Text(capture.kind == .offer ? offerKept
+                                               : capture.kind != .payStub ? sameKept
                                                : skipped == 1 ? "This pay stub is already saved." : "These pay stubs are already saved."))
                         .toolbar {
                             ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
@@ -294,7 +294,8 @@ struct ProfileCaptureFlow: View {
                     let same = CreateJobBody()
                     let saved = try await client.patchJob(id: id, body: same, from: same, documentId: documentId, idempotencyKey: item.key)
                     (attachedTo, kept) = (saved.job.title ?? saved.job.employer, item.read)
-                default: continue
+                // the server kept the pages when it found the same values
+                default: kept = item.read
                 }
             } catch ClientError.api(status: 404, _) {
                 // deleted meanwhile: nothing to attach to, so an offer is reviewed as a new job
@@ -305,6 +306,8 @@ struct ProfileCaptureFlow: View {
         }
         attach = failed
     }
+
+    private let sameKept = "It's saved with these values. The pages are kept with it, in place of any kept before."
 
     private var offerKept: String {
         guard let attachedTo else { return "The letter wasn't kept. The saved job is as it was." }

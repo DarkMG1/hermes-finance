@@ -105,7 +105,22 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
     }
     // deleted while it was being read
     if (documentId && !getDocument(db, documentId)) throw notFound('document');
-    return { ...withRecordIds(db, result, documentId), documentId: documentId ?? saveDocument(db, kind, pages, deps.now()) };
+    const out = { ...withRecordIds(db, result, documentId), documentId: documentId ?? saveDocument(db, kind, pages, deps.now()) };
+    // a fresh read showing nothing its saved record doesn't have is that record's document: kept with it, no review needed
+    if (documentId || out.kind === 'pay_stub' || out.kind === 'offer' || !out.recordId) return out;
+    const [a, b] = out.recordId.split(':') as [string, string];
+    const record: object | null | undefined = out.kind === 'w4' ? getW4(db, a) : out.kind === 'state_w4' ? getStateW4(db, a, b)
+      : out.kind === 'tax_form' ? getForm(db, a) : getReturn(db, out.draft.year!, out.draft.jurisdiction!);
+    // names as the match reads them: case and edge spaces ignored
+    const plain = (v: unknown) => (typeof v === 'string' ? v.trim().toLowerCase() : v);
+    if (!record) return out;
+    const saved = record as Record<string, unknown>;
+    const read = Object.entries(out.draft).filter(([k, v]) => v !== null && k in saved);
+    // what found the record proves nothing about the rest: pages that show no more than that are reviewed
+    if (!read.some(([k]) => !['year', 'jurisdiction', 'kind', 'payer', 'state'].includes(k)) || !read.every(([k, v]) => plain(v) === plain(saved[k]))) return out;
+    db.transaction(() => replaceLink(db, out.documentId, out.kind, out.recordId!))();
+    // the record's values where the pages show none, so a review of them saves nothing away
+    return { ...out, draft: Object.fromEntries(Object.entries(out.draft).map(([k, v]) => [k, v ?? saved[k] ?? null])), saved: true } as typeof out;
   };
   // no idempotency key: a retried read keeps a second copy of the pages, purged unsaved like any other
   app.post('/v1/profile/read', { bodyLimit: READ_MAX_BYTES }, async (req) => {

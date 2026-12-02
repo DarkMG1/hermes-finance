@@ -30,9 +30,12 @@ import Testing
 @Test func readDraftsDecodePerKind() throws {
     let ret = try decode(ProfileReadResult.self, "profile-read-tax-return")
     guard case .taxReturn(let r) = ret.draft else { Issue.record("not a tax return"); return }
-    #expect(r.year == 2025 && r.jurisdiction == "federal" && r.agiCents == nil && ret.uncertain == ["agiCents"])
+    #expect(r.year == 2025 && r.jurisdiction == "federal" && r.agiCents == 6_520_000 && ret.uncertain == ["agiCents"])
+    // every value read is the saved return's, which fills what the pages don't show; a server before that flag sends none
+    #expect(ret.saved)
+    #expect(try !decode(ProfileReadResult.self, "profile-read-w4").saved)
     guard case .taxForm(let f) = try decode(ProfileReadResult.self, "profile-read-tax-form").draft else { Issue.record("not a form"); return }
-    #expect(f.payer == "SYNTHETIC EMPLOYER" && f.jobId == nil && f.stateWithheldCents == nil)
+    #expect(f.payer == "SYNTHETIC EMPLOYER" && f.jobId == nil && f.stateWithheldCents == 270_000)
     guard case .payStub(let s, let employer) = try decode(ProfileReadResult.self, "profile-read-pay-stub").draft else { Issue.record("not a stub"); return }
     #expect(s.netCents == 370000 && s.stateCents == nil && employer == "SYNTHETIC EMPLOYER")
     guard case .offer(let j, let grants) = try decode(ProfileReadResult.self, "profile-read-offer").draft else { Issue.record("not an offer"); return }

@@ -325,7 +325,8 @@ public struct ProfileReadResult: Decodable, Sendable, Equatable {
     public let uncertain: [String]
     /// Each document read, in page order: a PDF can hold a run of pay stubs. Just this one for any other kind, or from a server before 2.2.1.
     private let documents: [ProfileReadResult]
-    /// one of several pay stubs, already saved (same pay date, gross and net)
+    /// one of several pay stubs, already saved (same pay date, gross and net); any other kind: the saved record has every value read,
+    /// and the server has kept these pages with it
     public let saved: Bool
     /// the kept pages of this read, to send with the saves; nil from a server before kept documents
     public let documentId: String?
@@ -349,7 +350,7 @@ public struct ProfileReadResult: Decodable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: Keys.self)
         kind = try c.decode(ProfileKind.self, forKey: .kind)
         (draft, uncertain) = try Self.read(c, kind)
-        saved = false
+        saved = try c.decodeIfPresent(Bool.self, forKey: .saved) ?? false
         documentId = try c.decodeIfPresent(String.self, forKey: .documentId)
         recordId = try c.decodeIfPresent(String.self, forKey: .recordId)
         if kind == .payStub, var stubs = try? c.nestedUnkeyedContainer(forKey: .stubs) {
