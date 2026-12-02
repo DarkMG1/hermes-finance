@@ -113,7 +113,7 @@ struct SettingsView: View {
             } header: {
                 Text("Apple Card")
             } footer: {
-                Text("In Wallet: Apple Card → Card Balance → a statement → Export Transactions. Importing the same statement twice is safe.")
+                Text("In Wallet: Apple Card → Card Balance → a statement → Export Transactions.")
             }
             Section {
                 Toggle("Require Face ID", isOn: Binding(
