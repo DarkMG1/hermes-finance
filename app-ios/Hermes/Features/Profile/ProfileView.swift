@@ -5,8 +5,6 @@ import SwiftUI
 /// lock asks for Face ID on any return from the background, so a read or an edit survives a trip to another app; without
 /// biometric hardware to lock with, going to the background tears it down again (its screens and their data).
 struct ProfileGate: View {
-    /// Home's heads-up card: land on the Tax screen after the first unlock
-    var openTax = false
     @Environment(AppModel.self) private var model
     @Environment(AppLock.self) private var lock
     @Environment(\.scenePhase) private var scenePhase
@@ -17,7 +15,6 @@ struct ProfileGate: View {
     /// a read or an edit is open: the relock throws it away, and says so
     @State private var drafting = false
     @State private var path: [TaxRoute] = []
-    @State private var pendingTax = false
 
     private enum TaxRoute: Hashable { case tax }
 
@@ -52,11 +49,10 @@ struct ProfileGate: View {
         }
         .onChange(of: unlocked) { _, open in
             lock.profileOpen = open
-            if open, pendingTax { pendingTax = false; path = [.tax] }
             if !open { path = [] }
         }
         .onChange(of: model.askDraft != nil) { _, asking in if asking { dismiss() } }
-        .onAppear { model.profileGateOpen = true; pendingTax = openTax }
+        .onAppear { model.profileGateOpen = true }
         .onDisappear {
             lock.profileOpen = false
             model.openedPDF = nil
