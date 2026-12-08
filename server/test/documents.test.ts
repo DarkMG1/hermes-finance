@@ -320,7 +320,9 @@ test('a state form moved to another state keeps its document once the old state 
   assert.deepEqual((await docs('state_w4', `${jobId}:XB`)).map((d) => d.id), [doc]);
 });
 
-test('reading a single-record kind returns the record it updates: the linked one on a re-read, an obvious existing one on a fresh read', async () => {
+test('reading a single-record kind returns the record it updates: the linked one on a re-read, an obvious existing one on a fresh read', async (t) => {
+  const logged = t.mock.method(console, 'log', () => {});
+  const differences = () => logged.mock.calls.map((c) => String(c.arguments[0])).filter((l) => l.includes('profile read differs'));
   const { app, send, read, job, profileReader, deps, docs, exists } = setup();
   const jobId = await job();
   const single = (kind: ProfileKind, draft: object) => { profileReader.next = { kind, draft: ProfileDrafts[kind].parse(draft), uncertain: [], model: 'fake-model' } as never; };
@@ -351,11 +353,14 @@ test('reading a single-record kind returns the record it updates: the linked one
     // pages showing only what found the record are reviewed
     single(kind, Object.fromEntries(Object.entries(draft).filter(([k]) => ['employer', 'year', 'jurisdiction', 'kind', 'payer', 'state'].includes(k))));
     assert.deepEqual([(await freshRead(kind)).recordId, (await freshRead(kind)).saved], [recordId(), undefined], `${kind}: nothing but the match`);
+    assert.equal(differences().at(-1), `[hermes] profile read differs kind=${kind} fields=none-read`);
     // one value differs: reviewed
     const [field, other] = kind === 'tax_form' ? ['amountCents', 200] : kind === 'tax_return' ? ['wagesCents', 5] : ['extraWithholdingCents', 5];
     single(kind, { ...draft, [field]: other });
     const differs = await freshRead(kind);
     assert.deepEqual([differs.recordId, differs.saved], [recordId(), undefined], `${kind}: a different value is reviewed`);
+    // the log names the field, and nothing of its value
+    assert.equal(differences().at(-1), `[hermes] profile read differs kind=${kind} fields=${field}`);
     assert.deepEqual((await docs(kind, recordId())).map((d) => d.id), [same.documentId], `${kind}: not kept unreviewed`);
   }
   // a state form for another state, or a W-4 when two jobs share the employer name, isn't obvious

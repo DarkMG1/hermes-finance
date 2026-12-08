@@ -117,7 +117,12 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
     const saved = record as Record<string, unknown>;
     const read = Object.entries(out.draft).filter(([k, v]) => v !== null && k in saved);
     // what found the record proves nothing about the rest: pages that show no more than that are reviewed
-    if (!read.some(([k]) => !['year', 'jurisdiction', 'kind', 'payer', 'state'].includes(k)) || !read.every(([k, v]) => plain(v) === plain(saved[k]))) return out;
+    const differs = read.filter(([k, v]) => plain(v) !== plain(saved[k])).map(([k]) => k);
+    if (differs.length || !read.some(([k]) => !['year', 'jurisdiction', 'kind', 'payer', 'state'].includes(k))) {
+      // field names only, never a value: why a re-import was reviewed can be told afterwards, the read itself isn't kept
+      console.log(`[hermes] profile read differs kind=${kind} fields=${differs.join(',') || 'none-read'}`);
+      return out;
+    }
     db.transaction(() => replaceLink(db, out.documentId, out.kind, out.recordId!))();
     // the record's values where the pages show none, so a review of them saves nothing away
     return { ...out, draft: Object.fromEntries(Object.entries(out.draft).map(([k, v]) => [k, v ?? saved[k] ?? null])), saved: true } as typeof out;
