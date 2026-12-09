@@ -74,15 +74,15 @@
           {
             "key": "safeHarbor",
             "label": "Pay at least this to avoid a penalty",
-            "cents": 338400,
+            "cents": 276001,
             "source": "calculated",
-            "assumption": "No prior-year tax entered: safe harbor is 90% of this year's tax"
+            "assumption": "Owing under $1,000 is never penalized"
           }
         ],
         "taxCents": 376000,
         "withheldCents": 520000,
         "balanceCents": 144000,
-        "safeHarborCents": 338400,
+        "safeHarborCents": 276001,
         "unusedCarryover": {
           "shortCents": 0,
           "longCents": 0
@@ -118,7 +118,7 @@
           },
           {
             "key": "tax",
-            "label": "Tax at 4.0%",
+            "label": "Tax at 4%",
             "cents": 178000,
             "source": "synthetic XA"
           },
@@ -148,18 +148,18 @@
       }
     ],
     "assumptions": [
-      "SYNTHETIC EMPLOYER: future paychecks at the median gross of the last 3 stubs, every 14 days through 2026-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions)",
+      "SYNTHETIC EMPLOYER: future paychecks at the median gross of the last 3 stubs, every 14 days for work through 2026-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions)",
       "Other pre-tax deductions (health insurance, HSA) are not taken off wages",
       "No tuition entered: education credit not counted",
       "No scholarships entered",
       "Dividends after 2026-03-15 not projected",
-      "Bank interest not included",
+      "Bank interest: what the bank feed marks as interest through 2026-03-15",
       "No 2025 federal return: no capital loss carryover counted",
       "State follows the federal adjustments (401(k), student loan interest)"
     ],
     "notes": [
       {
-        "text": "SYNTHETIC EMPLOYER: future paychecks at the median gross of the last 3 stubs, every 14 days through 2026-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions)",
+        "text": "SYNTHETIC EMPLOYER: future paychecks at the median gross of the last 3 stubs, every 14 days for work through 2026-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions)",
         "needsInput": false
       },
       {
@@ -179,7 +179,7 @@
         "needsInput": false
       },
       {
-        "text": "Bank interest not included",
+        "text": "Bank interest: what the bank feed marks as interest through 2026-03-15",
         "needsInput": false
       },
       {
@@ -291,15 +291,15 @@
           {
             "key": "safeHarbor",
             "label": "Pay at least this to avoid a penalty",
-            "cents": 336240,
+            "cents": 273601,
             "source": "calculated",
-            "assumption": "No prior-year tax entered: safe harbor is 90% of this year's tax"
+            "assumption": "Owing under $1,000 is never penalized"
           }
         ],
         "taxCents": 373600,
         "withheldCents": 570000,
         "balanceCents": 196400,
-        "safeHarborCents": 336240,
+        "safeHarborCents": 273601,
         "unusedCarryover": {
           "shortCents": 0,
           "longCents": 0
@@ -335,7 +335,7 @@
           },
           {
             "key": "tax",
-            "label": "Tax at 4.0%",
+            "label": "Tax at 4%",
             "cents": 177200,
             "source": "synthetic XA"
           },
@@ -365,19 +365,19 @@
       }
     ],
     "assumptions": [
-      "SYNTHETIC EMPLOYER: future paychecks at the median gross of the last 3 stubs, every 14 days through 2026-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions)",
+      "SYNTHETIC EMPLOYER: future paychecks at the median gross of the last 3 stubs, every 14 days for work through 2026-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions)",
       "Other pre-tax deductions (health insurance, HSA) are not taken off wages",
       "No tuition entered: education credit not counted",
       "No scholarships entered",
       "Dividends after 2026-03-15 not projected",
-      "Bank interest not included",
+      "Bank interest: what the bank feed marks as interest through 2026-03-15",
       "Proposed sale on 2026-03-15 at the last synced price; a buy of the same security in the 30 days after would wash a loss",
       "No 2025 federal return: no capital loss carryover counted",
       "State follows the federal adjustments (401(k), student loan interest)"
     ],
     "notes": [
       {
-        "text": "SYNTHETIC EMPLOYER: future paychecks at the median gross of the last 3 stubs, every 14 days through 2026-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions)",
+        "text": "SYNTHETIC EMPLOYER: future paychecks at the median gross of the last 3 stubs, every 14 days for work through 2026-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions)",
         "needsInput": false
       },
       {
@@ -397,7 +397,7 @@
         "needsInput": false
       },
       {
-        "text": "Bank interest not included",
+        "text": "Bank interest: what the bank feed marks as interest through 2026-03-15",
         "needsInput": false
       },
       {

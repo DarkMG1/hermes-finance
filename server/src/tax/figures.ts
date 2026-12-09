@@ -22,8 +22,6 @@ export type FederalFigures = {
   aotc: { max: number; refundableShare: number; phaseOut: { single: Pair; marriedJoint: Pair }; note: string };
   studentLoanInterest: { max: number; phaseOut: { single: Pair; marriedJoint: Pair } };
   k401Limit: number;
-  /** Figure groups copied from the previous year because the IRS has not published the new ones. */
-  carriedFrom2026?: ('ira' | 'rothPhaseOut' | 'k401Limit')[];
 };
 
 const Y2026: FederalFigures = {
@@ -64,12 +62,14 @@ const YEARS: Record<number, FederalFigures> = {
     studentLoanInterest: { max: $(2_500), phaseOut: { single: [$(90_000), $(105_000)], marriedJoint: [$(180_000), $(210_000)] } },
     // SSA 2027 contribution and benefit base (https://www.ssa.gov/oact/cola/cbb.html)
     socialSecurity: { rate: 0.062, wageBase: $(192_300) },
-    // 2027 IRA, Roth phase-out and 401(k) limits are not yet published (the annual Notice usually follows in November): 2026 amounts used
-    carriedFrom2026: ['ira', 'rothPhaseOut', 'k401Limit'],
+    // 401(k) $25,500, IRA unchanged, Roth phase-outs: Notice 2026-66 / IR-2026-136
+    // (https://www.irs.gov/newsroom/401k-limit-increases-to-25500-for-2027-ira-limit-remains-7500)
+    rothPhaseOut: { single: [$(158_000), $(173_000)], marriedJoint: [$(250_000), $(260_000)] },
+    k401Limit: $(25_500),
   },
 };
 
-export const SOURCES = 'IRS Rev. Proc. 2025-32 (2026), Rev. Proc. 2026-35 (2027), Notice 2025-67, SSA';
+export const SOURCES = 'IRS Rev. Proc. 2025-32 (2026), Rev. Proc. 2026-35 (2027), Notice 2025-67, Notice 2026-66, SSA';
 
 export const federalYears = () => Object.keys(YEARS).map(Number);
 

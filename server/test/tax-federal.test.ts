@@ -172,13 +172,13 @@ test('student loan interest up to $2,500, phased out', () => {
 });
 
 test('safe harbor is 100% of prior tax (110% above $150k AGI) or 90% of this year', () => {
-  // this year's tax 5,020 (wages 60,000) → 90% = 4,518
-  const w = { wagesCents: $(60_000) };
+  // this year's tax 17,570 (wages 120,000) → 90% = 15,813
+  const w = { wagesCents: $(120_000) };
   assert.equal(computeFederal(input({ ...w, priorYearTaxCents: $(4_000), priorYearAgiCents: $(100_000) }), F).safeHarborCents, $(4_000));
   assert.equal(computeFederal(input({ ...w, priorYearTaxCents: $(4_000), priorYearAgiCents: $(160_000) }), F).safeHarborCents, $(4_400));
-  assert.equal(computeFederal(input({ ...w, priorYearTaxCents: $(6_000), priorYearAgiCents: $(160_000) }), F).safeHarborCents, $(4_518));
+  assert.equal(computeFederal(input({ ...w, priorYearTaxCents: $(16_000), priorYearAgiCents: $(160_000) }), F).safeHarborCents, $(15_813));
   const none = computeFederal(input({ ...w }), F);
-  assert.equal(none.safeHarborCents, $(4_518));
+  assert.equal(none.safeHarborCents, $(15_813));
   assert.match(assumptions(none), /90% of this year/);
   // prior AGI unknown → 110%: 4,000 × 1.1 = 4,400
   const noAgi = computeFederal(input({ ...w, priorYearTaxCents: $(4_000) }), F);
@@ -186,6 +186,10 @@ test('safe harbor is 100% of prior tax (110% above $150k AGI) or 90% of this yea
   assert.match(assumptions(noAgi), /110%/);
   // refundable credit lowers this year's tax for the 90% test: tax 0 − refundable 1,000 → floor 0
   assert.equal(computeFederal(input({ wagesCents: $(30_000), tuitionCents: $(5_000) }), F).safeHarborCents, 0);
+  // owing under 1,000 is never penalized: tax 5,020 (wages 60,000) needs 4,020.01 paid, less than its 90%
+  const small = computeFederal(input({ wagesCents: $(60_000), priorYearTaxCents: $(4_500), priorYearAgiCents: $(100_000) }), F);
+  assert.equal(small.safeHarborCents, $(4_020.01));
+  assert.deepEqual([small.lines.find((l) => l.key === 'safeHarbor')!.source, assumptions(small).includes('Owing under $1,000 is never penalized')], ['calculated', true]);
 });
 
 test('labels: tax by formula under the tax table limit; kiddie tax for any claimable filer with investment income; NIIT floor by status', () => {

@@ -110,7 +110,7 @@
         },
         {
           "key": "tax",
-          "label": "Tax at 4.0%",
+          "label": "Tax at 4%",
           "cents": 228000,
           "source": "synthetic XA"
         },
@@ -213,19 +213,16 @@
   "assumptions": [
     "Student and dependent status: assumes the same as this year",
     "Scenario: moving to XB on 2027-07-01",
-    "2027 IRA limit: 2026 amounts used until published",
-    "2027 Roth income limits: 2026 amounts used until published",
-    "2027 401(k) limit: 2026 amounts used until published",
     "2026 XA figures used for 2027 until published",
     "No 401(k) contributions entered for 2027",
-    "SYNTHETIC EMPLOYER: future paychecks at the median gross of the last 3 stubs, every 14 days through 2027-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions)",
+    "SYNTHETIC EMPLOYER: future paychecks at the median gross of the last 3 stubs, every 14 days for work through 2027-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions)",
     "SYNTHETIC EMPLOYER: bonus from the scenario paid in December, withheld at the supplemental rate",
     "Other pre-tax deductions (health insurance, HSA) are not taken off wages",
     "No tuition entered: education credit not counted",
     "No scholarships entered",
     "No student loan interest entered",
     "Next year's dividends = this year's so far ($0.00 through 2026-03-15)",
-    "Bank interest not included",
+    "Bank interest: what the bank feed marks as interest",
     "Safe harbor uses the 2026 projected tax until its return is filed",
     "2026 XB figures used for 2027 until published"
   ],
@@ -239,18 +236,6 @@
       "needsInput": false
     },
     {
-      "text": "2027 IRA limit: 2026 amounts used until published",
-      "needsInput": false
-    },
-    {
-      "text": "2027 Roth income limits: 2026 amounts used until published",
-      "needsInput": false
-    },
-    {
-      "text": "2027 401(k) limit: 2026 amounts used until published",
-      "needsInput": false
-    },
-    {
       "text": "2026 XA figures used for 2027 until published",
       "needsInput": false
     },
@@ -259,7 +244,7 @@
       "needsInput": true
     },
     {
-      "text": "SYNTHETIC EMPLOYER: future paychecks at the median gross of the last 3 stubs, every 14 days through 2027-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions)",
+      "text": "SYNTHETIC EMPLOYER: future paychecks at the median gross of the last 3 stubs, every 14 days for work through 2027-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions)",
       "needsInput": false
     },
     {
@@ -287,7 +272,7 @@
       "needsInput": false
     },
     {
-      "text": "Bank interest not included",
+      "text": "Bank interest: what the bank feed marks as interest",
       "needsInput": false
     },
     {
