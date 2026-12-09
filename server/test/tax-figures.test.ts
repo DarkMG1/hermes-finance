@@ -27,13 +27,13 @@ test('2026 federal figures', () => {
   assert.deepEqual(f.socialSecurity, { rate: 0.062, wageBase: 18_450_000 });
 });
 
-test('2027 federal figures come from Rev. Proc. 2026-35, carrying the retirement limits it does not publish', () => {
+test('2027 federal figures come from Rev. Proc. 2026-35 and Notice 2026-66', () => {
   const r = federalFigures(2027);
   assert.deepEqual([r.year, r.fallback], [2027, false]);
   assert.equal(r.figures.standardDeduction.marriedJoint, 3_320_000);
   assert.deepEqual(r.figures.ltcg.single, [5_105_000, 56_320_000]);
   assert.equal(r.figures.socialSecurity.wageBase, 19_230_000);
-  assert.deepEqual(r.figures.carriedFrom2026, ['ira', 'rothPhaseOut', 'k401Limit']);
+  assert.deepEqual([r.figures.k401Limit, r.figures.ira.limit, r.figures.rothPhaseOut.single], [2_550_000, 750_000, [15_800_000, 17_300_000]]);
 });
 
 test('a year with no figures falls back to the latest year with fallback true', () => {

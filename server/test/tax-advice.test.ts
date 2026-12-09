@@ -20,7 +20,7 @@ const STATE_FILE = {
       movingExpenses: true, supplementalRate: 0.05, source: 'synthetic XB' },
   },
 };
-const LIMIT = federalFigures(2026).figures;
+const LIMIT = federalFigures(2026).figures, NEXT = federalFigures(2027).figures;
 
 async function setup(profile: object = { claimedAsDependent: false }) {
   const { deps } = makeTestDeps();
@@ -39,7 +39,7 @@ async function setup(profile: object = { claimedAsDependent: false }) {
 }
 
 /** $2,000 (or `gross`) every two weeks, with `federal` withheld per check; open-ended unless `endDate`. */
-async function job(send: Awaited<ReturnType<typeof setup>>['send'], federal: number, endDate: string | null = '2026-06-30', gross = 2_000) {
+async function job(send: Awaited<ReturnType<typeof setup>>['send'], federal: number, endDate: string | null = '2026-06-26', gross = 2_000) {
   const j = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'current', startDate: '2025-01-01', ...(endDate && { endDate }) });
   for (const payDate of ['2026-01-09', '2026-01-23', '2026-02-06', '2026-02-20', '2026-03-06']) {
     await send('POST', '/v1/pay-stubs', { jobId: j.id, payDate, grossCents: $(gross), federalCents: $(federal), stateCents: $(80), netCents: $(gross - 80 - federal), state: 'XA' });
@@ -117,7 +117,7 @@ test('harvest_loss guards: unverified lots, gains and recent buys never reach th
       projection: { year: 2026, openYears: [2026, 2027], asOf: TODAY, complete: true, combinedBalanceCents: 0, assumptions: [], notes: [], figures: { federalYear: 2026, fallback: false },
         returns: [{ jurisdiction: 'federal', supported: true, lines: [], taxCents: 0, withheldCents: 0, balanceCents: 0 }], waysToSave: [], headsUp: [] },
       inputs: { year: 2026, tuitionCents: 0, scholarshipsCents: 0, studentLoanInterestCents: 0, k401Cents: null, updatedAt: null }, scenario: null, move: null,
-      lots: l, remainingPaychecks: 0, stateModel: () => null, harvest,
+      lots: l, remainingPaychecks: 0, smallestPaycheckCents: 0, stateModel: () => null, harvest,
       delta: () => { calls += 1; return { savedCents: $(100), sales: [] }; },
     };
     return kinds(advise(ctx, TODAY).waysToSave).includes('harvest_loss');
@@ -187,11 +187,11 @@ test('k401_room: next year, only when more would lower the tax; over_limit above
   await send('PUT', '/v1/tax/scenario/2027', { k401Cents: $(5_000) });
   const p = project(deps, 2027, TODAY);
   const k = p.waysToSave.find((a) => a.kind === 'k401_room')!;
-  const full = whatIf(deps, 2027, TODAY, { scenario: { k401Cents: LIMIT.k401Limit } });
+  const full = whatIf(deps, 2027, TODAY, { scenario: { k401Cents: NEXT.k401Limit } });
   assert.equal(k.savingsCents, full.deltaCents);
   assert.ok(k.savingsCents! > 0);
   assert.ok(!kinds(project(deps, 2026, TODAY).waysToSave).includes('k401_room'));
-  await send('PUT', '/v1/tax/scenario/2027', { k401Cents: LIMIT.k401Limit + $(500) });
+  await send('PUT', '/v1/tax/scenario/2027', { k401Cents: NEXT.k401Limit + $(500) });
   const over = project(deps, 2027, TODAY);
   assert.ok(kinds(over.headsUp).includes('over_limit'));
   assert.ok(!kinds(over.waysToSave).includes('k401_room'));
@@ -209,7 +209,7 @@ test('heads up carries ways to save for this year only; alerts for every open ye
   const next = project(deps, 2027, TODAY);
   assert.ok(next.waysToSave.find((a) => a.kind === 'k401_room')!.savingsCents! >= $(50));
   assert.ok(!kinds(next.headsUp).includes('k401_room'));
-  await send('PUT', '/v1/tax/scenario/2027', { k401Cents: LIMIT.k401Limit + $(500) });
+  await send('PUT', '/v1/tax/scenario/2027', { k401Cents: NEXT.k401Limit + $(500) });
   assert.ok(kinds(project(deps, 2027, TODAY).headsUp).includes('over_limit'));
 });
 
@@ -248,7 +248,7 @@ test("moving_expenses: next year's move into a state that allows the deduction",
 
 test('estimated_payment and withholding_short are per return, naming the form that fixes each', async () => {
   const { deps, send } = await setup();
-  await job(send, 0, '2026-06-30', 8_000);
+  await job(send, 0, '2026-06-26', 8_000);
   const soon = '2026-04-01';
   const p = project(deps, 2026, soon);
   const [fed, xa] = p.returns;
@@ -260,14 +260,31 @@ test('estimated_payment and withholding_short are per return, naming the form th
   assert.ok(w!.detail.includes(`$${Math.ceil(-fed!.balanceCents / n / 100)} more`) && w!.detail.endsWith('Change it on your W-4.'), w!.detail);
   assert.ok(ws!.title.startsWith('XA withholding is short') && ws!.detail.includes(`$${Math.ceil(-xa!.balanceCents / n / 100)} more`)
     && ws!.detail.endsWith('Change it on your XA withholding certificate.'), ws!.detail);
+  // one check left, or a shortfall over half the pay left: withholding can't cover it, and no "each of the 1" wording
+  for (const today of ['2026-06-13', '2026-05-30']) {
+    const late = project(deps, 2026, today).headsUp.find((a) => a.kind === 'withholding_short')!;
+    assert.ok(late.detail.endsWith("The paychecks left can't cover it by withholding: an estimated payment by 2026-06-15 avoids a penalty."), late.detail);
+  }
+  // withholding already at the safe harbor (a tiny prior-year tax): nothing to pay early
+  await send('PUT', '/v1/tax-returns', { year: 2025, jurisdiction: 'federal', totalTaxCents: 0, agiCents: $(20_000) });
+  assert.ok(project(deps, 2026, '2026-06-13').headsUp.find((a) => a.kind === 'withholding_short')!.detail.endsWith('plan to pay it with the return.'));
   // not within 30 days of a due date: no estimated payment item
   assert.ok(!kinds(project(deps, 2026, '2026-05-10').headsUp).includes('estimated_payment'));
+});
+
+test('a bonus is no paycheck a W-4 change reaches', async () => {
+  const { deps, send } = await setup();
+  await job(send, 0, null, 8_000);
+  const left = () => project(deps, 2027, TODAY).headsUp.find((a) => a.kind === 'withholding_short')!.detail.match(/of the (\d+) remaining/)![1];
+  const before = left();
+  await send('PUT', '/v1/tax/scenario/2027', { bonusCents: $(5_000) });
+  assert.deepEqual([before, left()], ['26', '26']);
 });
 
 test('a refund on one return never hides a shortfall on another; a closed year and an unsupported state get no withholding alert', async () => {
   const { deps, send } = await setup();
   // federal well over-withheld, XA under-withheld
-  const j = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'current', startDate: '2025-01-01', endDate: '2026-06-30' });
+  const j = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'current', startDate: '2025-01-01', endDate: '2026-06-26' });
   for (const payDate of ['2026-01-09', '2026-01-23', '2026-02-06', '2026-02-20', '2026-03-06']) {
     await send('POST', '/v1/pay-stubs', { jobId: j.id, payDate, grossCents: $(8_000), federalCents: $(3_000), stateCents: 0, netCents: $(5_000), state: 'XA' });
   }
@@ -286,7 +303,7 @@ test('a refund on one return never hides a shortfall on another; a closed year a
 
 test('ask prompts never hold amounts', async () => {
   const { deps, db, send } = await setup();
-  await job(send, 0, '2026-06-30', 8_000);
+  await job(send, 0, '2026-06-26', 8_000);
   roth(db, 'r1', 2026, $(100_000));
   await send('PUT', '/v1/tax/scenario/2027', { k401Cents: $(1_000), moveDate: '2027-03-01', moveTo: 'XB' });
   const items = [2026, 2027].flatMap((y) => { const p = project(deps, y, '2026-04-01'); return [...p.waysToSave, ...p.headsUp]; });
@@ -306,7 +323,7 @@ test('estimated_payment needs a lot owed AND withholding under the safe harbor; 
 
 test('estimated_payment: owed over $1,000 with withholding under the safe harbor and a due date within 30 days', async () => {
   const { deps, send } = await setup();
-  await job(send, 80, '2026-06-30', 4_000);
+  await job(send, 80, '2026-06-26', 4_000);
   await send('PUT', '/v1/tax-returns', { year: 2025, jurisdiction: 'federal', totalTaxCents: $(50_000), agiCents: $(20_000) });
   const p = project(deps, 2026, '2026-04-01');
   assert.ok(p.returns[0]!.balanceCents < -$(1_000));

@@ -21,10 +21,10 @@ export function openYears(today: string): number[] {
 
 const PAYOUT = 'dividend';
 const sum = <T>(xs: T[], f: (x: T) => number) => xs.reduce((a, x) => a + f(x), 0);
+const line = (r: ReturnResult, key: string) => r.lines.find((l) => l.key === key)?.cents ?? 0;
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 /** What a year's returns cost after refundable credits: savings compare this, so a withholding change can't look like a saving. */
 export const liability = (returns: ReturnResult[]) => sum(returns.filter((r) => r.supported), (r) => r.withheldCents - r.balanceCents);
-const CARRIED: Record<string, string> = { ira: 'IRA limit', rothPhaseOut: 'Roth income limits', k401Limit: '401(k) limit' };
 
 type Options = { advice?: boolean; harvest?: boolean };
 const METHOD = { fifo: 'FIFO', hifo: 'highest cost first', specific: 'specific lots' } as const;
@@ -70,7 +70,6 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
   // Figures
   const fed = federalFigures(year);
   if (fed.fallback) note(`${fed.year} federal figures used for ${year} until published`);
-  for (const g of fed.figures.carriedFrom2026 ?? []) note(`${year} ${CARRIED[g]}: 2026 amounts used until published`);
   const models = new Map<string, ReturnType<typeof stateFigures>>();
   const modelOf = (code: string) => {
     if (!models.has(code)) {
@@ -103,6 +102,7 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
     const mine = assigned.filter((s) => s.jobId === j.id).sort((a, b) => a.payDate.localeCompare(b.payDate));
     const last = mine.at(-1);
     const gap = (last?.ytdGrossCents ?? 0) - sum(mine, (s) => s.grossCents);
+    if (last?.ytdGrossCents != null && gap < 0) ask(`${j.employer}: its pay stubs add up to more than the latest stub's year-to-date; one may be saved twice`);
     if (!last || gap <= 0) continue;
     earlier.push({ date: mine[0]!.payDate, grossCents: gap, federalCents: 0, earlier: true, needsInput: false,
       states: stubLines(last).map((l) => ({ state: l.state, withheldCents: 0, wagesCents: l.wagesCents === null || !last.grossCents ? null : Math.round(l.wagesCents * gap / last.grossCents) })),
@@ -124,7 +124,7 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
   // pre-tax 401(k) lowers the wages a W-4 withholds on
   if (k401) projected = paychecks(k401 / gross);
   for (const p of projected) note(p.assumption, p.needsInput);
-  if (!future && jobs.some((j) => j.bonusTargetPct)) note('Bonuses not paid yet this year are not projected');
+  if (!future && jobs.some((j) => j.bonusTargetPct && (j.startDate ?? '') <= end)) note('Bonuses not paid yet this year are not projected');
   const pay = [...assigned.map((s) => ({ ...s, date: s.payDate, states: stubLines(s) })), ...earlier, ...projected].map((p) => {
     if (p.states.every((l) => l.state) || p.grossCents === 0) return p;
     ask(home ? `Pay stub state not recorded; counted as ${home}` : 'Pay with no state recorded and no home state: its state tax is not counted');
@@ -145,17 +145,21 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
       AND t.date BETWEEN ? AND ?`)
     .all(`%${PAYOUT}%`, `${incomeYear}-01-01`, `${incomeYear}-12-31`) as { date: string; cents: number; kind: string; subtype: string | null }[])
     .filter((d) => !SHELTERED.has((d.subtype ?? '').toLowerCase())).map((d) => ({ date: `${year}${d.date.slice(4)}`, cents: d.cents, kind: d.kind }));
+  const bank = db.prepare(`SELECT t.date, t.amount_cents AS cents, a.subtype FROM transactions t JOIN accounts a ON a.id = t.account_id
+    WHERE a.type = 'depository' AND a.hidden = 0 AND t.removed_at IS NULL AND t.pending = 0 AND t.amount_cents > 0
+      AND t.plaid_category = 'INCOME_INTEREST_EARNED' AND t.date BETWEEN ? AND ?`).all(`${incomeYear}-01-01`, `${incomeYear}-12-31`) as { date: string; cents: number; subtype: string | null }[];
+  cash.push(...bank.filter((d) => !SHELTERED.has((d.subtype ?? '').toLowerCase())).map((d) => ({ date: `${year}${d.date.slice(4)}`, cents: d.cents, kind: 'interest' })));
   const longDist = cash.filter((d) => d.kind.includes('capital gain') && d.kind.includes('long'));
   const interest = cash.filter((d) => d.kind === 'interest');
   const divs = cash.filter((d) => !longDist.includes(d) && !interest.includes(d));
-  if (divs.length) note('Dividends counted as ordinary until the 1099-DIV shows the qualified part');
+  if (divs.length) note('Dividends counted as ordinary unless the broker marks them qualified');
   if (cash.some((d) => d.kind.includes('capital gain'))) note('Capital gain distributions: long-term counted as long-term gains, short-term as ordinary dividends');
   const divTotal = sum(divs, (d) => d.cents);
   const divNote = future ? `Next year's dividends = this year's so far (${usd(divTotal)} through ${today})` : null;
   if (divNote) note(divNote);
   else if (year === thisYear) note(`Dividends after ${today} not projected`);
   if (future && (interest.length || longDist.length)) note(`Next year's interest and capital gain distributions = this year's so far (through ${today})`);
-  note('Bank interest not included');
+  note(`Bank interest: what the bank feed marks as interest${year === thisYear ? ` through ${today}` : ''}`);
 
   const lots = buildLots(db, today);
   for (const m of lots.mismatched) ask(`${m.ticker ?? m.securityId}: the trade history adds up to more shares than are held, so its lots are unverified`);
@@ -189,8 +193,9 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
     carryover = priorProjection.unusedCarryover;
     if (carryover.shortCents || carryover.longCents) note(`Capital loss carryover from the ${year - 1} projection (its assumptions apply)`);
   } else if (!prior) ask(`No ${year - 1} federal return: no capital loss carryover counted`);
-  const priorTax = prior ? prior.totalTaxCents : priorProjection?.federal.taxCents ?? null;
-  const priorAgi = prior ? prior.agiCents : priorProjection?.federal.lines.find((l) => l.key === 'agi')?.cents ?? null;
+  // the safe harbor's prior-year tax is after refundable credits; a saved return's total tax is before them
+  const priorTax = prior ? prior.totalTaxCents : priorProjection ? Math.max(0, priorProjection.federal.taxCents - line(priorProjection.federal, 'refundableCredits')) : null;
+  const priorAgi = prior ? prior.agiCents : priorProjection ? line(priorProjection.federal, 'agi') : null;
   if (priorProjection) note(`Safe harbor uses the ${year - 1} projected tax until its return is filed`);
 
   // Federal
@@ -204,7 +209,7 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
   const earlierNote = earlier.length ? `Includes ${usd(sum(earlier, (e) => e.grossCents))} earlier pay from stubs' year-to-date` : undefined;
   const federal = computeFederal({
     filingStatus, claimable, fullTimeStudent: profile.fullTimeStudent ?? false, wagesCents: gross, interestCents: sum(interest, (d) => d.cents),
-    ordinaryDividendsCents: divTotal, qualifiedDividendsCents: 0, capitalGainDistributionsCents: sum(longDist, (d) => d.cents), sales, carryover, studentLoanInterestCents,
+    ordinaryDividendsCents: divTotal, qualifiedDividendsCents: sum(divs.filter((d) => d.kind === 'qualified dividend'), (d) => d.cents), capitalGainDistributionsCents: sum(longDist, (d) => d.cents), sales, carryover, studentLoanInterestCents,
     k401PreTaxCents: k401, tuitionCents, scholarshipsCents, aotcYearsUsed: null,
     withheldCents: sum(pay, (p) => p.federalCents) + extra,
     priorYearTaxCents: priorTax, priorYearAgiCents: priorAgi,
@@ -214,6 +219,7 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
     assumptions: {
       wagesCents: [projectedNote('pay on'), earlierNote].filter(Boolean).join('; ') || undefined, ordinaryDividendsCents: divNote ?? undefined,
       withheldCents: [projectedNote('withholding on'), extraNote].filter(Boolean).join('; ') || undefined,
+      priorYearTaxCents: prior ? 'The return\'s total tax, before any refundable credits' : undefined,
     },
   }, fed.figures);
 
@@ -239,7 +245,7 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
       }
     }
     return [item(own, first?.state ?? null), ...(own === wagesCents ? [] : [item(wagesCents - own, null)]),
-      ...rest.map((l) => ({ ...item(l.wagesCents ?? wagesCents, l.state), extra: true as const }))];
+      ...rest.map((l) => ({ ...item(Math.min(l.wagesCents ?? wagesCents, wagesCents), l.state), extra: true as const }))];
   };
   const items: StateInput['incomeByPeriod'] = [
     ...pay.flatMap(payItems),
@@ -294,9 +300,10 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
       const a = assemble(deps, year, today, ch, { advice: false });
       return a.planned.blocked ? null : { savedCents: liability(projection.returns) - liability(a.projection.returns), sales: a.planned.sales };
     };
+    const regular = projected.filter((x) => x.grossCents && !x.oneOff && x.date > today);
     Object.assign(projection, advise({
       db, year, projection, fed: fed.figures, safeHarborCents: federal.safeHarborCents, claimable, filingStatus, birthYear: profile.birthYear, inputs, scenario, move,
-      lots: lots.lots, remainingPaychecks: projected.filter((x) => x.grossCents).length, stateModel: (code) => modelOf(code)?.model ?? null, delta,
+      lots: lots.lots, remainingPaychecks: regular.length, smallestPaycheckCents: Math.min(...regular.map((x) => x.grossCents)), stateModel: (code) => modelOf(code)?.model ?? null, delta,
       harvest: opts.harvest ?? true,
     }, today));
     for (const c of missing) note(`Withholding alerts skip ${c}: its tax isn't known`);

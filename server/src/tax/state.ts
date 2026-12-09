@@ -55,15 +55,15 @@ export function computeState(input: StateInput, model: StateModel | null): Retur
     const taxable = Math.max(0, taxed - Math.round(exemption));
     add('taxableIncome', 'Taxable income', taxable, 'calculated');
     tax = Math.round(taxable * model.rate);
-    add('tax', `Tax at ${pct(model.rate)}`, tax, model.source);
+    add('tax', `Tax at ${+(model.rate * 100).toFixed(4)}%`, tax, model.source);
   } else {
     add('standardDeduction', 'Standard deduction', model.standardDeductionCents, model.source,
-      input.claimable ? 'Claimable as a dependent: this state\'s figures have no dependent rule, so the full deduction is used' : undefined);
+      input.claimable ? 'Claimable as a dependent: this state\'s figures have no dependent rule, so the full deduction is used; no exemption credit' : undefined);
     const taxable = Math.max(0, total - model.standardDeductionCents);
     add('taxableIncome', 'Taxable income as a full-year resident', taxable, 'calculated');
     const surtax = Math.round(model.surtax ? Math.max(0, taxable - model.surtax.overCents) * model.surtax.rate : 0);
-    const base = Math.round(Math.max(0, bracketTax(taxable, model.brackets) - model.exemptionCreditCents));
-    add('fullYearTax', 'Tax on total income, less exemption credit', base, model.source);
+    const base = Math.round(Math.max(0, bracketTax(taxable, model.brackets) - (input.claimable ? 0 : model.exemptionCreditCents)));
+    add('fullYearTax', `Tax on total income${input.claimable ? '' : ', less exemption credit'}`, base, model.source);
     if (surtax) add('surtax', `Surtax at ${pct(model.surtax!.rate)}`, surtax, model.source);
     const full = base + surtax;
     tax = Math.round(full * share);

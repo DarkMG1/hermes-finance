@@ -10,7 +10,7 @@ import { futurePaychecks } from '../src/tax/paychecks.ts';
 import { federalFigures } from '../src/tax/figures.ts';
 import { openYears, project, whatIf } from '../src/tax/projection.ts';
 import type { ReturnResult } from '../src/tax/types.ts';
-import { AUTH, makeTestDeps, seedAccount } from './helpers.ts';
+import { AUTH, makeTestDeps, seedAccount, seedTxn } from './helpers.ts';
 
 const TODAY = '2026-03-15';
 const $ = (dollars: number) => Math.round(dollars * 100);
@@ -40,9 +40,9 @@ async function setup() {
   return { deps, db: deps.db, send };
 }
 
-/** A current job paid $2,000 every two weeks (10% federal, 4% state withheld) through 2026-06-30, with five 2026 stubs to date. */
+/** A current job paid $2,000 every two weeks (10% federal, 4% state withheld) through 2026-06-26, with five 2026 stubs to date. */
 async function currentJob(send: Awaited<ReturnType<typeof setup>>['send'], state: string | null = 'XA') {
-  const job = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'current', startDate: '2025-01-01', endDate: '2026-06-30' });
+  const job = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'current', startDate: '2025-01-01', endDate: '2026-06-26' });
   for (const payDate of ['2026-01-09', '2026-01-23', '2026-02-06', '2026-02-20', '2026-03-06']) {
     await send('POST', '/v1/pay-stubs', { jobId: job.id, payDate, grossCents: $(2_000), federalCents: $(200), stateCents: $(80), netCents: $(1_720), state });
   }
@@ -81,7 +81,7 @@ test("this year = stubs to date + future paychecks through each job's end", asyn
   const pay = futurePaychecks(job, job.stubs, 2026, TODAY, {
     figures: federalFigures(2026).figures, scenario: null, stateOn: () => 'XA', stateTax: () => null, stateSupplementalRate: () => null,
   });
-  // every 14 days after the last stub (03-06) through the job's end (06-30), at the latest gross and the recent withholding rates
+  // every 14 days after the last stub (03-06) through the job's end (06-26), at the latest gross and the recent withholding rates
   assert.deepEqual(pay.map((p) => p.date), ['2026-03-20', '2026-04-03', '2026-04-17', '2026-05-01', '2026-05-15', '2026-05-29', '2026-06-12', '2026-06-26']);
   assert.ok(pay.every((p) => p.grossCents === $(2_000) && p.federalCents === $(200) && p.states[0]!.withheldCents === $(80) && p.states[0]!.state === 'XA' && p.estimated));
 
@@ -96,15 +96,15 @@ test("this year = stubs to date + future paychecks through each job's end", asyn
   assert.equal(fed.taxCents, $(690));
   assert.equal(fed.withheldCents, $(2_600));
   assert.equal(fed.balanceCents, $(1_910));
-  // safe harbor from the prior return: 100% of 500 (AGI under 150,000)
-  assert.equal(line(fed, 'safeHarbor'), $(500));
+  // under 1,000 of tax can't be penalized, whatever the prior return's 500 says
+  assert.equal(line(fed, 'safeHarbor'), 0);
   // XA: 26,000 − 3,000 − 5,000 exemption = 18,000 × 4% = 720; withheld 13 × 80 = 1,040
   const xa = ret(p, 'XA');
   assert.equal(line(xa, 'stateIncome'), $(23_000));
   assert.equal(xa.taxCents, $(720));
   assert.equal(xa.balanceCents, $(320));
   for (const a of ['Prior-year carryover total treated as long-term', 'No tuition entered: education credit not counted', 'No student loan interest entered',
-    'Bank interest not included', 'No 401(k) contributions entered for 2026']) assert.ok(p.assumptions.includes(a), a);
+    `Bank interest: what the bank feed marks as interest through ${TODAY}`, 'No 401(k) contributions entered for 2026']) assert.ok(p.assumptions.includes(a), a);
   assert.ok(p.assumptions.some((a) => a.startsWith('SYNTHETIC EMPLOYER: future paychecks')), p.assumptions.join('\n'));
   assert.deepEqual([p.waysToSave.map((a) => a.kind), p.headsUp], [['roth_room', 'education_credit'], []]);
   // estimated lines say so on the line
@@ -197,7 +197,7 @@ test('what-if sale shows short/long split and delta', async () => {
   const before = ret(r.before, 'federal'), after = ret(r.after, 'federal');
   // only the taxable account's payout counts
   assert.equal(line(before, 'ordinaryDividends'), $(100));
-  assert.ok(r.before.assumptions.includes('Dividends counted as ordinary until the 1099-DIV shows the qualified part'));
+  assert.ok(r.before.assumptions.includes('Dividends counted as ordinary unless the broker marks them qualified'));
   assert.ok(r.before.assumptions.includes(`Dividends after ${TODAY} not projected`));
   const repeated = ret(project(deps, 2027, TODAY), 'federal').lines.find((l) => l.key === 'ordinaryDividends')!;
   assert.deepEqual([repeated.cents, repeated.assumption], [$(100), `Next year's dividends = this year's so far ($100.00 through ${TODAY})`]);
@@ -466,7 +466,7 @@ test('unassigned stubs, unaccepted offers and earlier pay a stub\'s year-to-date
   await send('POST', '/v1/pay-stubs', { jobId: null, payDate: '2026-02-01', grossCents: $(1_000), netCents: $(1_000), state: 'XA' });
   await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'offered', startDate: '2026-05-01', baseCents: $(104_000) });
   // an ended job with only its final stub: 2,000 this check, 40,000 for the year
-  const ended = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'past', startDate: '2025-01-01', endDate: '2026-03-01' });
+  const ended = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'past', startDate: '2025-01-01', endDate: '2026-02-27' });
   await send('POST', '/v1/pay-stubs', { jobId: ended.id, payDate: '2026-02-27', grossCents: $(2_000), federalCents: $(200), netCents: $(1_800), ytdGrossCents: $(40_000), state: 'XA' });
   const p = project(deps, 2026, TODAY);
   assert.equal(line(ret(p, 'federal'), 'wages'), $(40_000));
@@ -475,16 +475,24 @@ test('unassigned stubs, unaccepted offers and earlier pay a stub\'s year-to-date
     "SYNTHETIC EMPLOYER: $38,000.00 earlier pay not in Hermes (from the stub's year-to-date); its withholding isn't counted"]) assert.ok(p.assumptions.includes(a), a);
 });
 
-test('next year: the safe harbor uses this year\'s projected tax without a return; carried figure groups are named', async () => {
+test('next year: the safe harbor uses this year\'s projected tax after refundable credits without a return', async () => {
   const { deps, send } = await setup();
-  await currentJob(send);
+  const job = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'current', startDate: '2025-01-01' });
+  for (const payDate of ['2026-01-09', '2026-01-23', '2026-02-06', '2026-02-20', '2026-03-06']) {
+    await send('POST', '/v1/pay-stubs', { jobId: job.id, payDate, grossCents: $(2_000), federalCents: $(200), stateCents: $(80), netCents: $(1_720), state: 'XA' });
+  }
   const now = project(deps, 2026, TODAY);
   const next = project(deps, 2027, TODAY);
   const sh = ret(next, 'federal').lines.find((l) => l.key === 'safeHarbor')!;
-  assert.equal(sh.source, '2026 projection');
-  assert.equal(sh.cents, Math.min(Math.round(0.9 * ret(next, 'federal').taxCents), ret(now, 'federal').taxCents));
-  for (const a of ['2027 IRA limit: 2026 amounts used until published', '2027 Roth income limits: 2026 amounts used until published', '2027 401(k) limit: 2026 amounts used until published',
-    'Safe harbor uses the 2026 projected tax until its return is filed']) assert.ok(next.assumptions.includes(a), a);
+  const tax = ret(next, 'federal').taxCents;
+  assert.ok(tax > $(1_000));
+  assert.equal(sh.cents, Math.min(Math.round(0.9 * tax), tax - $(999.99), ret(now, 'federal').taxCents));
+  assert.ok(next.assumptions.includes('Safe harbor uses the 2026 projected tax until its return is filed'));
+  // this year's refundable education credit comes off the tax next year has to match
+  await send('PUT', '/v1/tax/inputs/2026', { tuitionCents: $(4_000), scholarshipsCents: 0 });
+  const credited = ret(project(deps, 2026, TODAY), 'federal');
+  const after = ret(project(deps, 2027, TODAY), 'federal').lines.find((l) => l.key === 'safeHarbor')!;
+  assert.deepEqual([line(credited, 'refundableCredits'), after.cents, after.source], [$(1_000), credited.taxCents - $(1_000), '2026 projection']);
   assert.ok(now.assumptions.includes('Other pre-tax deductions (health insurance, HSA) are not taken off wages'));
 });
 
@@ -544,7 +552,7 @@ test('an off-cycle stub just before a regular one is not the anchor, and its wit
 
 test('a pay stub withholding for two states: each return gets its own withholding, wages and future lines', async () => {
   const { deps, send } = await setup();
-  const job = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'current', startDate: '2025-01-01', endDate: '2026-03-31' });
+  const job = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'current', startDate: '2025-01-01', endDate: '2026-03-20' });
   const states = [{ state: 'XA', withheldCents: $(50), wagesCents: null }, { state: 'XB', withheldCents: $(30), wagesCents: $(1_000) }];
   for (const payDate of ['2026-01-09', '2026-01-23', '2026-02-06', '2026-02-20', '2026-03-06']) {
     await send('POST', '/v1/pay-stubs', { jobId: job.id, payDate, grossCents: $(2_000), federalCents: $(200), stateCents: $(80), netCents: $(1_720), states });
@@ -564,7 +572,7 @@ test('a pay stub withholding for two states: each return gets its own withholdin
 test('printed state wages are already net of the 401(k); only wages taken from the gross get it taken off', async () => {
   const { deps, send } = await setup();
   await send('PUT', '/v1/tax/inputs/2026', { k401Cents: $(1_200) });
-  const job = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'past', startDate: '2025-01-01', endDate: '2026-02-28' });
+  const job = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'past', startDate: '2025-01-01', endDate: '2026-02-20' });
   for (const payDate of ['2026-01-09', '2026-01-23', '2026-02-06', '2026-02-20']) {
     await send('POST', '/v1/pay-stubs', { jobId: job.id, payDate, grossCents: $(3_000), federalCents: $(300), stateCents: $(80), netCents: $(2_620),
       states: [{ state: 'XA', withheldCents: $(50) }, { state: 'XB', withheldCents: $(30), wagesCents: $(1_000) }] });
@@ -576,7 +584,7 @@ test('printed state wages are already net of the 401(k); only wages taken from t
 test('two nonresident state lines without wages both tax the whole pay, and the projection says no credit is counted', async () => {
   const { deps, send } = await setup();
   await send('PUT', '/v1/profile', { state: null });
-  const job = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'past', startDate: '2025-01-01', endDate: '2026-01-31' });
+  const job = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'past', startDate: '2025-01-01', endDate: '2026-01-09' });
   await send('POST', '/v1/pay-stubs', { jobId: job.id, payDate: '2026-01-09', grossCents: $(2_000), federalCents: $(200), stateCents: $(80), netCents: $(1_720),
     states: [{ state: 'XA', withheldCents: $(40) }, { state: 'XB', withheldCents: $(40) }] });
   const p = project(deps, 2026, TODAY);
@@ -604,7 +612,7 @@ test('each assumption says whether an entry would clear it; the plain list carri
   assert.deepEqual(p.assumptions, p.notes.map((n) => n.text));
   const needs = (text: string) => p.notes.find((n) => n.text === text)?.needsInput;
   assert.deepEqual([needs('No filing status in the profile: single assumed'), needs('No tuition entered: education credit not counted'),
-    needs('Pay stub state not recorded; counted as XA'), needs('Bank interest not included')], [true, true, true, false]);
+    needs('Pay stub state not recorded; counted as XA'), needs(`Bank interest: what the bank feed marks as interest through ${TODAY}`)], [true, true, true, false]);
 });
 
 test("a removed brokerage's sale this year stays in the projection; its holding is not offered for sale", async () => {
@@ -619,4 +627,76 @@ test("a removed brokerage's sale this year stays in the projection; its holding 
   assert.equal(line(ret(project(deps, 2026, TODAY), 'federal'), 'capitalGain'), $(1_000));
   const w = whatIf(deps, 2026, TODAY, { sell: [{ accountId: 'brk', securityId: 'sx', quantity: 1 }] });
   assert.equal(w.blocked, 'No current holding to sell');
+});
+
+test('a check pays a period ending before it: the last one is counted past the job\'s end, and a period the job ends in pays its days worked', async () => {
+  const { deps, send } = await setup();
+  // paid 5 days after each two-week period; the job ends 04-08, three days into the period 04-06 to 04-19
+  const job = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'current', startDate: '2025-01-01', endDate: '2026-04-08' });
+  for (const [periodEnd, payDate] of [['2026-02-08', '2026-02-13'], ['2026-02-22', '2026-02-27'], ['2026-03-08', '2026-03-13']]) {
+    await send('POST', '/v1/pay-stubs', { jobId: job.id, payDate, periodEnd, grossCents: $(1_400), federalCents: $(140), stateCents: 0, netCents: $(1_260), state: 'XA' });
+  }
+  const pay = futurePaychecks(getJob(deps.db, job.id, TODAY)!, getJob(deps.db, job.id, TODAY)!.stubs, 2026, TODAY, {
+    figures: federalFigures(2026).figures, scenario: null, stateOn: () => 'XA', stateTax: () => null, stateSupplementalRate: () => null,
+  });
+  const checks = [['2026-03-27', $(1_400), $(140)], ['2026-04-10', $(1_400), $(140)], ['2026-04-24', $(300), $(30)]];
+  assert.deepEqual(pay.map((c) => [c.date, c.grossCents, c.federalCents]), checks);
+  // marked past once it's over: the same last checks
+  deps.db.prepare("UPDATE jobs SET status = 'past' WHERE id = ?").run(job.id);
+  const over = getJob(deps.db, job.id, '2026-04-09')!;
+  assert.deepEqual(futurePaychecks(over, over.stubs, 2026, '2026-04-09', {
+    figures: federalFigures(2026).figures, scenario: null, stateOn: () => 'XA', stateTax: () => null, stateSupplementalRate: () => null,
+  }).map((c) => [c.date, c.grossCents, c.federalCents]), checks);
+  // a job with no stub yet is paid from its first day: 06-01 to 06-19 is 15 days of the first check and 4 of 14 of the second
+  const fresh = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER TWO', status: 'accepted', startDate: '2026-06-01', endDate: '2026-06-19', baseCents: $(36_400) });
+  const first = getJob(deps.db, fresh.id, TODAY)!;
+  assert.deepEqual(futurePaychecks(first, first.stubs, 2026, TODAY, {
+    figures: federalFigures(2026).figures, scenario: null, stateOn: () => 'XA', stateTax: () => null, stateSupplementalRate: () => null,
+  }).map((c) => [c.date, c.grossCents]), [['2026-06-15', $(1_400)], ['2026-06-29', $(400)]]);
+});
+
+test('bank interest and broker-marked qualified dividends are counted; a later job\'s bonus and a doubled stub are said plainly', async () => {
+  const { deps, db, send } = await setup();
+  const jobId = await currentJob(send);
+  seedAccount(db, { id: 'chk' });
+  seedTxn(db, { id: 'i1', accountId: 'chk', date: '2026-01-31', amountCents: $(40), plaidCategory: 'INCOME_INTEREST_EARNED' });
+  seedTxn(db, { id: 'i2', accountId: 'chk', date: '2026-02-28', amountCents: $(60), plaidCategory: 'INCOME_INTEREST_EARNED', pending: true });
+  seedTxn(db, { id: 'i3', accountId: 'chk', date: '2026-02-28', amountCents: $(70), plaidCategory: 'INCOME_WAGES' });
+  seedTxn(db, { id: 'i4', accountId: 'chk', date: '2026-02-28', amountCents: -$(5), plaidCategory: 'INCOME_INTEREST_EARNED' });
+  seedTxn(db, { id: 'i5', accountId: 'chk', date: '2026-02-28', amountCents: $(6), plaidCategory: 'INCOME_INTEREST_EARNED', removedAt: 'x' });
+  seedAccount(db, { id: 'hsa', subtype: 'hsa' });
+  seedAccount(db, { id: 'gone', hidden: true });
+  seedAccount(db, { id: 'card', type: 'credit' });
+  for (const accountId of ['hsa', 'gone', 'card']) seedTxn(db, { id: `i-${accountId}`, accountId, date: '2026-02-28', amountCents: $(7), plaidCategory: 'INCOME_INTEREST_EARNED' });
+  seedAccount(db, { id: 'brk', type: 'investment', subtype: 'brokerage' });
+  security(db, 'sx', 'SYNA');
+  payout(db, 'brk', 'sx', '2026-02-01', $(100));
+  db.prepare("INSERT INTO investment_transactions (id, account_id, security_id, date, type, subtype, quantity, amount_cents, updated_at) VALUES ('q1', 'brk', 'sx', '2026-02-02', 'cash', ?, 0, ?, 'x')")
+    .run(`qualified ${PAYOUT}`, -$(300));
+  await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER TWO', status: 'accepted', startDate: '2027-02-01', baseCents: $(52_000), bonusTargetPct: 10 });
+  const p = project(deps, 2026, TODAY);
+  const fed = ret(p, 'federal');
+  assert.deepEqual([line(fed, 'interest'), line(fed, 'ordinaryDividends'), line(fed, 'qualifiedDividends')], [$(40), $(400), $(300)]);
+  // XA taxes the interest too: 26,000 + 40 + 400
+  assert.equal(line(ret(p, 'XA'), 'stateIncome'), $(26_440));
+  assert.ok(!p.assumptions.includes('Bonuses not paid yet this year are not projected'));
+  // next year repeats this year's
+  assert.equal(line(ret(project(deps, 2027, TODAY), 'federal'), 'interest'), $(40));
+  assert.ok(!p.assumptions.some((a) => a.includes('saved twice')));
+  // the latest stub's year-to-date is under what the stubs add up to
+  await send('POST', '/v1/pay-stubs', { jobId, payDate: '2026-03-13', grossCents: $(2_000), federalCents: $(200), stateCents: $(80), netCents: $(1_720), state: 'XA', ytdGrossCents: $(10_000) });
+  const twice = project(deps, 2026, TODAY).notes.find((n) => n.text.includes('saved twice'));
+  assert.deepEqual(twice, { text: "SYNTHETIC EMPLOYER: its pay stubs add up to more than the latest stub's year-to-date; one may be saved twice", needsInput: true });
+});
+
+test('a further state line never taxes more than the check\'s wages', async () => {
+  const { deps, send } = await setup();
+  await send('PUT', '/v1/tax/inputs/2026', { k401Cents: $(4_000) });
+  const job = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'past', startDate: '2025-01-01', endDate: '2026-02-20' });
+  for (const payDate of ['2026-01-09', '2026-01-23', '2026-02-06', '2026-02-20']) {
+    await send('POST', '/v1/pay-stubs', { jobId: job.id, payDate, grossCents: $(3_000), federalCents: $(300), stateCents: $(80), netCents: $(2_620),
+      states: [{ state: 'XA', withheldCents: $(50) }, { state: 'XB', withheldCents: $(30), wagesCents: $(3_000) }] });
+  }
+  // 12,000 less the 4,000 401(k): XB's printed 3,000 a check is capped at the 2,000 left
+  assert.equal(line(ret(project(deps, 2026, TODAY), 'XB'), 'stateIncome'), $(8_000));
 });

@@ -11,6 +11,8 @@ export type Paycheck = {
   date: string; grossCents: number; federalCents: number; states: PayLine[]; estimated: true;
   /** what was assumed to get this check (same text on every check it applies to); needsInput: an entry the owner is missing */
   assumption: string; needsInput: boolean;
+  /** a bonus, relocation or vest, not a regular check: a W-4 change never reaches it */
+  oneOff?: true;
 };
 export type PayContext = {
   figures: FederalFigures;
@@ -46,12 +48,13 @@ function w4Tax(job: JobDetail, annualCents: number, periods: number, f: FederalF
 
 /**
  * A job's paychecks in `year` not on a stub yet: every pay period after its latest stub (or from its start date when it has none)
- * through its end date, at the latest stub's gross (else the recorded yearly, monthly or hourly pay) and the last 3 stubs' withholding
+ * through its end date (a check pays the period ending as long before it as the latest stub's did; the period the job ends in pays its days worked), at the latest stub's gross (else the recorded yearly, monthly or hourly pay) and the last 3 stubs' withholding
  * rates (else a percentage-method estimate). A job starting after today is also paid its relocation and signing bonus on its start date;
  * the scenario's job its bonus in December; every job its RSU vests. Those are withheld at the supplemental rates.
  */
 export function futurePaychecks(job: JobDetail, stubs: PayStub[], year: number, today: string, ctx: PayContext): Paycheck[] {
-  if (job.status === 'declined' || job.status === 'past') return [];
+  // a job that's over still owes the checks for its last periods worked
+  if (job.status === 'declined' || (job.status === 'past' && !(job.endDate && stubs.length))) return [];
   const start = `${year}-01-01`;
   const end = job.endDate && job.endDate < `${year}-12-31` ? job.endDate : `${year}-12-31`;
   const name = job.employer;
@@ -91,7 +94,7 @@ export function futurePaychecks(job: JobDetail, stubs: PayStub[], year: number, 
     states: linesOn(date).map((l) => ({ state: l.state, withheldCents: Math.round(grossCents * rate(l.state)), wagesCents: l.wages === null ? null : Math.round(grossCents * l.wages) })),
   });
 
-  const notes = [`${name}: future paychecks ${last ? 'at the median gross of the last 3 stubs' : 'from the recorded pay'}, every ${monthly ? 'month' : semi ? 'half month' : `${gap} days`}${gaps.length ? '' : ' (assumed)'} through ${end}`];
+  const notes = [`${name}: future paychecks ${last ? 'at the median gross of the last 3 stubs' : 'from the recorded pay'}, every ${monthly ? 'month' : semi ? 'half month' : `${gap} days`}${gaps.length ? '' : ' (assumed)'} for work through ${end}`];
   if (!recent.length) notes.push(`Estimated withholding: ${job.w4 ? 'from its W-4' : 'a standard W-4'} by the IRS percentage method${ctx.deferralShare ? ', after pre-tax 401(k)' : ''}`);
   else notes.push(`${name}: withholding at the last 3 stubs' rates (at their 401(k) contributions)`);
   const out: Paycheck[] = [];
@@ -105,13 +108,21 @@ export function futurePaychecks(job: JobDetail, stubs: PayStub[], year: number, 
       const days2 = semi!.toSorted((a, b) => a - b).map((d) => Math.min(d, eom));
       return `${month.toISOString().slice(0, 8)}${String(days2[(k - 1) % 2]!).padStart(2, '0')}`;
     };
+    const paid = onCycle.at(-1);
+    const lag = paid?.periodEnd ? days(paid.periodEnd, paid.payDate) : 0;
+    const jobEnd = job.endDate ?? '9999-12-31';
+    let prev = anchor;
     for (let k = 1; ; k++) {
       const date = monthly ? addInterval(anchor, 'monthly', k)! : semi ? twice(k) : addDays(anchor, gap * k);
       if (semi && date <= anchor) continue;
-      if (date > end || k > 1000) break;
+      // a job with no stub yet is first paid from its start date
+      const from = !paid && prev === anchor ? anchor : addDays(prev, 1 - lag), to = addDays(date, -lag);
+      prev = date;
+      if (date > `${year}-12-31` || from > jobEnd || k > 1000) break;
       if (date < start) continue;
+      const worked = Math.min(1, (days(from, jobEnd) + 1) / (days(from, to) + 1));
       for (const { state: code } of linesOn(date)) if (!recent.length && code && ctx.stateTax(code, annual) === null) notes.push(`No ${code} figures: state withholding not estimated`);
-      out.push(check(date, gross, fedRate, stateRate, ''));
+      out.push(check(date, Math.round(gross * worked), fedRate, stateRate, ''));
     }
   } else if (!last) {
     out.push(check(end, 0, 0, () => 0, `${name}: no pay recorded, so no paychecks counted`, true));
@@ -121,8 +132,8 @@ export function futurePaychecks(job: JobDetail, stubs: PayStub[], year: number, 
 
   const supplemental = (date: string, cents: number | null, what: string) => {
     if (!cents || date <= today || date < start || date > end) return;
-    out.push(check(date, cents, ctx.figures.supplementalRate, (code) => (code ? ctx.stateSupplementalRate(code) ?? stateRate(code) : 0),
-      `${name}: ${what}, withheld at the supplemental rate`));
+    out.push({ ...check(date, cents, ctx.figures.supplementalRate, (code) => (code ? ctx.stateSupplementalRate(code) ?? stateRate(code) : 0),
+      `${name}: ${what}, withheld at the supplemental rate`), oneOff: true });
   };
   if (job.startDate) {
     const s = ctx.scenario?.relocationCents ?? null;

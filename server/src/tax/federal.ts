@@ -19,7 +19,7 @@ export type FederalInput = {
   /** Where each input came from, shown on its line; `figures` names the tax figures used. */
   sources?: Partial<Record<keyof FederalInput | 'figures', string>>;
   /** What was assumed to get an input, shown on its line (wages, dividends, withholding). */
-  assumptions?: Partial<Record<'wagesCents' | 'ordinaryDividendsCents' | 'withheldCents', string>>;
+  assumptions?: Partial<Record<'wagesCents' | 'ordinaryDividendsCents' | 'withheldCents' | 'priorYearTaxCents', string>>;
 };
 
 const DEFAULT_SOURCES: Record<Exclude<keyof FederalInput, 'sources' | 'assumptions'> | 'figures', string> = {
@@ -30,9 +30,9 @@ const DEFAULT_SOURCES: Record<Exclude<keyof FederalInput, 'sources' | 'assumptio
   priorYearTaxCents: 'prior-year return', priorYearAgiCents: 'prior-year return', figures: 'IRS published figures',
 };
 
-// Statutory, not indexed: 110% safe harbor above $150,000 prior AGI; NIIT and additional Medicare tax start at $200,000 ($250,000 joint,
+// Statutory, not indexed: 110% safe harbor above $150,000 prior AGI, no penalty when under $1,000 is owed; NIIT and additional Medicare tax start at $200,000 ($250,000 joint,
 // $125,000 separate).
-const HIGH_PRIOR_AGI = 15_000_000;
+const HIGH_PRIOR_AGI = 15_000_000, UNDERPAYMENT_FLOOR = 100_000;
 const NIIT_FLOOR = { single: 20_000_000, married_joint: 25_000_000, married_separate: 12_500_000, head_of_household: 20_000_000 };
 // The IRS tax table (taxable income under $100,000) taxes the middle of each $50 row; the formula can differ by a few dollars.
 const TAX_TABLE_TOP = 10_000_000;
@@ -156,14 +156,20 @@ export function computeFederal(input: FederalInput, f: FederalFigures): ReturnRe
   const balanceCents = input.withheldCents + refundable - taxCents;
   add('balance', balanceCents >= 0 ? 'Refund' : 'Amount owed', balanceCents, 'calculated');
 
-  // Underpayment safe harbor (Form 2210): the smaller of 90% of this year's tax after refundable credits and 100%/110% of last year's.
-  const ninety = Math.round(0.9 * Math.max(0, taxCents - refundable));
+  // Underpayment safe harbor (Form 2210): the smaller of 90% of this year's tax after refundable credits and 100%/110% of last year's;
+  // owing under $1,000 is never penalized.
+  const net = Math.max(0, taxCents - refundable);
+  const ninety = Math.round(0.9 * net), small = Math.max(0, net - UNDERPAYMENT_FLOOR + 1);
   const prior = input.priorYearTaxCents === null ? null
     : Math.round(input.priorYearTaxCents * (input.priorYearAgiCents === null || input.priorYearAgiCents > HIGH_PRIOR_AGI ? 1.1 : 1));
-  const safeHarborCents = prior === null ? ninety : Math.min(ninety, prior);
-  add('safeHarbor', 'Pay at least this to avoid a penalty', safeHarborCents, prior === null ? 'calculated' : src.priorYearTaxCents,
-    prior === null ? 'No prior-year tax entered: safe harbor is 90% of this year\'s tax'
-      : input.priorYearAgiCents === null && 'Prior-year AGI unknown: 110% of prior-year tax used');
+  const safeHarborCents = Math.min(ninety, small, prior ?? Infinity);
+  if (prior !== null && prior < Math.min(ninety, small)) {
+    add('safeHarbor', 'Pay at least this to avoid a penalty', safeHarborCents, src.priorYearTaxCents,
+      input.priorYearAgiCents === null && 'Prior-year AGI unknown: 110% of prior-year tax used', input.assumptions?.priorYearTaxCents ?? false);
+  } else {
+    add('safeHarbor', 'Pay at least this to avoid a penalty', safeHarborCents, 'calculated', small <= ninety ? 'Owing under $1,000 is never penalized'
+      : prior === null ? 'No prior-year tax entered: safe harbor is 90% of this year\'s tax' : '90% of this year\'s tax');
+  }
 
   return { jurisdiction: 'federal', supported: true, lines, taxCents, withheldCents: input.withheldCents, balanceCents, safeHarborCents, unusedCarryover };
 }

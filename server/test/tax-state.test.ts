@@ -35,6 +35,8 @@ test('flat full-year resident', () => {
   assert.equal(r.taxCents, $(2_200));
   assert.equal(r.balanceCents, $(300));
   assert.equal(line(r, 'tax')?.source, 'synthetic XA');
+  // the rate is shown in full, not rounded to a tenth
+  assert.equal(line(computeState(input({ incomeByPeriod: [inc(60_000, '2026-06-15')] }), { ...XA, rate: 0.04375 }), 'tax')?.label, 'Tax at 4.375%');
   // claimable: 60,000 − 1,000 = 59,000 × 4% = 2,360
   assert.equal(computeState(input({ incomeByPeriod: [inc(60_000, '2026-06-15')], claimable: true }), XA).taxCents, $(2_360));
 });
@@ -130,4 +132,12 @@ test('an extra pay line with no state is never income another state also taxed',
   const extra = { ...inc(10_000, '2026-06-15'), extra: true as const };
   const r = computeState(input({ incomeByPeriod: [inc(60_000, '2026-06-15'), extra], otherStateTaxCents: $(500) }), XA);
   assert.equal(line(r, 'otherStateCredit'), undefined);
+});
+
+test('progressive: someone claimable as a dependent gets no exemption credit', () => {
+  // 30,000 − 5,000 = 25,000: 400 + 250 = 650, less the 100 credit unless claimable
+  const one = (claimable: boolean) => computeState(input({ code: 'XB', incomeByPeriod: [inc(30_000, '2026-06-15')], claimable }), XB);
+  assert.deepEqual([one(false).taxCents, one(true).taxCents], [$(550), $(650)]);
+  assert.match(line(one(true), 'standardDeduction')!.assumption!, /no exemption credit/);
+  assert.deepEqual([line(one(false), 'fullYearTax')!.label, line(one(true), 'fullYearTax')!.label], ['Tax on total income, less exemption credit', 'Tax on total income']);
 });

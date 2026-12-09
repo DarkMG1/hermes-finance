@@ -9,12 +9,12 @@ import type { Lot, Sale } from './lots.ts';
 import type { Advice, TaxProjection, WhatIf } from './types.ts';
 
 /** What `advise` needs from `assemble`: the projection without any what-if, the year's inputs and merged scenario (future years only), the
- *  year's move, how many projected paychecks remain, and `delta`, what a what-if saves in tax (the drop in the returns' liability, so a
+ *  year's move, how many regular projected paychecks remain and the smallest one's gross, and `delta`, what a what-if saves in tax (the drop in the returns' liability, so a
  *  withholding change never counts) with its sales (null when blocked; never computes advice). `harvest: false` skips the sale what-ifs. */
 export type AdviceCtx = {
   db: Db; year: number; projection: TaxProjection; fed: FederalFigures; safeHarborCents: number; claimable: boolean;
   filingStatus: FederalInput['filingStatus']; birthYear: number | null;
-  inputs: TaxInputs; scenario: TaxScenario | null; move: { date: string; to: string } | null; lots: Lot[]; remainingPaychecks: number;
+  inputs: TaxInputs; scenario: TaxScenario | null; move: { date: string; to: string } | null; lots: Lot[]; remainingPaychecks: number; smallestPaycheckCents: number;
   stateModel: (code: string) => StateModel | null; delta: (change: WhatIf) => { savedCents: number; sales: Sale[] } | null; harvest: boolean;
 };
 
@@ -142,10 +142,12 @@ export function advise(c: AdviceCtx, today: string): { waysToSave: Advice[]; hea
   const returns = p.returns.filter((r) => r.supported);
   const name = (r: { jurisdiction: string }) => (r.jurisdiction === 'federal' ? 'federal' : r.jurisdiction);
   // the underpayment-penalty test: a lot owed AND withholding short of the safe harbor (a state's: 90% of its tax); a refund never triggers it
-  const due = [`${year}-04-15`, `${year}-06-15`, `${year}-09-15`, `${year + 1}-01-15`].find((d) => d >= today && d <= addDays(today, 30));
+  const dates = [`${year}-04-15`, `${year}-06-15`, `${year}-09-15`, `${year + 1}-01-15`].filter((d) => d >= today);
+  const underpaid = (r: (typeof returns)[number]) => r.balanceCents <= -ESTIMATED_THRESHOLD
+    && r.withheldCents < (r.jurisdiction === 'federal' ? c.safeHarborCents : Math.round(0.9 * r.taxCents));
+  const due = dates.find((d) => d <= addDays(today, 30));
   for (const r of due ? returns : []) {
-    const harbor = r.jurisdiction === 'federal' ? c.safeHarborCents : Math.round(0.9 * r.taxCents);
-    if (r.balanceCents > -ESTIMATED_THRESHOLD || r.withheldCents >= harbor) continue;
+    if (!underpaid(r)) continue;
     alerts.push(item({
       kind: 'estimated_payment', title: `Estimated ${name(r)} tax payment due soon`, dueDate: due!,
       detail: `A quarterly estimated ${name(r)} payment is due ${due}. Withholding so far may not cover ${year}'s ${name(r)} tax; paying by then avoids a penalty.`,
@@ -158,10 +160,13 @@ export function advise(c: AdviceCtx, today: string): { waysToSave: Advice[]; hea
     if (r.balanceCents >= -WITHHOLDING_THRESHOLD) continue;
     const short = -r.balanceCents;
     const form = r.jurisdiction === 'federal' ? 'W-4' : `${r.jurisdiction} withholding certificate`;
-    const per = c.remainingPaychecks ? Math.ceil(short / c.remainingPaychecks / 100) : null;
+    // one check left is too late for a new form, and withholding can't take most of a check
+    const n = c.remainingPaychecks, per = n ? Math.ceil(short / n / 100) : 0;
+    const fix = n >= 2 && per * 200 <= c.smallestPaycheckCents ? `Withholding about $${per} more from each of the ${n} remaining paychecks would cover it. Change it on your ${form}.`
+      : `The paychecks left can't cover it by withholding: ${dates[0] && underpaid(r) ? `an estimated payment by ${dates[0]} avoids a penalty` : 'plan to pay it with the return'}.`;
     alerts.push(item({
       kind: 'withholding_short', title: `${r.jurisdiction === 'federal' ? 'Federal' : r.jurisdiction} withholding is short by ${usd(short)}`,
-      detail: `You're projected to owe ${usd(short)} on the ${year} ${name(r)} return.${per === null ? '' : ` Withholding about $${per} more from each of the ${c.remainingPaychecks} remaining paychecks would cover it.`} Change it on your ${form}.`,
+      detail: `You're projected to owe ${usd(short)} on the ${year} ${name(r)} return. ${fix}`,
       askPrompt: `How should I change my ${name(r)} withholding for ${year}?`,
     }));
   }
