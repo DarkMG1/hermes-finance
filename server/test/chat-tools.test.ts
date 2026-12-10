@@ -7,7 +7,6 @@ import { RESULT_MAX, TOOLS, runTool, type ToolContext } from '../src/chat/tools.
 import { toolLabel } from '../src/chat/labels.ts';
 import { getExpenses, getSpending } from '../src/cashflow.ts';
 import { getNetWorth, localDay } from '../src/networth.ts';
-import { addDays } from '../src/days.ts';
 import { getInvestments } from '../src/investments.ts';
 import { getRecurring } from '../src/recurring.ts';
 import { listAccounts, listTransactions } from '../src/ledger.ts';
@@ -405,48 +404,6 @@ test('document tools refuse while the profile is locked', () => {
     const r = runTool(deps, name, input);
     assert.deepEqual([r.isError, /financial profile is locked/.test(r.content), r.images], [true, true, undefined]);
   }
-});
-
-test('net_worth flags a possible debt: loan payments in two months that land on no linked loan account', () => {
-  const { deps, db } = setup();
-  const today = localDay(deps.now()), last = addDays(today, -35);
-  const flagged = (q: object = {}) => (call(deps, 'net_worth', { range: '1m', ...q }) as { possibleUntrackedDebt?: boolean }).possibleUntrackedDebt;
-  const pay = (id: string, date: string, extra: object = { plaidCategory: 'LOAN_PAYMENTS_OTHER_PAYMENT' }) => seedTxn(db, { id, accountId: 'a1', date, amountCents: -5000, ...extra });
-  assert.equal(flagged(), undefined);
-  pay('one', today);
-  pay('old', '2025-06-01');
-  pay('card', last, { plaidCategory: 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT' });
-  pay('pending', last, { plaidCategory: 'LOAN_PAYMENTS_OTHER_PAYMENT', pending: true });
-  assert.equal(flagged(), undefined, 'one month of payments, an old one, a card payment and a pending one are not enough');
-  // a card payment the bank calls a loan payment: the card received it
-  seedAccount(db, { id: 'cc', type: 'credit' });
-  seedTxn(db, { id: 'paid', accountId: 'a1', date: last, amountCents: -7000, plaidCategory: 'LOAN_PAYMENTS_OTHER_PAYMENT' });
-  seedTxn(db, { id: 'got', accountId: 'cc', date: addDays(last, 2), amountCents: 7000 });
-  seedCategory(db, { id: 'c-move', name: 'Transfers', isTransfer: true });
-  pay('moved', last, { plaidCategory: 'LOAN_PAYMENTS_OTHER_PAYMENT', categoryId: 'c-move' });
-  pay('food', last, { plaidCategory: 'LOAN_PAYMENTS_OTHER_PAYMENT', categoryId: 'c-food' });
-  assert.equal(flagged(), undefined, 'a payment a card received, a transfer and a row the owner filed elsewhere are not loan payments');
-  // the owner's own loan category counts where the bank gave none
-  seedCategory(db, { id: 'c-loan', name: 'Loan Payment' });
-  pay('mine', last, { categoryId: 'c-loan' });
-  assert.equal(flagged(), true);
-  assert.equal(flagged({ type: 'depository' }), undefined, 'not on one kind of account');
-  assert.equal(flagged({ accountIds: ['a1'] }), undefined, 'not on chosen accounts');
-  // a visible linked loan the payments land on is already in net worth; a hidden one is not; another loan's payments still flag
-  seedAccount(db, { id: 'ln', type: 'loan', subtype: 'student', hidden: true });
-  seedTxn(db, { id: 'ln1', accountId: 'ln', date: today, amountCents: 5000 });
-  seedTxn(db, { id: 'refund', accountId: 'cc', date: today, amountCents: 5000, plaidCategory: 'GENERAL_MERCHANDISE_OTHER' });
-  assert.equal(flagged(), true, 'a hidden loan account is left out of net worth, and a card refund of the same amount is not the payment');
-  db.prepare("UPDATE accounts SET hidden = 0 WHERE id = 'ln'").run();
-  assert.equal(flagged(), undefined, 'this month\'s payment landed on the linked loan');
-  db.prepare("UPDATE accounts SET hidden = 1 WHERE id = 'a1'").run();
-  seedAccount(db, { id: 'a2', subtype: 'checking' });
-  assert.equal(flagged(), undefined);
-  db.prepare("UPDATE transactions SET account_id = 'a2' WHERE id = 'mine'").run();
-  seedTxn(db, { id: 'car', accountId: 'a1', date: today, amountCents: -9000, plaidCategory: 'LOAN_PAYMENTS_CAR_PAYMENT' });
-  assert.equal(flagged(), undefined, 'payments from a hidden account are not counted');
-  db.prepare("UPDATE transactions SET account_id = 'a2' WHERE id = 'car'").run();
-  assert.equal(flagged(), true, 'a second loan with no account');
 });
 
 test('tax_what_if and tax_lots take a ticker for a security held in the account; an id wins and two matches are refused', () => {

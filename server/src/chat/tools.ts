@@ -8,7 +8,7 @@ import { getRecurring } from '../recurring.ts';
 import { getPerson, listPeople } from '../people.ts';
 import { openItems, receiptIds, settlePerson } from '../ious.ts';
 import { getNetWorth } from '../networth.ts';
-import { addDays, localDay } from '../days.ts';
+import { localDay } from '../days.ts';
 import { getHoldingHistory, getInvestments } from '../investments.ts';
 import { getJob, getProfile, listJobs, payStubs, taxYears } from '../profile.ts';
 import { openYears, project, whatIf } from '../tax/projection.ts';
@@ -48,15 +48,6 @@ const entry = <T extends z.ZodType>(name: string, description: string, schema: T
   input_schema = jsonSchema(schema)): [string, Entry] =>
   [name, { def: { name, description, input_schema }, schema, run: run as Entry['run'] }];
 
-/** Loan payments in two or more of the last three months that land on no visible linked loan account: a debt net worth may not see. A payment is a
- *  posted money-out row the bank calls a loan payment or the owner filed under a loan category; not a transfer, and not one a card received.
- *  shortcut: a linked loan account that reports no balance still takes its payments off this list; upgrade if such an account turns up. */
-const untrackedDebt = (db: Deps['db'], today: string) => (db.prepare(`SELECT count(DISTINCT substr(t.date, 1, 7)) FROM transactions t
-  JOIN accounts a ON a.id = t.account_id LEFT JOIN categories k ON k.id = t.category_id
-  WHERE t.removed_at IS NULL AND t.pending = 0 AND t.amount_cents < 0 AND t.date BETWEEN ? AND ? AND a.type = 'depository' AND a.hidden = 0 AND coalesce(k.is_transfer, 0) = 0
-    AND (k.name LIKE '%loan%' OR (k.id IS NULL AND t.plaid_category GLOB 'LOAN_PAYMENTS*' AND t.plaid_category <> 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT'))
-    AND NOT EXISTS (SELECT 1 FROM transactions o JOIN accounts b ON b.id = o.account_id WHERE b.hidden = 0 AND o.removed_at IS NULL AND o.pending = 0
-      AND (b.type = 'loan' OR (b.type = 'credit' AND (o.plaid_category IS NULL OR o.plaid_category GLOB 'LOAN_PAYMENTS*'))) AND o.amount_cents = -t.amount_cents AND o.date BETWEEN date(t.date, '-3 days') AND date(t.date, '+7 days'))`).pluck().get(addDays(today, -90), today) as number) >= 2;
 /** A security named by id or by ticker: its ids. heldIn: only that account's holdings with shares (a sale); otherwise any security with the ticker. */
 const securityIds = (db: Deps['db'], security: string, heldIn?: string): string[] => (db.prepare('SELECT 1 FROM securities WHERE id = ?').get(security) ? [security]
   : heldIn === undefined ? db.prepare('SELECT id FROM securities WHERE upper(ticker) = upper(?)').pluck().all(security) as string[]
@@ -96,9 +87,9 @@ const MONEY: [string, Entry][] = [
         .map((p) => ({ personId: p.id, name: p.name, items: openItems(settlePerson(d.db, p.id), receipts) }))
         .filter((p) => p.items.length);
     }),
-  entry('net_worth', 'Daily net worth history over a range with the current value and the change, hidden accounts left out; give accountIds (from accounts) and/or type for those accounts\' daily balance alone, e.g. to find which account moved. possibleUntrackedDebt (whole net worth only): loan payments keep going out that land on no linked loan account, so a debt may be missing from net worth; say so when you state net worth.',
+  entry('net_worth', 'Daily net worth history over a range with the current value and the change, hidden accounts left out; give accountIds (from accounts) and/or type for those accounts\' daily balance alone, e.g. to find which account moved.',
     NetWorthQuery.extend({ accountIds: z.array(z.string().min(1)).min(1).max(50).optional(), type: z.enum(['depository', 'credit', 'loan', 'investment', 'other']).optional() }).strict(),
-    (d, { range, ...filter }, today) => ({ ...getNetWorth(d.db, range, today, filter), ...(!filter.accountIds && !filter.type && untrackedDebt(d.db, today) ? { possibleUntrackedDebt: true } : {}) })),
+    (d, { range, ...filter }, today) => getNetWorth(d.db, range, today, filter)),
   entry('investments', 'Investment holdings with value, cost basis and gain; give holding (a holding key) for that holding\'s value history over range (default 1y). Trades, dividends and contributions are in investment_activity, not in transactions.',
     z.object({ holding: z.string().min(1).optional(), range: Range.optional() }).strict(),
     (d, q, today) => (q.holding ? getHoldingHistory(d.db, q.holding, q.range ?? '1y', today) : getInvestments(d.db))),

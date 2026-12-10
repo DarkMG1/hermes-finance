@@ -548,6 +548,19 @@ test('inTransit builds fast on a large ledger', () => {
       (CASE WHEN i % 20 < 2 THEN 1 ELSE -1 END) * (1000 + i % 300), 'SYNTHETIC', 0,
       CASE WHEN i % 20 = 0 THEN 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT' WHEN i % 4 = 2 THEN 'TRANSFER_OUT_ACCOUNT_TRANSFER' ELSE 'FOOD_AND_DRINK_GROCERIES' END,
       'seed', 'seed' FROM n`).run();
+  // 1000 equal deposits against 2857 equal debits, in an account with 50 securities held on 1000 days
+  seedAccount(db, { id: 'inv', type: 'investment', balanceCents: 0 });
+  snap(db, 'inv', '2026-12-01', 0);
+  db.prepare("INSERT INTO holding_syncs VALUES ('inv', '2026-12-01')").run();
+  db.prepare(`WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 49)
+    INSERT INTO securities (id, name, ticker, type, is_cash, updated_at) SELECT 's' || i, 'Synthetic Fund', NULL, 'etf', 0, 's' FROM n`).run();
+  db.prepare(`WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 49999)
+    INSERT INTO holding_snapshots SELECT 'inv', 's' || (i % 50), date('2026-12-01', (i / 50) || ' days'), 1, 100 FROM n`).run();
+  db.prepare(`WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 999)
+    INSERT INTO investment_transactions SELECT 'dep' || i, 'inv', NULL, date('2025-01-01', (i / 2) || ' days'), 'transfer', 'transfer', 0, -777, NULL, 's', NULL, NULL FROM n`).run();
+  db.prepare(`WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 2856)
+    INSERT INTO transactions (id, account_id, source, date, amount_cents, bank_description, pending, plaid_category, created_at, updated_at)
+    SELECT 'eq' || i, 'chk', 'manual', date('2025-01-01', (i / 6) || ' days'), -777, 'SYNTHETIC', 0, 'TRANSFER_OUT_ACCOUNT_TRANSFER', 'seed', 'seed' FROM n`).run();
   const start = performance.now();
   inTransit(db, '2026-12-31')('2026-03-10');
   const ms = performance.now() - start;
@@ -678,4 +691,223 @@ test('a chain of payments each one debit late pairs every row', () => {
   for (const [i, day] of ['2026-03-10', '2026-03-14', '2026-03-20'].entries()) seedTxn(db, { id: `d${i + 1}`, accountId: 'chk', date: day, amountCents: -700, ...PAYMENT });
   const days = Array.from({ length: 18 }, (_, i) => addDays('2026-03-03', i));
   assert.deepEqual(days.map(transit(db)), [0, ...Array<number>(16).fill(700), 0]);
+});
+
+/** A linked checking account and an investment account whose first holdings sync holds 2000 in cash, both first snapshotted on `first`. */
+function invested(first: string) {
+  const { db } = paidBefore(null);
+  seedAccount(db, { id: 'inv', type: 'investment', balanceCents: 2000 });
+  seedCategory(db, XFER);
+  db.prepare("INSERT INTO securities (id, name, ticker, type, is_cash, updated_at) VALUES ('cash', 'Synthetic Dollar', NULL, 'cash', 1, 's')").run();
+  db.prepare("INSERT INTO holding_syncs VALUES ('inv', ?)").run(first);
+  db.prepare("INSERT INTO holding_snapshots VALUES ('inv', 'cash', ?, 2000, 2000)").run(first);
+  snap(db, 'chk', first, 3000);
+  snap(db, 'inv', first, 2000);
+  return db;
+}
+const deposit = (db: Db, id: string, date: string, cents: number, o: { kind?: string; source?: string | null; security?: string; account?: string; quantity?: number } = {}) =>
+  db.prepare("INSERT INTO investment_transactions VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 's', ?, NULL)")
+    .run(id, o.account ?? 'inv', o.security ?? null, date, ...(o.kind ?? 'transfer/transfer').split('/'), o.quantity ?? 0, cents, o.source ?? null);
+const out = (db: Db, id: string, date: string, cents: number) => seedTxn(db, { id, accountId: 'chk', date, amountCents: -cents, categoryId: 'c-xfer' });
+const MARCH = Array.from({ length: 11 }, (_, i) => addDays('2026-03-04', i));
+
+test('a transfer to an investment account stays level until the broker dates its deposit, while that account is rebuilt', () => {
+  const db = invested('2026-03-15');
+  out(db, 'out', '2026-03-05', 2000);
+  deposit(db, 'in', '2026-03-08', -2000);
+  assert.deepEqual(MARCH.map(transit(db)), [0, -2000, -2000, -2000, ...Array<number>(7).fill(0)]);
+  assert.deepEqual(flat(db, '2026-03-16'), [5000]);
+  // a pair with a deposit is not a card payment: a later labelled debit with no card row is still not held
+  seedTxn(db, { id: 'late', accountId: 'chk', date: '2026-03-10', amountCents: -300, ...PAYMENT });
+  assert.equal(transit(db)('2026-03-10'), 0);
+});
+
+test('a deposit pairs by cash type, on a debit up to 7 days before it, and never the same day, after it, or from a broker report', () => {
+  for (const [kind, source, gap, cents] of [
+    ['cash/deposit', null, 7, -2000], ['cash/contribution', null, 1, -2000], ['transfer/transfer', null, 0, 0], ['transfer/transfer', null, 8, 0],
+    ['transfer/transfer', null, -1, 0], ['cash/dividend', null, 2, 0], ['cash/interest', null, 2, 0], ['transfer/transfer', 'broker', 2, 0],
+  ] as const) {
+    const db = invested('2026-03-20');
+    out(db, 'out', addDays('2026-03-12', -gap), 2000);
+    deposit(db, 'in', '2026-03-12', -2000, { kind, source });
+    assert.equal(transit(db)(addDays('2026-03-12', -Math.max(gap, 1))), cents, `${kind} ${source} ${gap}`);
+    assert.equal(transit(db)('2026-03-12'), 0);
+  }
+});
+
+test('after the investment account\'s first snapshot, or its first holdings sync, a deposit adds no correction', () => {
+  const db = invested('2026-03-01');
+  out(db, 'out', '2026-03-05', 2000);
+  deposit(db, 'in', '2026-03-08', -2000);
+  db.prepare("UPDATE holding_syncs SET date = '2026-03-20'").run();
+  db.prepare("UPDATE holding_snapshots SET date = '2026-03-20'").run();
+  assert.deepEqual(MARCH.map(transit(db)), Array<number>(11).fill(0));
+  const late = invested('2026-03-15');
+  out(late, 'out', '2026-03-05', 2000);
+  deposit(late, 'in', '2026-03-08', -2000);
+  late.prepare("UPDATE holding_syncs SET date = '2026-03-06'").run();
+  late.prepare("UPDATE holding_snapshots SET date = '2026-03-06'").run();
+  assert.deepEqual(MARCH.map(transit(late)), Array<number>(11).fill(0));
+});
+
+test('a card payment keeps its debit whatever a deposit\'s date; a deposit pairs only with a debit no card payment took', () => {
+  for (const [paid, deposited, second, expected] of [
+    ['2026-03-06', '2026-03-07', null, [0, -500, 0, 0, 0]], ['2026-03-07', '2026-03-06', null, [0, -500, -500, 0, 0]],
+    ['2026-03-07', '2026-03-08', '2026-03-06', [0, -500, -1000, -500, 0]],
+  ] as const) {
+    const db = invested('2026-03-15');
+    seedAccount(db, { id: 'card2', type: 'credit', balanceCents: 0 });
+    snap(db, 'card2', '2026-03-15', 0);
+    out(db, 'out', '2026-03-05', 500);
+    if (second) out(db, 'out2', second, 500);
+    seedTxn(db, { id: 'pay', accountId: 'card2', date: paid, amountCents: 500, ...PAYMENT });
+    deposit(db, 'in', deposited, -500);
+    assert.deepEqual(MARCH.slice(0, 5).map(transit(db)), expected, paid);
+  }
+});
+
+test('a deposit with no checking source of its own leaves a card payment\'s debit alone', () => {
+  const db = invested('2026-03-20');
+  seedAccount(db, { id: 'card2', type: 'credit', balanceCents: 0 });
+  snap(db, 'card2', '2026-03-20', 0);
+  out(db, 'out', '2026-03-05', 500);
+  seedTxn(db, { id: 'pay', accountId: 'card2', date: '2026-03-07', amountCents: 500, ...PAYMENT });
+  const alone = MARCH.map(transit(db));
+  assert.deepEqual(alone.slice(0, 4), [0, -500, -500, 0]);
+  deposit(db, 'in', '2026-03-05', -500);
+  assert.deepEqual(MARCH.map(transit(db)), alone);
+  assert.deepEqual(getNetWorth(db, 'all', '2026-03-21').points.filter((p) => MARCH.includes(p.date)).map((p) => p.netWorthCents), [4500, ...Array<number>(10).fill(5000)]);
+});
+
+test('money landing on other accounts takes out as many transfers as can each have one, and the lower id of two equally close', () => {
+  const { db } = paidBefore();
+  seedAccount(db, { id: 'sav', itemId: 'it', balanceCents: 0 });
+  seedCategory(db, XFER);
+  seedTxn(db, { id: 'inA', accountId: 'sav', date: '2026-03-04', amountCents: 500 });
+  seedTxn(db, { id: 'inB', accountId: 'sav', date: '2026-03-06', amountCents: 500 });
+  out(db, 'd1', '2026-03-05', 500);
+  out(db, 'd2', '2026-03-01', 500);
+  seedTxn(db, { id: 'pay', accountId: 'card', date: '2026-03-02', amountCents: 500, ...PAYMENT });
+  assert.deepEqual(['2026-03-01', '2026-03-02', '2026-03-08', '2026-03-09'].map(transit(db)), [0, 500, 500, 0]);
+  const tied = invested('2026-03-15');
+  seedAccount(tied, { id: 'sav', itemId: 'it', balanceCents: 0 });
+  out(tied, 'b', '2026-03-05', 2000);
+  out(tied, 'a', '2026-03-07', 2000);
+  seedTxn(tied, { id: 'landed', accountId: 'sav', date: '2026-03-06', amountCents: 2000 });
+  deposit(tied, 'in', '2026-03-08', -2000);
+  assert.deepEqual(MARCH.slice(0, 5).map(transit(tied)), [0, -2000, -2000, -2000, 0]);
+});
+
+test('a deposit with no debit and a transfer out with no deposit add no correction', () => {
+  const db = invested('2026-03-15');
+  out(db, 'out', '2026-03-05', 2000);
+  deposit(db, 'in', '2026-03-08', -700);
+  deposit(db, 'back', '2026-03-08', 2000);
+  assert.deepEqual(MARCH.map(transit(db)), Array<number>(11).fill(0));
+});
+
+test('a deposit or a transfer row on the account\'s cash security is a deposit', () => {
+  for (const kind of ['cash/deposit', 'transfer/transfer']) {
+    const db = invested('2026-03-15');
+    out(db, 'out', '2026-03-05', 2000);
+    deposit(db, 'in', '2026-03-08', -2000, { kind, security: 'cash' });
+    assert.deepEqual(flat(db, '2026-03-16'), [5000], kind);
+  }
+});
+
+test('a deposit never takes a debit the bank calls a loan or card payment', () => {
+  const db = invested('2026-03-15');
+  seedTxn(db, { id: 'loan', accountId: 'chk', date: '2026-03-05', amountCents: -2000, plaidCategory: 'LOAN_PAYMENTS_OTHER_PAYMENT' });
+  seedTxn(db, { id: 'filed', accountId: 'chk', date: '2026-03-06', amountCents: -700, categoryId: 'c-xfer', plaidCategory: 'LOAN_PAYMENTS_OTHER_PAYMENT' });
+  deposit(db, 'in', '2026-03-08', -2000);
+  deposit(db, 'in2', '2026-03-08', -700);
+  assert.deepEqual(MARCH.map(transit(db)), Array<number>(11).fill(0));
+  assert.deepEqual(getNetWorth(db, 'all', '2026-03-16').points.filter((p) => MARCH.includes(p.date)).map((p) => p.netWorthCents),
+    [5000, 3000, 2300, 2300, ...Array<number>(7).fill(5000)]);
+  // a card pair forms as it would without a same-day deposit of the same amount
+  const paid = invested('2026-03-15');
+  seedAccount(paid, { id: 'card2', type: 'credit', balanceCents: 0 });
+  snap(paid, 'card2', '2026-03-15', 0);
+  seedTxn(paid, { id: 'debit', accountId: 'chk', date: '2026-03-05', amountCents: -500, ...PAYMENT });
+  seedTxn(paid, { id: 'pay', accountId: 'card2', date: '2026-03-06', amountCents: 500, ...PAYMENT });
+  const alone = MARCH.map(transit(paid));
+  assert.deepEqual(alone.slice(0, 3), [0, -500, 0]);
+  deposit(paid, 'in', '2026-03-05', -500);
+  assert.deepEqual(MARCH.map(transit(paid)), alone);
+});
+
+test('a contribution bought straight into a priced fund is a deposit of its amount', () => {
+  const db = invested('2026-03-15');
+  db.prepare("INSERT INTO securities (id, name, ticker, type, is_cash, updated_at) VALUES ('fund', 'Synthetic A Fund', 'syna', 'etf', 0, 's')").run();
+  db.prepare("UPDATE holding_snapshots SET security_id = 'fund', quantity = 2").run();
+  db.prepare("INSERT INTO security_prices (ticker, date, close_cents) VALUES ('SYNA', '2026-03-01', 1000)").run();
+  out(db, 'out', '2026-03-05', 2000);
+  deposit(db, 'in', '2026-03-08', 2000, { kind: 'buy/Contribution', security: 'fund', quantity: 2 });
+  assert.deepEqual(flat(db, '2026-03-16'), [5000]);
+  // the rebuild leaves out a fund with no price yet, and an ordinary buy is paid from the account's cash
+  db.prepare("UPDATE security_prices SET date = '2026-03-09'").run();
+  assert.deepEqual(MARCH.map(transit(db)), Array<number>(11).fill(0));
+  db.prepare("UPDATE security_prices SET date = '2026-03-01'").run();
+  db.prepare("UPDATE securities SET type = 'derivative' WHERE id = 'fund'").run();
+  assert.deepEqual(MARCH.map(transit(db)), Array<number>(11).fill(0));
+  db.prepare("UPDATE securities SET type = 'etf' WHERE id = 'fund'").run();
+  assert.equal(transit(db)('2026-03-06'), -2000);
+  db.prepare("UPDATE investment_transactions SET subtype = 'buy'").run();
+  assert.deepEqual(MARCH.map(transit(db)), Array<number>(11).fill(0));
+});
+
+test('money landing on another linked account takes one transfer out with it, the closest, not every one of that amount', () => {
+  const db = invested('2026-03-15');
+  seedAccount(db, { id: 'sav', itemId: 'it', balanceCents: 2000 });
+  snap(db, 'sav', '2026-03-15', 2000);
+  out(db, 'broker', '2026-03-05', 2000);
+  out(db, 'moved', '2026-03-06', 2000);
+  seedTxn(db, { id: 'landed', accountId: 'sav', date: '2026-03-06', amountCents: 2000 });
+  deposit(db, 'in', '2026-03-08', -2000);
+  assert.deepEqual(flat(db, '2026-03-16'), [7000]);
+  // two rows landing take two debits; money back on the same account and a labelled card payment debit are never taken out
+  seedTxn(db, { id: 'landed2', accountId: 'sav', date: '2026-03-06', amountCents: 2000 });
+  seedAccount(db, { id: 'card2', type: 'credit', balanceCents: 0 });
+  snap(db, 'card2', '2026-03-15', 0);
+  out(db, 'out9', '2026-03-05', 900);
+  seedTxn(db, { id: 'back9', accountId: 'chk', date: '2026-03-06', amountCents: 900 });
+  deposit(db, 'in9', '2026-03-08', -900);
+  seedTxn(db, { id: 'debit5', accountId: 'chk', date: '2026-03-05', amountCents: -500, ...PAYMENT });
+  seedTxn(db, { id: 'landed5', accountId: 'sav', date: '2026-03-05', amountCents: 500 });
+  seedTxn(db, { id: 'pay5', accountId: 'card2', date: '2026-03-06', amountCents: 500, ...PAYMENT });
+  assert.deepEqual(MARCH.map(transit(db)), [0, -1400, -900, -900, ...Array<number>(7).fill(0)]);
+});
+
+test('no deposit: a first holdings sync that held nothing, a hidden investment account, an account of another type', () => {
+  for (const change of ['DELETE FROM holding_snapshots', "UPDATE accounts SET hidden = 1 WHERE id = 'inv'", "UPDATE accounts SET type = 'other' WHERE id = 'inv'"]) {
+    const db = invested('2026-03-15');
+    out(db, 'out', '2026-03-05', 2000);
+    deposit(db, 'in', '2026-03-08', -2000);
+    assert.equal(transit(db)('2026-03-06'), -2000);
+    db.prepare(change).run();
+    assert.deepEqual(MARCH.map(transit(db)), Array<number>(11).fill(0), change);
+  }
+});
+
+test('a deposit pairs with a debit dated the same day that arrives later, and never with one dated after it', () => {
+  for (const [debited, expected] of [['2026-03-08', 2000], ['2026-03-09', 0]] as const) {
+    const db = invested('2026-03-15');
+    snap(db, 'chk', '2026-02-11', 5000);
+    snap(db, 'chk', '2026-03-10', 3000);
+    out(db, 'out', debited, 2000);
+    seenAt(db, 'out', '2026-03-10T12:00:00');
+    deposit(db, 'in', '2026-03-08', -2000);
+    assert.deepEqual(['2026-03-07', '2026-03-08', '2026-03-09', '2026-03-10'].map(transit(db)), [0, expected, expected, 0], debited);
+  }
+});
+
+test('a debit that reaches Hermes after the deposit\'s date, on an account already on snapshots, is subtracted until it arrives', () => {
+  const db = invested('2026-03-15');
+  snap(db, 'chk', '2026-02-11', 5000);
+  snap(db, 'chk', '2026-03-10', 3000);
+  out(db, 'out', '2026-03-05', 2000);
+  seenAt(db, 'out', '2026-03-10T12:00:00');
+  deposit(db, 'in', '2026-03-08', -2000);
+  assert.deepEqual(MARCH.map(transit(db)), [0, 0, 0, 0, 2000, 2000, 0, 0, 0, 0, 0]);
+  assert.deepEqual(flat(db, '2026-03-16'), [5000]);
 });
