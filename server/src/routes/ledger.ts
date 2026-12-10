@@ -38,7 +38,7 @@ export function ledgerRoutes(app: FastifyInstance, deps: Deps): void {
   app.get('/v1/home', async () => {
     const today = localDay(deps.now());
     const home = getHome(db, today);
-    return { ...home, netWorthCents: home.netWorthCents - inTransit(db)(today), ...homePeople(db, deps.now()), toReconcile: oldestOpenBefore(db, today.slice(0, 7)) };
+    return { ...home, netWorthCents: home.netWorthCents - inTransit(db, today)(today), ...homePeople(db, deps.now()), toReconcile: oldestOpenBefore(db, today.slice(0, 7)) };
   });
   app.get('/v1/expenses', async (req) => getExpenses(db, parseBody(ExpensesQuery, req.query)));
   app.get('/v1/spending', async (req) => getSpending(db, parseBody(SpendingQuery, req.query)));

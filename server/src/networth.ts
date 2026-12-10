@@ -32,52 +32,86 @@ export function minusMonths(day: string, n: number): string {
 
 const CARD_PAYMENT = 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT';
 
-/** Cents a card payment is counted twice (positive) or not at all (negative) on a day, by the bank's dates: the card and the checking
- *  account show it on different days. A card payment is a posted positive card row; its debit a payment-like posted row on a linked
- *  checking account (a transfer category, or uncategorized with Plaid's transfer-out or loan-payment category) of the opposite amount
- *  from 3 days before to 7 after, never a transfer whose money in landed on another linked account; each row pairs once. The card shows
- *  it from its date, or from the day it reached Hermes if later and the card's balance was tracked by then (an imported statement moves the
- *  balance then). A pair counts from the first effect to the second: card first, subtracted until the debit;
- *  checking first, added back until the card shows it. Unmatched card payment: 7 days from when the card shows it, only when the card was paid from a linked account
- *  in the previous 120 days. Unmatched debit Plaid calls a card payment: added back 7 days, only from an account that paid a card in the
- *  previous 120 days. */
-export function inTransit(db: Db): (day: string) => number {
-  // first seen counts only when the card's balance was already tracked then; days before its first snapshot are rebuilt from bank dates
-  const payments = db.prepare(`SELECT t.account_id AS account, COALESCE(t.bank_date, t.date) AS date, t.amount_cents AS cents,
-      CASE WHEN date(t.created_at, 'localtime') > (SELECT MIN(s.date) FROM balance_snapshots s WHERE s.account_id = t.account_id)
-        THEN date(t.created_at, 'localtime') END AS seen
-    FROM transactions t JOIN accounts a ON a.id = t.account_id
-    WHERE a.type = 'credit' AND a.hidden = 0 AND t.removed_at IS NULL AND t.pending = 0 AND t.amount_cents > 0 AND t.plaid_category = ?
-    ORDER BY 2, t.id`).all(CARD_PAYMENT) as { account: string; date: string; seen: string | null; cents: number }[];
-  const debits = db.prepare(`SELECT t.id, t.account_id AS account, COALESCE(t.bank_date, t.date) AS date, -t.amount_cents AS cents,
-      t.plaid_category IS ? AND (c.id IS NULL OR c.is_transfer = 1) AS card
-    FROM transactions t JOIN accounts a ON a.id = t.account_id LEFT JOIN categories c ON c.id = t.category_id
+const BANK_DATE = 'COALESCE(t.bank_date, t.date)';
+const SEEN = "date(t.created_at, 'localtime')";
+// Only accounts in the series by then; f.first is the first snapshot the rebuild in getNetWorth anchors on.
+const TRACKED = 'JOIN (SELECT account_id, MIN(date) AS first FROM balance_snapshots WHERE date <= @today GROUP BY account_id) f ON f.account_id = t.account_id';
+const ROW = `t.id, t.account_id AS account, ${BANK_DATE} AS date, ${BANK_DATE} <= f.first AS rebuilt, COALESCE(c.is_transfer, 0) AS transfer,
+  CASE WHEN ${BANK_DATE} > f.first AND ${SEEN} > ${BANK_DATE} AND NOT (t.source = 'plaid' AND EXISTS (SELECT 1 FROM transactions r
+      WHERE r.account_id = t.account_id AND r.amount_cents = t.amount_cents AND r.removed_at IS NOT NULL AND r.pending = 0 AND r.created_at < t.created_at
+        AND COALESCE(r.bank_date, r.date) = ${BANK_DATE})) THEN ${SEEN}
+    ELSE ${BANK_DATE} END AS effect`;
+type Row = { id: string; account: string; date: string; rebuilt: number; transfer: number; effect: string; cents: number; card: number };
+
+/** Cents a card payment is counted twice (positive) or not at all (negative) on a day, because the card and the checking account show
+ *  it on different days. Only accounts with a balance snapshot on or before `today` count. Every date is the bank's (`bank_date`, else
+ *  `date`). Pending and removed rows never count.
+ *
+ *  A card payment is a positive row on a visible card. It is labelled when Plaid calls it a card payment. It also counts, unlabelled,
+ *  when it sits in a transfer category, or has no category and Plaid calls it a transfer in. A refund keeps its merchant category and is
+ *  never a payment.
+ *  A debit is a negative row on a visible linked checking account in a transfer category, or with no category and Plaid's transfer-out
+ *  or loan-payment category. It is labelled when Plaid calls it a card payment. An unlabelled debit whose money in landed on another
+ *  linked account within 3 days is a transfer between the owner's accounts and is left out.
+ *
+ *  A payment and a debit may pair when the amounts are opposite and the debit is dated from 3 days before to 7 days after the payment.
+ *  One of the two must be labelled, unless both sit in a transfer category and at least one is dated on or before its account's first
+ *  snapshot (old imported history has no labels). The allowed pairs are taken closest dates first, a labelled row winning a tie, and
+ *  each row pairs once. A payment left without a debit then takes a paired one whenever the payments in its way can move along to
+ *  other debits, so a payment stays unpaired only when no assignment can include it.
+ *
+ *  Each row has one effect day. A row dated on or before its account's first snapshot counts on its date, where the rebuild puts it.
+ *  A later row counts on the local day it reached Hermes when that is after its date, because the snapshot moved then. The exception is
+ *  a bank-feed row the bank removed and added again (a removed posted row on the same account with the same amount and date that reached
+ *  Hermes before it): it counts on its date.
+ *
+ *  A pair counts from the earlier effect day to the later. Card first: subtracted until the debit's day. Checking first: added back
+ *  until the card's day. Unpaired rows count only when labelled. A card payment is subtracted for 7 days from its effect day, and only
+ *  when that card was paid from a linked account in the 120 days before its date. A debit is added back from its effect day until 7
+ *  days after its date, and only when that account paid a card in the 120 days before its date. */
+export function inTransit(db: Db, today: string): (day: string) => number {
+  const payments = db.prepare(`SELECT ${ROW}, t.amount_cents AS cents, t.plaid_category IS @card AS card
+    FROM transactions t JOIN accounts a ON a.id = t.account_id ${TRACKED} LEFT JOIN categories c ON c.id = t.category_id
+    WHERE a.type = 'credit' AND a.hidden = 0 AND t.removed_at IS NULL AND t.pending = 0 AND t.amount_cents > 0
+      AND (t.plaid_category IS @card OR c.is_transfer = 1 OR (t.category_id IS NULL AND t.plaid_category GLOB 'TRANSFER_IN*'))
+    ORDER BY date, t.id`).all({ card: CARD_PAYMENT, today }) as Row[];
+  const debits = db.prepare(`SELECT ${ROW}, -t.amount_cents AS cents, t.plaid_category IS @card AS card
+    FROM transactions t JOIN accounts a ON a.id = t.account_id ${TRACKED} LEFT JOIN categories c ON c.id = t.category_id
     WHERE a.type = 'depository' AND a.hidden = 0 AND a.item_id IS NOT NULL AND t.pending = 0 AND t.removed_at IS NULL AND t.amount_cents < 0
       AND (c.is_transfer = 1 OR (t.category_id IS NULL AND (t.plaid_category GLOB 'TRANSFER_OUT*' OR t.plaid_category GLOB 'LOAN_PAYMENTS*')))
       -- a transfer between the owner's own accounts: its money in landed on another linked account
-      AND (t.plaid_category IS ? OR NOT EXISTS (SELECT 1 FROM transactions x JOIN accounts b ON b.id = x.account_id
+      AND (t.plaid_category IS @card OR NOT EXISTS (SELECT 1 FROM transactions x JOIN accounts b ON b.id = x.account_id
         WHERE b.type = 'depository' AND b.hidden = 0 AND b.item_id IS NOT NULL AND b.id != t.account_id AND x.pending = 0 AND x.removed_at IS NULL
-          AND x.amount_cents = -t.amount_cents AND ABS(julianday(COALESCE(x.bank_date, x.date)) - julianday(COALESCE(t.bank_date, t.date))) <= 3))
-    ORDER BY t.id`).all(CARD_PAYMENT, CARD_PAYMENT) as { id: string; account: string; date: string; cents: number; card: number }[];
-  const claimed = new Set<string>();
-  const paid = new Map<string, string[]>();
-  const record = (account: string, date: string) => paid.set(account, [...(paid.get(account) ?? []), date]);
-  const before = (account: string, date: string) => (paid.get(account) ?? []).some((d) => d < date && d >= addDays(date, -120));
+          AND x.amount_cents = -t.amount_cents AND ABS(julianday(COALESCE(x.bank_date, x.date)) - julianday(${BANK_DATE})) <= 3))
+    ORDER BY t.id`).all({ card: CARD_PAYMENT, today }) as Row[];
+  const byCents = Map.groupBy(debits, (d) => d.cents);
   const gap = (a: string, b: string) => Math.abs(Date.parse(a) - Date.parse(b));
-  const pairs = payments.map((p) => {
-    const debit = debits.filter((d) => d.cents === p.cents && !claimed.has(d.id) && d.date >= addDays(p.date, -3) && d.date <= addDays(p.date, 7))
-      .sort((a, b) => b.card - a.card || gap(a.date, p.date) - gap(b.date, p.date))[0];
-    if (debit) {
-      claimed.add(debit.id);
-      record(p.account, p.date);
-      record(debit.account, debit.date);
-    }
-    return { p, from: p.seen && p.seen > p.date ? p.seen : p.date, debit };
+  const allowed = payments.flatMap((p) => (byCents.get(p.cents) ?? [])
+    .filter((d) => (p.card || d.card || ((p.rebuilt || d.rebuilt) && p.transfer && d.transfer)) && d.date >= addDays(p.date, -3) && d.date <= addDays(p.date, 7))
+    .map((d) => ({ p, d, gap: gap(p.date, d.date) }))).sort((a, b) => a.gap - b.gap || b.p.card + b.d.card - a.p.card - a.d.card);
+  const debitOf = new Map<Row, Row>();
+  const owner = new Map<Row, Row>();
+  const link = (p: Row, d: Row) => { debitOf.set(p, d); owner.set(d, p); };
+  for (const { p, d } of allowed) if (!debitOf.has(p) && !owner.has(d)) link(p, d);
+  // closest-first can strand a payment whose debits all went to payments with other choices: move those along (augmenting path)
+  const options = Map.groupBy(allowed, (x) => x.p);
+  const take = (p: Row, seen: Set<Row>): boolean => (options.get(p) ?? []).some(({ d }) => {
+    if (seen.has(d)) return false;
+    seen.add(d);
+    const other = owner.get(d);
+    if (other && !take(other, seen)) return false;
+    link(p, d);
+    return true;
   });
+  for (const p of payments) if (!debitOf.has(p)) take(p, new Set());
+  const pairs = payments.map((p) => ({ p, debit: debitOf.get(p) }));
+  const paid = new Map<string, string[]>();
+  for (const { p, debit } of pairs) for (const r of debit ? [p, debit] : []) paid.set(r.account, [...(paid.get(r.account) ?? []), r.date]);
+  const before = (r: Row) => (paid.get(r.account) ?? []).some((d) => d < r.date && d >= addDays(r.date, -120));
   const spans = [
-    ...pairs.map(({ p, from, debit }) => (!debit ? { from, to: before(p.account, p.date) ? addDays(from, 7) : from, cents: p.cents }
-      : from <= debit.date ? { from, to: debit.date, cents: p.cents } : { from: debit.date, to: from, cents: -p.cents })),
-    ...debits.filter((d) => d.card && !claimed.has(d.id) && before(d.account, d.date)).map((d) => ({ from: d.date, to: addDays(d.date, 7), cents: -d.cents })),
+    ...pairs.map(({ p, debit }) => (!debit ? { from: p.effect, to: p.card && before(p) ? addDays(p.effect, 7) : p.effect, cents: p.cents }
+      : p.effect <= debit.effect ? { from: p.effect, to: debit.effect, cents: p.cents } : { from: debit.effect, to: p.effect, cents: -p.cents })),
+    ...debits.filter((d) => d.card && !owner.has(d) && before(d)).map((d) => ({ from: d.effect, to: addDays(d.date, 7), cents: -d.cents })),
   ];
   return (day) => spans.reduce((sum, s) => (s.from <= day && day < s.to ? sum + s.cents : sum), 0);
 }
@@ -97,7 +131,7 @@ export function getNetWorth(db: Db, range: NetWorthQuery['range'], today: string
     JOIN accounts a ON a.id = s.account_id WHERE a.hidden = 0 AND s.date <= ? AND (? IS NULL OR a.type = ?) ${idClause} ORDER BY s.date`).all(today, type, type, ...idArgs) as
     { accountId: string; date: string; cents: number; type: string }[];
   // only the unfiltered total: a type or account filter shows those accounts' own balances
-  const transit = type || ids ? () => 0 : inTransit(db);
+  const transit = type || ids ? () => 0 : inTransit(db, today);
   const first = snaps[0];
   if (!first) return { points: [], currentCents: liveNetWorthCents(db, type, ids) - transit(today), changeCents: 0, estimatedThrough: null };
   const signed = (s: { cents: number; type: string }) => (NEGATIVE_TYPES.has(s.type) ? -s.cents : s.cents);
@@ -118,13 +152,13 @@ export function getNetWorth(db: Db, range: NetWorthQuery['range'], today: string
     const est = loadAccountEstimate(db, s.accountId);
     if (est) estimates.set(s.accountId, est);
   }
-  // counted transactions per account and day, up to and including S; v(d) = v(S) - (moves in (d, S])
+  // counted transactions per account and bank day, up to and including S; v(d) = v(S) - (moves in (d, S])
   const moves = db.prepare(`
-    SELECT t.account_id AS accountId, t.date, SUM(t.amount_cents) AS cents FROM transactions t
+    SELECT t.account_id AS accountId, ${BANK_DATE} AS date, SUM(t.amount_cents) AS cents FROM transactions t
     JOIN accounts a ON a.id = t.account_id
     WHERE a.hidden = 0 AND a.type IN (${REBUILT_TYPES.map(() => '?').join(', ')}) AND (? IS NULL OR a.type = ?) ${idClause} AND t.pending = 0 AND t.removed_at IS NULL
-      AND t.date <= (SELECT MIN(s.date) FROM balance_snapshots s WHERE s.account_id = t.account_id AND s.date <= ?)
-    GROUP BY t.account_id, t.date ORDER BY t.date`).all(...REBUILT_TYPES, type, type, ...idArgs, today) as { accountId: string; date: string; cents: number }[];
+      AND ${BANK_DATE} <= (SELECT MIN(s.date) FROM balance_snapshots s WHERE s.account_id = t.account_id AND s.date <= ?)
+    GROUP BY t.account_id, 2 ORDER BY 2`).all(...REBUILT_TYPES, type, type, ...idArgs, today) as { accountId: string; date: string; cents: number }[];
   // start every account at its balance before anything recorded, then add each day's moves walking forward
   for (const m of moves) latest.set(m.accountId, latest.get(m.accountId)! - m.cents);
   const lastAnchor = [...anchors.values()].reduce((a, b) => (b > a ? b : a));
