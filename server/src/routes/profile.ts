@@ -10,6 +10,7 @@ import { idempotentWrite } from '../idempotency.ts';
 import { readProfile } from '../profile-reader.ts';
 import { getForm, getGrant, getJob, getProfile, getReturn, getStateW4, getStub, getW4, linkable, listJobs, putProfile, stubMatches, taxYears, unassignedStubs } from '../profile.ts';
 import { getScenario, getTaxInputs, listRothContributions } from '../tax/inputs.ts';
+import { filingDeadline } from '../tax/figures.ts';
 import { buildLots, DUST, lotsView, preHistoryRemainder } from '../tax/lots.ts';
 import { openYears, project, whatIf } from '../tax/projection.ts';
 import { assertOwnerDate, parseBody } from '../validate.ts';
@@ -450,11 +451,11 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
     return reply.code(r.status).send(r.body);
   });
 
-  // a contribution counts for its deposit year, or the year before when deposited Jan 1 to Apr 15
+  // a contribution counts for its deposit year, or the year before when deposited by the day that year's return is due (Apr 15, or the next business day)
   const assertRothYear = (date: string, taxYear: number) => {
     const y = Number(date.slice(0, 4));
-    if (taxYear !== y && !(taxYear === y - 1 && date.slice(5) <= '04-15')) {
-      throw new ApiError(400, 'INVALID_REQUEST', 'taxYear: must be the deposit year, or the year before for a deposit from Jan 1 to Apr 15', 'taxYear');
+    if (taxYear !== y && !(taxYear === y - 1 && date <= filingDeadline(y - 1))) {
+      throw new ApiError(400, 'INVALID_REQUEST', "taxYear: must be the deposit year, or the year before for a deposit made by that year's filing deadline", 'taxYear');
     }
   };
   app.get<{ Querystring: { taxYear?: string } }>('/v1/tax/roth-contributions', async (req) => ({ contributions: listRothContributions(db, yearParam(req.query.taxYear ?? '')) }));

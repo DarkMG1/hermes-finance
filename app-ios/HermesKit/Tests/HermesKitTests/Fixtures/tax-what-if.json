@@ -73,7 +73,7 @@
           },
           {
             "key": "safeHarbor",
-            "label": "Pay at least this to avoid a penalty",
+            "label": "Have at least this withheld to avoid a penalty",
             "cents": 276001,
             "source": "calculated",
             "assumption": "Owing under $1,000 is never penalized"
@@ -290,7 +290,7 @@
           },
           {
             "key": "safeHarbor",
-            "label": "Pay at least this to avoid a penalty",
+            "label": "Have at least this withheld to avoid a penalty",
             "cents": 273601,
             "source": "calculated",
             "assumption": "Owing under $1,000 is never penalized"

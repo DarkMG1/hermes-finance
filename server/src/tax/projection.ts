@@ -4,7 +4,7 @@ import type { Deps } from '../deps.ts';
 import { getJob, getProfile, getReturn, listJobs, payStubs } from '../profile.ts';
 import { advise, usd } from './advice.ts';
 import { computeFederal } from './federal.ts';
-import { federalFigures, stateFigures } from './figures.ts';
+import { federalFigures, filingDeadline, stateFigures } from './figures.ts';
 import { getScenario, getTaxInputs } from './inputs.ts';
 import { buildLots, planSales, SHELTERED, type Sale } from './lots.ts';
 import { futurePaychecks, stubLines, type Paycheck } from './paychecks.ts';
@@ -13,10 +13,10 @@ import type { ReturnResult, TaxNote, TaxProjection, WhatIf } from './types.ts';
 
 export type { TaxProjection, WhatIf };
 
-/** Until Apr 15 last year is still open (unfiled; Roth contributions still count for it). */
+/** Until its return is due (Apr 15, or the next business day) last year is still open (unfiled; Roth contributions still count for it). */
 export function openYears(today: string): number[] {
   const y = Number(today.slice(0, 4));
-  return today.slice(5) <= '04-15' ? [y - 1, y, y + 1] : [y, y + 1];
+  return today <= filingDeadline(y - 1) ? [y - 1, y, y + 1] : [y, y + 1];
 }
 
 const PAYOUT = 'dividend';
@@ -90,7 +90,9 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
   // this year); the scenario's bonus and relocation go to the job starting latest
   const inYear = (s: { payDate: string }) => s.payDate >= start && s.payDate <= end;
   const allJobs = listJobs(db).map((j) => getJob(db, j.id, today)!);
-  const jobs = allJobs.filter((j) => j.status === 'current' || j.status === 'accepted' || j.stubs.some(inYear));
+  // a past job's last check can land in the year after its last stub
+  const jobs = allJobs.filter((j) => j.status === 'current' || j.status === 'accepted' || j.stubs.some(inYear)
+    || (j.status === 'past' && j.endDate && j.stubs.some((s) => s.payDate.startsWith(`${year - 1}-`))));
   const offers = allJobs.filter((j) => j.status === 'offered' && !jobs.includes(j));
   if (offers.length) note(`Offers not accepted are not counted: ${offers.map((j) => j.employer).join(', ')}`);
   const scenarioJob = jobs.filter((j) => j.status !== 'declined' && j.status !== 'past').sort((a, b) => (b.startDate ?? '').localeCompare(a.startDate ?? ''))[0];
@@ -102,7 +104,8 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
     const mine = assigned.filter((s) => s.jobId === j.id).sort((a, b) => a.payDate.localeCompare(b.payDate));
     const last = mine.at(-1);
     const gap = (last?.ytdGrossCents ?? 0) - sum(mine, (s) => s.grossCents);
-    if (last?.ytdGrossCents != null && gap < 0) ask(`${j.employer}: its pay stubs add up to more than the latest stub's year-to-date; one may be saved twice`);
+    // rounding or a small correction is not a doubled stub: it takes over half the smallest stub that paid anything
+    if (last?.ytdGrossCents != null && -gap > Math.min(...mine.map((s) => s.grossCents).filter(Boolean)) / 2) ask(`${j.employer}: its pay stubs add up to more than the latest stub's year-to-date; one may be saved twice`);
     if (!last || gap <= 0) continue;
     earlier.push({ date: mine[0]!.payDate, grossCents: gap, federalCents: 0, earlier: true, needsInput: false,
       states: stubLines(last).map((l) => ({ state: l.state, withheldCents: 0, wagesCents: l.wagesCents === null || !last.grossCents ? null : Math.round(l.wagesCents * gap / last.grossCents) })),
@@ -124,7 +127,7 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
   // pre-tax 401(k) lowers the wages a W-4 withholds on
   if (k401) projected = paychecks(k401 / gross);
   for (const p of projected) note(p.assumption, p.needsInput);
-  if (!future && jobs.some((j) => j.bonusTargetPct && (j.startDate ?? '') <= end)) note('Bonuses not paid yet this year are not projected');
+  if (!future && jobs.some((j) => j.status !== 'past' && (j.endDate ?? today) >= today && j.bonusTargetPct && (j.startDate ?? '') <= end)) note('Bonuses not paid yet this year are not projected');
   const pay = [...assigned.map((s) => ({ ...s, date: s.payDate, states: stubLines(s) })), ...earlier, ...projected].map((p) => {
     if (p.states.every((l) => l.state) || p.grossCents === 0) return p;
     ask(home ? `Pay stub state not recorded; counted as ${home}` : 'Pay with no state recorded and no home state: its state tax is not counted');
@@ -145,9 +148,10 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
       AND t.date BETWEEN ? AND ?`)
     .all(`%${PAYOUT}%`, `${incomeYear}-01-01`, `${incomeYear}-12-31`) as { date: string; cents: number; kind: string; subtype: string | null }[])
     .filter((d) => !SHELTERED.has((d.subtype ?? '').toLowerCase())).map((d) => ({ date: `${year}${d.date.slice(4)}`, cents: d.cents, kind: d.kind }));
-  const bank = db.prepare(`SELECT t.date, t.amount_cents AS cents, a.subtype FROM transactions t JOIN accounts a ON a.id = t.account_id
-    WHERE a.type = 'depository' AND a.hidden = 0 AND t.removed_at IS NULL AND t.pending = 0 AND t.amount_cents > 0
-      AND t.plaid_category = 'INCOME_INTEREST_EARNED' AND t.date BETWEEN ? AND ?`).all(`${incomeYear}-01-01`, `${incomeYear}-12-31`) as { date: string; cents: number; subtype: string | null }[];
+  // by the bank's date: the owner moving a row's date doesn't move its interest to another year
+  const bank = db.prepare(`SELECT COALESCE(t.bank_date, t.date) AS date, t.amount_cents AS cents, a.subtype FROM transactions t JOIN accounts a ON a.id = t.account_id
+    WHERE a.type = 'depository' AND t.removed_at IS NULL AND t.pending = 0 AND t.amount_cents > 0
+      AND t.plaid_category = 'INCOME_INTEREST_EARNED' AND COALESCE(t.bank_date, t.date) BETWEEN ? AND ?`).all(`${incomeYear}-01-01`, `${incomeYear}-12-31`) as { date: string; cents: number; subtype: string | null }[];
   cash.push(...bank.filter((d) => !SHELTERED.has((d.subtype ?? '').toLowerCase())).map((d) => ({ date: `${year}${d.date.slice(4)}`, cents: d.cents, kind: 'interest' })));
   const longDist = cash.filter((d) => d.kind.includes('capital gain') && d.kind.includes('long'));
   const interest = cash.filter((d) => d.kind === 'interest');
@@ -300,10 +304,10 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
       const a = assemble(deps, year, today, ch, { advice: false });
       return a.planned.blocked ? null : { savedCents: liability(projection.returns) - liability(a.projection.returns), sales: a.planned.sales };
     };
-    const regular = projected.filter((x) => x.grossCents && !x.oneOff && x.date > today);
+    const regular = projected.filter((x) => x.grossCents && !x.oneOff && x.date > today).map((x) => x.grossCents).sort((a, b) => a - b);
     Object.assign(projection, advise({
       db, year, projection, fed: fed.figures, safeHarborCents: federal.safeHarborCents, claimable, filingStatus, birthYear: profile.birthYear, inputs, scenario, move,
-      lots: lots.lots, remainingPaychecks: regular.length, smallestPaycheckCents: Math.min(...regular.map((x) => x.grossCents)), stateModel: (code) => modelOf(code)?.model ?? null, delta,
+      lots: lots.lots, remainingPaychecks: regular.length, medianPaycheckCents: regular.length ? (regular[Math.floor((regular.length - 1) / 2)]! + regular[Math.floor(regular.length / 2)]!) / 2 : 0, stateModel: (code) => modelOf(code)?.model ?? null, delta,
       harvest: opts.harvest ?? true,
     }, today));
     for (const c of missing) note(`Withholding alerts skip ${c}: its tax isn't known`);

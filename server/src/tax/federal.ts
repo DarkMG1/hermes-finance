@@ -23,14 +23,14 @@ export type FederalInput = {
 };
 
 const DEFAULT_SOURCES: Record<Exclude<keyof FederalInput, 'sources' | 'assumptions'> | 'figures', string> = {
-  filingStatus: 'profile', claimable: 'profile', fullTimeStudent: 'profile', wagesCents: 'pay stubs', interestCents: 'investment income',
+  filingStatus: 'profile', claimable: 'profile', fullTimeStudent: 'profile', wagesCents: 'pay stubs', interestCents: 'investment income and bank interest',
   ordinaryDividendsCents: 'investment income', qualifiedDividendsCents: 'investment income', sales: 'investment sales', capitalGainDistributionsCents: 'investment income',
   carryover: 'carryover from prior-year return', studentLoanInterestCents: 'owner input: student loan interest', k401PreTaxCents: 'pay stubs',
   tuitionCents: 'owner input: tuition', scholarshipsCents: 'owner input: scholarships', aotcYearsUsed: 'prior returns', withheldCents: 'pay stubs',
   priorYearTaxCents: 'prior-year return', priorYearAgiCents: 'prior-year return', figures: 'IRS published figures',
 };
 
-// Statutory, not indexed: 110% safe harbor above $150,000 prior AGI, no penalty when under $1,000 is owed; NIIT and additional Medicare tax start at $200,000 ($250,000 joint,
+// Statutory, not indexed: 110% safe harbor above $150,000 prior AGI ($75,000 separate), no penalty when under $1,000 is owed; NIIT and additional Medicare tax start at $200,000 ($250,000 joint,
 // $125,000 separate).
 const HIGH_PRIOR_AGI = 15_000_000, UNDERPAYMENT_FLOOR = 100_000;
 const NIIT_FLOOR = { single: 20_000_000, married_joint: 25_000_000, married_separate: 12_500_000, head_of_household: 20_000_000 };
@@ -161,13 +161,14 @@ export function computeFederal(input: FederalInput, f: FederalFigures): ReturnRe
   const net = Math.max(0, taxCents - refundable);
   const ninety = Math.round(0.9 * net), small = Math.max(0, net - UNDERPAYMENT_FLOOR + 1);
   const prior = input.priorYearTaxCents === null ? null
-    : Math.round(input.priorYearTaxCents * (input.priorYearAgiCents === null || input.priorYearAgiCents > HIGH_PRIOR_AGI ? 1.1 : 1));
+    : Math.round(input.priorYearTaxCents * (input.priorYearAgiCents === null || input.priorYearAgiCents > HIGH_PRIOR_AGI / (input.filingStatus === 'married_separate' ? 2 : 1) ? 1.1 : 1));
   const safeHarborCents = Math.min(ninety, small, prior ?? Infinity);
   if (prior !== null && prior < Math.min(ninety, small)) {
     add('safeHarbor', 'Pay at least this to avoid a penalty', safeHarborCents, src.priorYearTaxCents,
       input.priorYearAgiCents === null && 'Prior-year AGI unknown: 110% of prior-year tax used', input.assumptions?.priorYearTaxCents ?? false);
   } else {
-    add('safeHarbor', 'Pay at least this to avoid a penalty', safeHarborCents, 'calculated', small <= ninety ? 'Owing under $1,000 is never penalized'
+    // the under-$1,000 test counts withholding only, not estimated payments
+    add('safeHarbor', small < Math.min(ninety, prior ?? Infinity) ? 'Have at least this withheld to avoid a penalty' : 'Pay at least this to avoid a penalty', safeHarborCents, 'calculated', small <= ninety ? 'Owing under $1,000 is never penalized'
       : prior === null ? 'No prior-year tax entered: safe harbor is 90% of this year\'s tax' : '90% of this year\'s tax');
   }
 

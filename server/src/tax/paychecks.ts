@@ -11,7 +11,7 @@ export type Paycheck = {
   date: string; grossCents: number; federalCents: number; states: PayLine[]; estimated: true;
   /** what was assumed to get this check (same text on every check it applies to); needsInput: an entry the owner is missing */
   assumption: string; needsInput: boolean;
-  /** a bonus, relocation or vest, not a regular check: a W-4 change never reaches it */
+  /** a bonus, relocation or vest, or a check from a job already left, not a regular check: a W-4 change never reaches it */
   oneOff?: true;
 };
 export type PayContext = {
@@ -60,15 +60,22 @@ export function futurePaychecks(job: JobDetail, stubs: PayStub[], year: number, 
   const name = job.employer;
   const sorted = stubs.toSorted((a, b) => a.payDate.localeCompare(b.payDate));
   const last = sorted.at(-1);
-  // of two stubs under 7 days apart, one is off-cycle (a bonus or stipend run): the one whose gross is further from the usual pay sets neither
-  // the cadence, the schedule, the gross nor the withholding rates
+  // of two stubs under three quarters of a pay cycle apart (the usual gap between stubs at about the usual pay; never under 7 days), one is
+  // off-cycle (a bonus or stipend run): the one whose gross is further from the usual pay sets neither the cadence, the schedule, the gross nor
+  // the withholding rates
   const usual = sorted.length ? median(sorted.map((s) => s.grossCents)) : 0;
+  const plain = sorted.filter((s) => Math.abs(s.grossCents - usual) <= usual / 10);
+  const cycle = plain.length > 1 ? median(plain.slice(1).map((s, i) => days(plain[i]!.payDate, s.payDate))) : 0;
   const onCycle: PayStub[] = [];
   for (const s of sorted) {
     const prev = onCycle.at(-1);
-    if (!prev || days(prev.payDate, s.payDate) >= 7) onCycle.push(s);
+    if (!prev || days(prev.payDate, s.payDate) >= Math.max(7, cycle * 0.75)) onCycle.push(s);
     else if (Math.abs(s.grossCents - usual) <= Math.abs(prev.grossCents - usual)) onCycle[onCycle.length - 1] = s;
   }
+  // the pay lag comes from the latest regular stub that prints its period; a job that's over with none has an unknown lag, so its last stub is taken as final
+  const dated = onCycle.findLast((s) => s.periodEnd);
+  const left = job.status === 'past' || (job.endDate ?? today) < today;
+  if (last && !dated && left) return [];
   const gaps = onCycle.slice(1).map((s, i) => days(onCycle[i]!.payDate, s.payDate));
   const gap = gaps.length ? median(gaps) : !last && job.baseCents === null && job.monthlyCents !== null ? 30 : 14;
   const monthly = gap >= 28;
@@ -108,19 +115,35 @@ export function futurePaychecks(job: JobDetail, stubs: PayStub[], year: number, 
       const days2 = semi!.toSorted((a, b) => a - b).map((d) => Math.min(d, eom));
       return `${month.toISOString().slice(0, 8)}${String(days2[(k - 1) % 2]!).padStart(2, '0')}`;
     };
-    const paid = onCycle.at(-1);
-    const lag = paid?.periodEnd ? days(paid.periodEnd, paid.payDate) : 0;
+    // a job with no stub yet is paid through the day before each check, first from its start date
+    const lag = dated ? days(dated.periodEnd!, dated.payDate) : last ? 0 : 1;
+    // a monthly period ends on the same day of each month (a day lag would drift) as the printed period ending latest in its month (February's
+    // 28th is no rule), whole months on by the time between the pay dates; the month's last day when every printed period ends on one
+    const byDay = onCycle.filter((s) => s.periodEnd).toSorted((a, b) => a.periodEnd!.slice(8).localeCompare(b.periodEnd!.slice(8))).at(-1);
+    const eom = onCycle.every((s) => !s.periodEnd || addDays(s.periodEnd, 1).endsWith('-01'));
+    const moved = (ymd: string, k: number) => (eom ? addDays(addInterval(addDays(ymd, 1), 'monthly', k)!, -1) : addInterval(ymd, 'monthly', k)!);
+    // the period end of the regular check dated `date`, saved or projected
+    // shortcut: semi-monthly periods use the day lag, off by up to 3 days at month ends; upgrade if a semi-monthly job ends mid-period
+    const periodEnd = (date: string) => (monthly && byDay ? moved(byDay.periodEnd!, Math.round(days(byDay.payDate, date) / 30.44)) : addDays(date, -lag));
     const jobEnd = job.endDate ?? '9999-12-31';
-    let prev = anchor;
+    // the latest day any stub pays through. A regular stub: its period end. An off-cycle one: its period end, no later than its own date; with no
+    // period it's a bonus (no days) unless dated from one pay cycle before the job's end on, when it's the final check (a bonus misread as final
+    // corrects itself at the next regular stub; a final check misread as a bonus never would)
+    // shortcut: an undated stub on the regular cadence after the end date counts as a regular check in arrears (it can't be told from a final one),
+    // so one more partial check may be projected; upgrade if stubs ever say they're final
+    const covered = sorted.map((s) => (onCycle.includes(s) ? s.periodEnd ?? periodEnd(s.payDate) : s.periodEnd && s.periodEnd <= s.payDate ? s.periodEnd
+      : job.endDate && s.payDate >= addDays(job.endDate, -gap) ? job.endDate : '')).reduce((a, b) => (a > b ? a : b), '');
+    let to = periodEnd(anchor);
     for (let k = 1; ; k++) {
       const date = monthly ? addInterval(anchor, 'monthly', k)! : semi ? twice(k) : addDays(anchor, gap * k);
       if (semi && date <= anchor) continue;
-      // a job with no stub yet is first paid from its start date
-      const from = !paid && prev === anchor ? anchor : addDays(prev, 1 - lag), to = addDays(date, -lag);
-      prev = date;
+      const from = addDays(to, 1);
+      to = periodEnd(date);
       if (date > `${year}-12-31` || from > jobEnd || k > 1000) break;
-      if (date < start) continue;
-      const worked = Math.min(1, (days(from, jobEnd) + 1) / (days(from, to) + 1));
+      // days a stub already paid come off the period
+      const begin = covered >= from ? addDays(covered, 1) : from;
+      if (date < start || begin > to || begin > jobEnd) continue;
+      const worked = (days(begin, jobEnd < to ? jobEnd : to) + 1) / (days(from, to) + 1);
       for (const { state: code } of linesOn(date)) if (!recent.length && code && ctx.stateTax(code, annual) === null) notes.push(`No ${code} figures: state withholding not estimated`);
       out.push(check(date, Math.round(gross * worked), fedRate, stateRate, ''));
     }
@@ -128,7 +151,7 @@ export function futurePaychecks(job: JobDetail, stubs: PayStub[], year: number, 
     out.push(check(end, 0, 0, () => 0, `${name}: no pay recorded, so no paychecks counted`, true));
   }
   const regular = [...new Set(notes)].join('; ');
-  for (const c of out) if (!c.assumption) Object.assign(c, { assumption: regular, needsInput: !last && !job.startDate });
+  for (const c of out) if (!c.assumption) Object.assign(c, { assumption: regular, needsInput: !last && !job.startDate, ...(left && { oneOff: true }) });
 
   const supplemental = (date: string, cents: number | null, what: string) => {
     if (!cents || date <= today || date < start || date > end) return;

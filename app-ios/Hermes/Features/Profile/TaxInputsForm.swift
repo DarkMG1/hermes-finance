@@ -57,7 +57,7 @@ struct TaxEntriesSections: View {
         }
     }
 
-    /// A deposit counts for its own year, except one from Jan 1 to Apr 15 added on the year before's screen.
+    /// A deposit counts for its own year, except one made by the year before's filing deadline and added on that year's screen.
     static func rothYear(date: String, shown: Int) -> Int {
         let dated = Int(date.prefix(4)) ?? shown
         return dated == shown + 1 && RothRow.early(date) ? shown : dated
@@ -95,7 +95,7 @@ struct TaxEntriesSections: View {
     ]
 }
 
-/// A contribution: its year can move to the one before when it's dated Jan 1 to Apr 15; swipe to delete (a suggested one is dismissed).
+/// A contribution: its year can move to the one before when it's dated by that year's filing deadline; swipe to delete (a suggested one is dismissed).
 private struct RothRow: View {
     @Environment(AppModel.self) private var model
     let contribution: RothContribution
@@ -103,7 +103,7 @@ private struct RothRow: View {
     @State private var writes = WriteGuard()
     @State private var error: String?
 
-    static func early(_ date: String) -> Bool { date.dropFirst(5) <= "04-15" }
+    static func early(_ date: String) -> Bool { date <= TaxDeadline.filing(taxYear: (Int(date.prefix(4)) ?? 0) - 1) }
 
     var body: some View {
         let dated = Int(contribution.date.prefix(4)) ?? contribution.taxYear

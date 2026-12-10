@@ -1,5 +1,6 @@
 import type { RothContribution, TaxInputs, TaxScenario } from '@hermes/shared';
 import type { Db } from '../db.ts';
+import { filingDeadline } from './figures.ts';
 
 export function getTaxInputs(db: Db, year: number): TaxInputs {
   const row = db.prepare(`SELECT tuition_cents AS tuitionCents, scholarships_cents AS scholarshipsCents, student_loan_interest_cents AS studentLoanInterestCents,
@@ -55,8 +56,9 @@ function suggestRoth(db: Db): void {
   db.prepare(`INSERT INTO roth_contributions (id, date, amount_cents, tax_year, transaction_id)
     SELECT 'roth-' || s.id, s.date, s.cents, s.taxYear, s.id FROM (${SOURCES}) s
     WHERE NOT EXISTS (SELECT 1 FROM roth_contributions r WHERE r.transaction_id = s.id)`).run();
+  db.function('filing_deadline', { deterministic: true }, (taxYear) => filingDeadline(taxYear as number));
   db.prepare(`UPDATE roth_contributions AS r SET date = s.date, amount_cents = s.cents,
-      tax_year = CASE WHEN r.tax_year = CAST(substr(s.date, 1, 4) AS INTEGER) - 1 AND substr(s.date, 6) <= '04-15' THEN r.tax_year ELSE s.taxYear END
+      tax_year = CASE WHEN r.tax_year = CAST(substr(s.date, 1, 4) AS INTEGER) - 1 AND s.date <= filing_deadline(r.tax_year) THEN r.tax_year ELSE s.taxYear END
     FROM (${SOURCES}) s WHERE r.transaction_id = s.id AND r.owner_edited = 0 AND (r.date <> s.date OR r.amount_cents <> s.cents)`).run();
 }
 

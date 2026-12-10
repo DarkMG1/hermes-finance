@@ -3,18 +3,18 @@ import { holdingKey } from '../backfill.ts';
 import type { Db } from '../db.ts';
 import { addDays } from '../days.ts';
 import type { FederalInput } from './federal.ts';
-import type { FederalFigures, StateModel } from './figures.ts';
+import { dueDay, filingDeadline, type FederalFigures, type StateModel } from './figures.ts';
 import { listRothContributions } from './inputs.ts';
 import type { Lot, Sale } from './lots.ts';
 import type { Advice, TaxProjection, WhatIf } from './types.ts';
 
 /** What `advise` needs from `assemble`: the projection without any what-if, the year's inputs and merged scenario (future years only), the
- *  year's move, how many regular projected paychecks remain and the smallest one's gross, and `delta`, what a what-if saves in tax (the drop in the returns' liability, so a
+ *  year's move, how many regular projected paychecks remain at jobs not left and their median gross, and `delta`, what a what-if saves in tax (the drop in the returns' liability, so a
  *  withholding change never counts) with its sales (null when blocked; never computes advice). `harvest: false` skips the sale what-ifs. */
 export type AdviceCtx = {
   db: Db; year: number; projection: TaxProjection; fed: FederalFigures; safeHarborCents: number; claimable: boolean;
   filingStatus: FederalInput['filingStatus']; birthYear: number | null;
-  inputs: TaxInputs; scenario: TaxScenario | null; move: { date: string; to: string } | null; lots: Lot[]; remainingPaychecks: number; smallestPaycheckCents: number;
+  inputs: TaxInputs; scenario: TaxScenario | null; move: { date: string; to: string } | null; lots: Lot[]; remainingPaychecks: number; medianPaycheckCents: number;
   stateModel: (code: string) => StateModel | null; delta: (change: WhatIf) => { savedCents: number; sales: Sale[] } | null; harvest: boolean;
 };
 
@@ -65,7 +65,7 @@ export function advise(c: AdviceCtx, today: string): { waysToSave: Advice[]; hea
 
   if (openYearIsRoth(year, today)) {
     // the limit (plus the catch-up from 50), capped at taxable pay, cut by the income phase-out
-    const due = `${year + 1}-04-15`;
+    const due = filingDeadline(year);
     const line = (key: string) => p.returns[0]!.lines.find((l) => l.key === key)?.cents ?? 0;
     const pay = Math.max(0, line('wages') + line('scholarshipIncome'));
     const range: [number, number] = c.filingStatus === 'married_joint' ? fed.rothPhaseOut.marriedJoint
@@ -142,7 +142,9 @@ export function advise(c: AdviceCtx, today: string): { waysToSave: Advice[]; hea
   const returns = p.returns.filter((r) => r.supported);
   const name = (r: { jurisdiction: string }) => (r.jurisdiction === 'federal' ? 'federal' : r.jurisdiction);
   // the underpayment-penalty test: a lot owed AND withholding short of the safe harbor (a state's: 90% of its tax); a refund never triggers it
-  const dates = [`${year}-04-15`, `${year}-06-15`, `${year}-09-15`, `${year + 1}-01-15`].filter((d) => d >= today);
+  const dates = [`${year}-04-15`, `${year}-06-15`, `${year}-09-15`, `${year + 1}-01-15`].map(dueDay).filter((d) => d >= today);
+  // an installment date already gone has its penalty running: paying now only stops it growing
+  const penalty = dates.length === 4 ? 'avoids a penalty' : 'limits the penalty';
   const underpaid = (r: (typeof returns)[number]) => r.balanceCents <= -ESTIMATED_THRESHOLD
     && r.withheldCents < (r.jurisdiction === 'federal' ? c.safeHarborCents : Math.round(0.9 * r.taxCents));
   const due = dates.find((d) => d <= addDays(today, 30));
@@ -150,7 +152,7 @@ export function advise(c: AdviceCtx, today: string): { waysToSave: Advice[]; hea
     if (!underpaid(r)) continue;
     alerts.push(item({
       kind: 'estimated_payment', title: `Estimated ${name(r)} tax payment due soon`, dueDate: due!,
-      detail: `A quarterly estimated ${name(r)} payment is due ${due}. Withholding so far may not cover ${year}'s ${name(r)} tax; paying by then avoids a penalty.`,
+      detail: `A quarterly estimated ${name(r)} payment is due ${due}. Withholding so far may not cover ${year}'s ${name(r)} tax; paying by then ${penalty}.`,
       askPrompt: `How much estimated ${name(r)} tax should I pay this quarter?`,
     }));
   }
@@ -162,8 +164,8 @@ export function advise(c: AdviceCtx, today: string): { waysToSave: Advice[]; hea
     const form = r.jurisdiction === 'federal' ? 'W-4' : `${r.jurisdiction} withholding certificate`;
     // one check left is too late for a new form, and withholding can't take most of a check
     const n = c.remainingPaychecks, per = n ? Math.ceil(short / n / 100) : 0;
-    const fix = n >= 2 && per * 200 <= c.smallestPaycheckCents ? `Withholding about $${per} more from each of the ${n} remaining paychecks would cover it. Change it on your ${form}.`
-      : `The paychecks left can't cover it by withholding: ${dates[0] && underpaid(r) ? `an estimated payment by ${dates[0]} avoids a penalty` : 'plan to pay it with the return'}.`;
+    const fix = n >= 2 && per * 200 <= c.medianPaycheckCents ? `Withholding about $${per} more from each of the ${n} remaining paychecks would cover it. Change it on your ${form}.`
+      : `The paychecks left can't cover it by withholding: ${dates[0] && underpaid(r) ? `an estimated payment by ${dates[0]} ${penalty}` : 'plan to pay it with the return'}.`;
     alerts.push(item({
       kind: 'withholding_short', title: `${r.jurisdiction === 'federal' ? 'Federal' : r.jurisdiction} withholding is short by ${usd(short)}`,
       detail: `You're projected to owe ${usd(short)} on the ${year} ${name(r)} return. ${fix}`,
@@ -175,5 +177,5 @@ export function advise(c: AdviceCtx, today: string): { waysToSave: Advice[]; hea
   return { waysToSave: save, headsUp };
 }
 
-/** The Roth limit is open for a tax year until Apr 15 of the next. */
-const openYearIsRoth = (year: number, today: string) => today <= `${year + 1}-04-15`;
+/** The Roth limit is open for a tax year until its return is due. */
+const openYearIsRoth = (year: number, today: string) => today <= filingDeadline(year);
