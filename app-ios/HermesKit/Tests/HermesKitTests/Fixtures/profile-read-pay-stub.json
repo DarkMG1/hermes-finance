@@ -16,7 +16,9 @@
     "ytdGrossCents": null,
     "state": null,
     "states": null,
-    "employer": "SYNTHETIC EMPLOYER"
+    "kind": "bonus",
+    "employer": "SYNTHETIC EMPLOYER",
+    "paySchedule": "biweekly"
   },
   "uncertain": [
     "grossCents"
@@ -39,7 +41,9 @@
         "ytdGrossCents": null,
         "state": null,
         "states": null,
-        "employer": "SYNTHETIC EMPLOYER"
+        "kind": "bonus",
+        "employer": "SYNTHETIC EMPLOYER",
+        "paySchedule": "biweekly"
       },
       "uncertain": [
         "grossCents"
@@ -63,7 +67,9 @@
         "ytdGrossCents": null,
         "state": null,
         "states": null,
-        "employer": "SYNTHETIC EMPLOYER"
+        "kind": "bonus",
+        "employer": "SYNTHETIC EMPLOYER",
+        "paySchedule": "biweekly"
       },
       "uncertain": [],
       "saved": false

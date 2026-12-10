@@ -163,6 +163,9 @@ test('the Anthropic reader sends every page and one tool per kind, without forci
     assert.equal(body.tool_choice, undefined);
     assert.deepEqual(body.tools.map((t) => t.name), [`record_${kind}`]);
     assert.ok((kind === 'pay_stub' ? 'stubs' : 'uncertain') in body.tools[0]!.input_schema.properties);
+    const schemaText = JSON.stringify(body.tools[0]!.input_schema);
+    if (kind === 'pay_stub') assert.ok(['"kind":', '"paySchedule":'].every((k) => schemaText.includes(k)) && !schemaText.includes('"payDays":'));
+    if (kind === 'offer') assert.ok(['"paySchedule":', '"payDays":'].every((k) => schemaText.includes(k)));
     const content = body.messages[0]!.content;
     assert.deepEqual(content.map((c) => c.type), ['image', 'image', 'text']);
     assert.deepEqual(content[0]!.source, { type: 'base64', media_type: 'image/jpeg', data: JPEG.toString('base64') });
@@ -178,6 +181,8 @@ test('the Anthropic reader sends every page and one tool per kind, without forci
     if (r.kind === 'pay_stub') assert.deepEqual([r.draft.grossCents, r.draft.netCents, r.draft.employer], [420000, null, 'SYNTHETIC EMPLOYER']);
     // the stub balances only when every other deduction sums into one field
     if (kind === 'pay_stub') assert.match(content[2]!.text!, /otherDeductionsCents: the sum of every deduction and tax without its own field.*Gross minus all deductions plus otherPayCents must equal netCents/s);
+    if (kind === 'pay_stub') assert.match(content[2]!.text!, /kind: 'bonus' when the stub pays only a bonus.*a payout of unused time off alone.*'final' only when the stub says final pay, termination or last check.*\(never 'regular'\)\. paySchedule: weekly, biweekly, semimonthly or monthly only when the stub says how often it pays \(never worked out/s);
+    if (kind === 'offer') assert.match(content[2]!.text!, /paySchedule: weekly, biweekly \(every two weeks\), semimonthly \(twice a month\) or monthly only when the letter says how often it pays.*payDays:.*31 for the last day; else null\./s);
     if (r.kind === 'tax_return') assert.deepEqual([r.draft.refundCents, r.draft.agiCents, r.draft.capitalLossCarryoverShortCents, r.draft.capitalLossCarryoverLongCents], [-5000, null, 1200, 3400]);
     if (kind === 'tax_return') assert.match(content[2]!.text!, /capitalLossCarryoverShortCents and capitalLossCarryoverLongCents.*carryover worksheet/s);
     if (kind === 'state_w4') assert.match(content[2]!.text!, /not the worksheets.*regular allowances worksheet.*only a total.*estimated deductions worksheet/s);
@@ -198,6 +203,44 @@ test('a pay stub read returns every stub in the pages, each scrubbed with its ow
   assert.deepEqual([body.draft.payDate, body.uncertain, body.saved], ['2026-06-12', ['netCents'], undefined], 'the first stub is also where older apps look');
   assert.deepEqual(body.stubs.map((s: { saved: boolean }) => s.saved), [false, false]);
   assert.ok(ProfileReadResult.parse(body));
+});
+
+test('a pay stub read never says regular, and carries a schedule only when the page states one, never from its printed period', async () => {
+  const { read, profileReader } = setup();
+  const stub = (payDate: string, more: object) => ({ payDate, grossCents: 200000, netCents: 160000, periodStart: '2026-03-02', periodEnd: '2026-03-15', ...more });
+  const next = stubRead([stub('2026-03-20', { kind: 'regular' }), stub('2026-03-21', { kind: 'bonus' }), stub('2026-03-22', { paySchedule: 'monthly' }),
+    stub('2026-03-23', { kind: 'final', paySchedule: 'weekly' }), stub('2026-03-24', { periodStart: '2026-03-05', periodEnd: '2026-03-19' })]);
+  next.stubs[1]!.uncertain = ['kind'];
+  profileReader.next = next;
+  const body = (await read({ kind: 'pay_stub', pages: [PAGE] })).json();
+  const stubs = body.stubs as { draft: { kind: string | null; paySchedule: string | null }; uncertain: string[] }[];
+  assert.deepEqual(stubs.map((s) => [s.draft.kind, s.draft.paySchedule]), [[null, null], ['bonus', null], [null, 'monthly'], ['final', 'weekly'], [null, null]]);
+  assert.deepEqual(stubs[1]!.uncertain, ['kind']);
+  assert.deepEqual([body.draft.kind, body.draft.paySchedule], [null, null], 'the first stub, as older apps read it');
+  assert.ok(ProfileReadResult.parse(body));
+});
+
+test('an offer read keeps pay days only when they fit the schedule it read', async () => {
+  const { read, profileReader } = setup();
+  const days = async (more: object) => {
+    profileReader.next = { kind: 'offer', model: 'm', uncertain: [], draft: ProfileDrafts.offer.parse({ employer: 'SYNTHETIC EMPLOYER', ...more }) };
+    return (await read({ kind: 'offer', pages: [PAGE] })).json().draft.payDays;
+  };
+  assert.deepEqual([await days({ paySchedule: 'semimonthly', payDays: [15, 31] }), await days({ paySchedule: 'monthly', payDays: [31] })], [[15, 31], [31]]);
+  assert.deepEqual([await days({ paySchedule: 'monthly', payDays: [15, 31] }), await days({ paySchedule: 'biweekly', payDays: [15] }), await days({ payDays: [15, 31] }), await days({ paySchedule: 'semimonthly', payDays: [15, 15] })],
+    [null, null, null, null]);
+});
+
+test('the Anthropic reader carries the kind and the pay schedule the model read', async () => {
+  const stub = (payDate: string, more: object) => ({ employer: 'SYNTHETIC EMPLOYER', payDate, grossCents: 200000, netCents: 160000, uncertain: [], ...more });
+  const { reader } = makeReader(reply([{ type: 'tool_use', name: 'record_pay_stub', input: { stubs: [stub('2026-06-12', { kind: 'bonus', paySchedule: 'biweekly' }),
+    stub('2026-06-26', { kind: 'weird', paySchedule: 'fortnightly' }), stub('2026-07-10', {})] } }]));
+  const r = await reader.read('pay_stub', [JPEG]);
+  assert.ok(r.kind === 'pay_stub');
+  assert.deepEqual(r.stubs.map((s) => [s.draft.kind, s.draft.paySchedule]), [['bonus', 'biweekly'], [null, null], [null, null]]);
+  const offer = await makeReader(reply([{ type: 'tool_use', name: 'record_offer', input: { employer: 'SYNTHETIC EMPLOYER', paySchedule: 'semimonthly', payDays: [15, 31], grants: [] } }])).reader.read('offer', [JPEG]);
+  assert.ok(offer.kind === 'offer');
+  assert.deepEqual([offer.draft.paySchedule, offer.draft.payDays], ['semimonthly', [15, 31]]);
 });
 
 test('a pay stub read marks the stubs already saved, by pay date, gross and net, whatever the job', async () => {

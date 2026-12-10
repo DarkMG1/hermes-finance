@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ProfileDrafts, ProfileUncertain, type ProfileKind, type ProfileReadResult, type StubState } from '@hermes/shared';
+import { payDaysFit, ProfileDrafts, ProfileUncertain, type ProfileKind, type ProfileReadResult, type StubState } from '@hermes/shared';
 import type { Deps } from './deps.ts';
 import { ApiError } from './errors.ts';
 import { ReaderError } from './receipt-reader.ts';
@@ -40,10 +40,16 @@ export async function readProfile(deps: Deps, kind: ProfileKind, pages: Buffer[]
   try {
     const r = await deps.profileReader.read(kind, pages);
     const clean = (x: { draft: object; uncertain: string[] }) => ({ draft: scrubIdentifiers(x.draft), uncertain: x.uncertain.filter((k) => Object.hasOwn(x.draft, k)) });
+    // pay days that don't fit the schedule read could not be saved
+    if (r.kind === 'offer' && !payDaysFit(r.draft.paySchedule, r.draft.payDays)) r.draft.payDays = null;
     if (r.kind !== 'pay_stub') return { kind: r.kind, ...clean(r) } as ProfileReadResult;
     // the same test as the duplicate refusal, without the job: the review skips what's already saved
     const saved = deps.db.prepare('SELECT 1 FROM pay_stubs WHERE pay_date = ? AND gross_cents = ? AND net_cents = ?');
-    const stubs = r.stubs.map((s) => ({ ...clean(s), saved: !!saved.get(s.draft.payDate, s.draft.grossCents, s.draft.netCents) }));
+    const stubs = r.stubs.map((s) => {
+      // never 'regular': a re-read then can't downgrade a kind the owner set
+      const draft = { ...s.draft, kind: s.draft.kind === 'regular' ? null : s.draft.kind };
+      return { ...clean({ draft, uncertain: s.uncertain }), saved: !!saved.get(draft.payDate, draft.grossCents, draft.netCents) };
+    });
     return { kind: r.kind, draft: stubs[0]!.draft, uncertain: stubs[0]!.uncertain, stubs } as ProfileReadResult;
   } catch (e) {
     const code = e instanceof ReaderError ? e.code : 'UNKNOWN';
@@ -66,7 +72,10 @@ const KINDS: Record<ProfileKind, [label: string, hints: string]> = {
     + 'without its own field (local tax, disability, insurance, HSA and the rest). otherPayCents: after-tax additions such as reimbursements. '
     + 'Gross minus all deductions plus otherPayCents must equal netCents. states: every state income tax line on the stub, '
     + 'each with its 2-letter state code, withheldCents for this pay period (not year to date) and wagesCents: that state\'s taxable wages for this period when '
-    + 'the stub prints them, else null. stateCents: the lines\' total; state: the first line\'s code. employer: the employer name.'],
+    + 'the stub prints them, else null. stateCents: the lines\' total; state: the first line\'s code. employer: the employer name. '
+    + "kind: 'bonus' when the stub pays only a bonus or another one-off amount with no regular pay (a payout of unused time off alone is one); 'final' only when the stub says final pay, termination or last check; "
+    + "null in every other case, and for a stub with regular pay plus a bonus (never 'regular'). "
+    + 'paySchedule: weekly, biweekly, semimonthly or monthly only when the stub says how often it pays (never worked out from its pay period or dates), else null.'],
   w4: ['W-4 form', "signedOn: the date signed. filingStatus: step 1(c), 'single' for single or married filing separately. multipleJobs: true when step 2(c) is checked. "
     + 'dependentsCents: the step 3 total. otherIncomeCents, deductionsCents, extraWithholdingCents: steps 4(a), 4(b) and 4(c). exempt: true when Exempt is written below step 4(c). '
     + 'employer: the employer name in the employers only section, if filled in.'],
@@ -75,7 +84,9 @@ const KINDS: Record<ProfileKind, [label: string, hints: string]> = {
     + 'allowances: the regular withholding allowances (from the regular allowances worksheet); when only a total is filled in, use it here. '
     + 'additionalAllowances: allowances for estimated deductions (from the estimated deductions worksheet). A box left blank is null; a written 0 is 0. '
     + 'extraWithholdingCents: the additional amount withheld each pay period. exempt: true when exemption is claimed. employer: the employer name, if filled in.'],
-  offer: ['offer letter', 'baseCents: the annual base salary as stated, null for monthly or hourly pay or any letter without a yearly figure (never work one out). monthlyCents: the monthly salary as stated (internship offers often give one). hourlyCents: the hourly rate as stated. hoursPerWeek: the weekly hours as stated (20 for 40 hours every 2 weeks). bonusTargetPct: a percent (15 for 15%). signingBonusCents: a one-time sign-on bonus. relocationCents: a one-time amount for moving, housing or travel, whatever the letter calls it (relocation, lump sum, stipend); never also in signingBonusCents. state: the 2-letter code of the state of the work location, null when remote or not stated. grants: each equity grant; vestMonths is the whole vesting length, vestEveryMonths the interval after the cliff.'],
+  offer: ['offer letter', 'baseCents: the annual base salary as stated, null for monthly or hourly pay or any letter without a yearly figure (never work one out). monthlyCents: the monthly salary as stated (internship offers often give one). hourlyCents: the hourly rate as stated. hoursPerWeek: the weekly hours as stated (20 for 40 hours every 2 weeks). bonusTargetPct: a percent (15 for 15%). signingBonusCents: a one-time sign-on bonus. relocationCents: a one-time amount for moving, housing or travel, whatever the letter calls it (relocation, lump sum, stipend); never also in signingBonusCents. state: the 2-letter code of the state of the work location, null when remote or not stated. grants: each equity grant; vestMonths is the whole vesting length, vestEveryMonths the interval after the cliff. '
+    + 'paySchedule: weekly, biweekly (every two weeks), semimonthly (twice a month) or monthly only when the letter says how often it pays, else null. '
+    + 'payDays: for semimonthly or monthly pay, the days of the month it is paid when stated, one or two numbers with 31 for the last day; else null.'],
 };
 
 type MessagesReply = { content?: { type: string; name?: string; input?: unknown }[] };

@@ -2,13 +2,16 @@ import type { EquityGrant, Job, JobDetail, PayStub, PayStubMatches, Profile, Put
 import type { Db } from './db.ts';
 import { lookups, rowToTransaction, TXN_COLS, type TxnRow } from './ledger.ts';
 import { addInterval, memberships } from './recurring.ts';
+import { proposePayDays, proposeSchedule } from './tax/schedule.ts';
 
 const PROFILE = `SELECT state, filing_status AS filingStatus, birth_year AS birthYear, dependents, retirement_pct AS retirementPct,
   retirement_kind AS retirementKind, hsa, note, full_time_student AS fullTimeStudent, claimed_as_dependent AS claimedAsDependent,
   updated_at AS updatedAt FROM profile WHERE id = 1`;
 const JOB = `SELECT id, employer, title, status, start_date AS startDate, end_date AS endDate, base_cents AS baseCents, monthly_cents AS monthlyCents, hourly_cents AS hourlyCents, hours_per_week AS hoursPerWeek,
   bonus_target_pct AS bonusTargetPct, signing_bonus_cents AS signingBonusCents, relocation_cents AS relocationCents, note, state,
-  created_at AS createdAt, updated_at AS updatedAt FROM jobs`;
+  pay_schedule AS paySchedule, pay_days AS payDays, created_at AS createdAt, updated_at AS updatedAt FROM jobs`;
+const jobRows = (rows: unknown[]): Job[] => (rows as (Omit<Job, 'payDays'> & { payDays: string | null })[])
+  .map((j) => ({ ...j, payDays: j.payDays ? JSON.parse(j.payDays) as number[] : null }));
 const GRANT = `SELECT id, job_id AS jobId, kind, shares, value_cents AS valueCents, strike_cents AS strikeCents, grant_date AS grantDate,
   cliff_months AS cliffMonths, vest_months AS vestMonths, vest_every_months AS vestEveryMonths FROM equity_grants`;
 
@@ -16,7 +19,7 @@ const GRANT = `SELECT id, job_id AS jobId, kind, shares, value_cents AS valueCen
 const STUB = `SELECT id, job_id AS jobId, pay_date AS payDate, period_start AS periodStart, period_end AS periodEnd, gross_cents AS grossCents,
   federal_cents AS federalCents, state_cents AS stateCents, social_security_cents AS socialSecurityCents, medicare_cents AS medicareCents,
   retirement_cents AS retirementCents, other_deductions_cents AS otherDeductionsCents, other_pay_cents AS otherPayCents, net_cents AS netCents,
-  ytd_gross_cents AS ytdGrossCents, state, (SELECT json_group_array(t.id ORDER BY t.date, t.id) FROM pay_stub_deposits d JOIN transactions t ON t.id = d.transaction_id
+  ytd_gross_cents AS ytdGrossCents, state, kind, (SELECT json_group_array(t.id ORDER BY t.date, t.id) FROM pay_stub_deposits d JOIN transactions t ON t.id = d.transaction_id
     AND t.removed_at IS NULL WHERE d.stub_id = pay_stubs.id) AS transactionIds, (SELECT json_group_array(json_object('state', l.state, 'withheldCents', l.withheld_cents,
     'wagesCents', l.wages_cents) ORDER BY l.rowid) FROM pay_stub_states l WHERE l.stub_id = pay_stubs.id) AS states, created_at AS createdAt FROM pay_stubs`;
 const stubRows = (rows: unknown[]): PayStub[] => (rows as (Omit<PayStub, 'transactionIds' | 'states'> & { transactionIds: string; states: string })[])
@@ -121,13 +124,13 @@ export function putProfile(db: Db, body: PutProfileBody, nowIso: string): Profil
 }
 
 export function listJobs(db: Db): Job[] {
-  return db.prepare(`${JOB} ORDER BY created_at DESC, id`).all() as Job[];
+  return jobRows(db.prepare(`${JOB} ORDER BY created_at DESC, id`).all());
 }
 
 export const getGrant = (db: Db, jobId: string, id: string) => db.prepare(`${GRANT} WHERE job_id = ? AND id = ?`).get(jobId, id) as EquityGrant | undefined;
 
 export function getJob(db: Db, id: string, today: string): JobDetail | null {
-  const job = db.prepare(`${JOB} WHERE id = ?`).get(id) as Job | undefined;
+  const job = jobRows(db.prepare(`${JOB} WHERE id = ?`).all(id))[0];
   if (!job) return null;
   const grants = db.prepare(`${GRANT} WHERE job_id = ? ORDER BY grant_date, id`).all(id) as EquityGrant[];
   // a declined offer never vests; nothing vests after the job ends
@@ -135,7 +138,14 @@ export function getJob(db: Db, id: string, today: string): JobDetail | null {
     .sort((a, b) => a.date.localeCompare(b.date)).slice(0, 4);
   const stubs = stubRows(db.prepare(`${STUB} WHERE job_id = ? ORDER BY pay_date DESC, created_at DESC, id`).all(id));
   const forms = db.prepare(`${FORM} WHERE job_id = ? ORDER BY year DESC, payer, id`).all(id) as TaxForm[];
-  return { ...job, grants, nextVests, stubs, forms, w4: getW4(db, id), stateW4s: stateW4Rows(db.prepare(`${STATE_W4} WHERE job_id = ? ORDER BY state`).all(id)) };
+  const regular = stubs.filter((s) => s.kind === 'regular');
+  const payDates = regular.map((s) => s.payDate).reverse();
+  const proposedPaySchedule = job.paySchedule ? undefined : proposeSchedule(job, payDates, regular[0]);
+  const proposedPayDays = job.payDays ? null : proposePayDays(job.paySchedule ?? proposedPaySchedule!, payDates);
+  // newest first: the earliest stub marked final
+  const final = stubs.findLast((s) => s.kind === 'final');
+  return { ...job, grants, nextVests, stubs, forms, w4: getW4(db, id), stateW4s: stateW4Rows(db.prepare(`${STATE_W4} WHERE job_id = ? ORDER BY state`).all(id)),
+    ...(proposedPaySchedule && { proposedPaySchedule }), ...(proposedPayDays && { proposedPayDays }), ...(final && stubs[0]!.payDate > final.payDate && { stubAfterFinal: true }) };
 }
 
 /** Vest events dated after `after`: the cliff vests everything accrued through it, then one event every vestEveryMonths counted from the

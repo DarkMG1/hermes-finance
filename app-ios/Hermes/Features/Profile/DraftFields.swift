@@ -15,6 +15,8 @@ struct DraftField<B> {
         case flag(WritableKeyPath<B, Bool?>)
         /// a pay stub's state lines, one per text line: code|withheld|wages
         case lines(WritableKeyPath<B, [StubStateLine]>)
+        /// a job's pay days, as "15, last"
+        case days(WritableKeyPath<B, [Int]?>)
     }
 
     let key: String
@@ -32,6 +34,7 @@ struct DraftField<B> {
         case .flag(let p): body[keyPath: p].map { $0 ? "yes" : "no" } ?? ""
         case .lines(let p): body[keyPath: p].map { [$0.state ?? "", FieldText.cents($0.withheldCents), FieldText.cents($0.wagesCents)].joined(separator: "|") }
             .joined(separator: "\n")
+        case .days(let p): PaySchedule.daysText(body[keyPath: p])
         }
     }
 
@@ -69,6 +72,7 @@ struct DraftField<B> {
         case .text(let p), .choice(let p, _): return put(p) { $0 }
         case .code(let p): return put(p, FieldText.code)
         case .flag(let p): return put(p) { $0 == "yes" }
+        case .days(let p): return put(p, PaySchedule.days)
         case .lines(let p):
             guard let lines = Self.lines(text) else { return false }
             body[keyPath: p] = lines
@@ -87,6 +91,7 @@ struct DraftField<B> {
         case .date: FieldText.date(t) != nil
         case .text, .code, .choice, .flag: true
         case .lines: Self.lines(t) != nil
+        case .days: PaySchedule.days(t) != nil
         }
     }
 
@@ -98,6 +103,7 @@ struct DraftField<B> {
         case .date: "Enter a date like 2026-01-31"
         case .text, .code, .choice, .flag: ""
         case .lines: "Each state needs a code; amounts like 1,234.56"
+        case .days: "Days of the month like 15, last"
         }
     }
 
@@ -161,7 +167,7 @@ struct DraftFields<B>: View {
         case .whole: .numberPad
         case .number: .decimalPad
         case .date: .numbersAndPunctuation
-        case .text, .code, .choice, .flag, .lines: .default
+        case .text, .code, .choice, .flag, .lines, .days: .default
         }
     }
 }

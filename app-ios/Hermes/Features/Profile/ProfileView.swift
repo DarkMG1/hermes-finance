@@ -170,10 +170,11 @@ struct ProfileView: View {
         }
         .profileCapture($adding) { await load() }
         .sheet(isPresented: $addingJob) {
-            EditForm(title: "New job", fields: JobDetailView.fields, original: Self.newJob) { body, key in
+            EditForm(title: "New job", fields: JobDetailView.fields, original: Self.newJob,
+                     check: { $0.payDaysProblem(from: Self.newJob) }, save: { body, key in
                 _ = try await model.client?.createJob(body, idempotencyKey: key)
                 await load()
-            }
+            })
         }
         .sheet(isPresented: $editingAboutMe) {
             if let profile { AboutMeForm(profile: profile) { await load() } }

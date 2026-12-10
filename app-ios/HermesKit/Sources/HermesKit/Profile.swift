@@ -41,7 +41,47 @@ public struct CreateJobBody: Codable, Sendable, Equatable {
     public var note: String?
     /// the state it's worked in; nil: where the owner lives (and from a server before it)
     public var state: String?
+    /// weekly, biweekly, semimonthly or monthly; nil: none stated yet (and from a server before it)
+    public var paySchedule: String?
+    /// days of the month for semimonthly (two) and monthly (one); 31 is the month's last day
+    public var payDays: [Int]?
     public init() {}
+
+    /// Pay days typed with no schedule picked confirm the proposed one.
+    public func scheduled(proposed: String?) -> CreateJobBody {
+        var body = self
+        if paySchedule == nil, payDays != nil { body.paySchedule = proposed }
+        return body
+    }
+
+    /// Why the server would refuse these pay days. Days left as `original` has them are not sent: a new schedule alone clears them there.
+    public func payDaysProblem(from original: CreateJobBody) -> String? {
+        guard let payDays, payDays != original.payDays else { return nil }
+        switch paySchedule {
+        case nil: return "Pick the pay schedule first"
+        case "semimonthly": return payDays.count == 2 ? nil : "Twice a month has two pay days"
+        case "monthly": return payDays.count == 1 ? nil : "Every month has one pay day"
+        default: return "Only twice a month and every month have pay days"
+        }
+    }
+}
+
+/// How often a job pays, as the server's raw strings.
+public enum PaySchedule {
+    public static let options: [(value: String, label: String)] = [
+        ("weekly", "Every week"), ("biweekly", "Every two weeks"), ("semimonthly", "Twice a month"), ("monthly", "Every month"),
+    ]
+
+    public static func label(_ value: String?) -> String? { options.first { $0.value == value }?.label }
+
+    public static func daysText(_ days: [Int]?) -> String { (days ?? []).map { $0 == 31 ? "last" : String($0) }.joined(separator: ", ") }
+
+    /// One or two different days of the month, 1 to 31 or "last", sorted; nil for anything else.
+    public static func days(_ text: String) -> [Int]? {
+        let words = text.lowercased().split { $0 == "," || $0.isWhitespace }.filter { $0 != "and" }
+        let days = words.compactMap { $0 == "last" ? 31 : Int($0).flatMap { (1...31).contains($0) ? $0 : nil } }
+        return days.count == words.count && (1...2).contains(days.count) && Set(days).count == days.count ? days.sorted() : nil
+    }
 }
 
 public struct GrantBody: Codable, Sendable, Equatable {
@@ -79,7 +119,22 @@ public struct PayStubBody: Codable, Sendable, Equatable {
     public var state: String?
     /// every state income tax line, first first; nil from a server before them
     public var states: [StubStateLine]?
+    /// regular, bonus or final; nil from a server before kinds, and on a read whose page shows neither a bonus nor a final-pay line
+    public var kind: String?
+    /// write-only, from a read: the schedule the stub shows, which the server gives its job when the job has none
+    public var paySchedule: String?
     public init() {}
+
+    public static let kinds: [(value: String, label: String)] = [("regular", "Regular"), ("bonus", "Bonus"), ("final", "Final")]
+
+    /// The kind an edit shows; setting what it already shows writes nothing, so a stub from an older server sends no kind until changed.
+    public var kindOrRegular: String? {
+        get { kind ?? "regular" }
+        set { if newValue != kindOrRegular { kind = newValue } }
+    }
+
+    /// The kind a review starts from: a re-read that shows none keeps the saved stub's.
+    public static func reviewKind(read: String?, saved: String?) -> String { read ?? saved ?? "regular" }
 
     /// The lines an edit starts from (a stub from before them has its single state as one). Setting them sets state and stateCents too;
     /// one line without printed wages keeps the single fields alone, so a server from before the lines takes it; no lines clear all three.
@@ -252,8 +307,16 @@ public struct JobDetail: Codable, Sendable, Equatable {
     public let w4: W4Body?
     /// by state; none from a server before 2.2.1
     public let stateW4s: [StateW4Body]
+    /// the schedule guessed from the regular stubs while none is stored, and the pay days while none are
+    public let proposedPaySchedule: String?
+    public let proposedPayDays: [Int]?
+    /// the latest stub, when the job has left and a check is still projected: is it the final one?
+    public let suggestFinalStubId: String?
+    public let stubAfterFinal: Bool
 
-    private enum Keys: String, CodingKey { case grants, nextVests, stubs, forms, w4, stateW4s }
+    private enum Keys: String, CodingKey {
+        case grants, nextVests, stubs, forms, w4, stateW4s, proposedPaySchedule, proposedPayDays, suggestFinalStubId, stubAfterFinal
+    }
 
     public init(from decoder: Decoder) throws {
         job = try Job(from: decoder)
@@ -264,6 +327,10 @@ public struct JobDetail: Codable, Sendable, Equatable {
         forms = try c.decode([TaxForm].self, forKey: .forms)
         w4 = try c.decodeIfPresent(W4Body.self, forKey: .w4)
         stateW4s = try c.decodeIfPresent([StateW4Body].self, forKey: .stateW4s) ?? []
+        proposedPaySchedule = try c.decodeIfPresent(String.self, forKey: .proposedPaySchedule)
+        proposedPayDays = try c.decodeIfPresent([Int].self, forKey: .proposedPayDays)
+        suggestFinalStubId = try c.decodeIfPresent(String.self, forKey: .suggestFinalStubId)
+        stubAfterFinal = try c.decodeIfPresent(Bool.self, forKey: .stubAfterFinal) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -275,9 +342,36 @@ public struct JobDetail: Codable, Sendable, Equatable {
         try c.encode(forms, forKey: .forms)
         try c.encodeIfPresent(w4, forKey: .w4)
         try c.encode(stateW4s, forKey: .stateW4s)
+        try c.encodeIfPresent(proposedPaySchedule, forKey: .proposedPaySchedule)
+        try c.encodeIfPresent(proposedPayDays, forKey: .proposedPayDays)
+        try c.encodeIfPresent(suggestFinalStubId, forKey: .suggestFinalStubId)
+        try c.encode(stubAfterFinal, forKey: .stubAfterFinal)
     }
 
     public subscript<T>(dynamicMember path: KeyPath<CreateJobBody, T>) -> T { job.fields[keyPath: path] }
+
+    /// twice a month or monthly: the schedules with pay days
+    private var schedule: (value: String, hasDays: Bool)? {
+        (job.fields.paySchedule ?? proposedPaySchedule).map { ($0, ["semimonthly", "monthly"].contains($0)) }
+    }
+
+    /// What Confirm saves: the job with what is proposed where nothing is stored; nil with nothing to confirm.
+    public var confirmedSchedule: CreateJobBody? {
+        var body = job.fields
+        body.paySchedule = schedule?.value
+        if schedule?.hasDays == true { body.payDays = body.payDays ?? proposedPayDays }
+        return body == job.fields ? nil : body
+    }
+
+    /// Twice a month or monthly with no pay days stored or proposed: the projection assumes them, so the owner should set them.
+    public var payDaysUnset: Bool { schedule?.hasDays == true && job.fields.payDays == nil && proposedPayDays == nil }
+
+    /// The Pay schedule row: what is stored, a guess ending in "confirm?", or assumed days said to be assumed; nil with no schedule at all.
+    public var payScheduleText: String? {
+        guard let schedule else { return nil }
+        let days = (job.fields.payDays ?? proposedPayDays).map(PaySchedule.daysText) ?? (schedule.value == "monthly" ? "day not set" : "assuming 15, last")
+        return (PaySchedule.label(schedule.value) ?? schedule.value) + (schedule.hasDays ? " · \(days)" : "") + (confirmedSchedule == nil ? "" : ": confirm?")
+    }
 }
 
 public struct TaxYears: Codable, Sendable, Equatable {

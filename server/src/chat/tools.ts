@@ -106,9 +106,11 @@ const clip = (text: string): string => {
 
 const PROFILE: [string, Entry][] = [
   entry('profile', "The owner's own details: state, filing status, birth year, dependents, retirement saving, HSA, whether a full-time student and whether someone else can claim them as a dependent this year, and a note; fields are null until set.", Empty, (d) => getProfile(d.db)),
-  entry('jobs', 'Jobs (current, past or offer) with yearly or monthly salary or hourly rate and weekly hours, bonus and equity; give id for one job in full with its equity grants, next vest dates, pay stubs, tax forms, W-4 and state withholding forms.',
+  entry('jobs', 'Jobs (current, past or offer) with yearly or monthly salary or hourly rate and weekly hours, bonus and equity; give id for one job in full with its equity grants, next vest dates, pay stubs, tax forms, W-4 and state withholding forms. '
+    + "A job has paySchedule (weekly, biweekly, semimonthly or monthly) and payDays (days of the month, 31 = the last day); when none is stored, proposedPaySchedule and proposedPayDays are Hermes's guess from its stubs, not yet confirmed by the owner.",
     z.object({ id: z.string().min(1).optional() }).strict(), (d, q, today) => (q.id ? getJob(d.db, q.id, today) : listJobs(d.db))),
-  entry('pay_stubs', 'Pay stubs newest first, optionally for one job (jobId) and pay dates from/to, with ytd: year-to-date totals per job and calendar year (all stubs of that job from Jan 1 through the latest returned pay date that year, even when from is later). Each stub has the state its income tax went to. For a question about withholding, also open the job (jobs with id): its W-4 and state withholding forms explain what was withheld.',
+  entry('pay_stubs', 'Pay stubs newest first, optionally for one job (jobId) and pay dates from/to, with ytd: year-to-date totals per job and calendar year (all stubs of that job from Jan 1 through the latest returned pay date that year, even when from is later). Each stub has the state its income tax went to. For a question about withholding, also open the job (jobs with id): its W-4 and state withholding forms explain what was withheld. '
+    + "Each stub has a kind: regular, bonus (a one-off that pays for no days) or final (the job's last check; nothing more is projected for that job).",
     z.object({ from: Day, to: Day, jobId: z.string().min(1).optional() }).strict(), (d, q) => payStubs(d.db, q)),
   entry('tax_years', 'Tax returns and W-2/1099 forms by year, with the federal effective tax rate. claimedAsDependent on a return: someone could claim the owner as a dependent that year (it also shows as a dependent-sized standard deduction or exemption).', Empty, (d) => taxYears(d.db)),
 ];

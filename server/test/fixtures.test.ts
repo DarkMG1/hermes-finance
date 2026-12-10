@@ -57,4 +57,12 @@ test('fixtures satisfy the shared contract', async () => {
   assert.deepEqual([lots.lots.map((l) => l.entryId ?? null), lots.unresolved.map((u) => u.quantity)], [[null, 'entry-1'], [4]]);
   assert.ok(TaxWhatIf.parse(f['tax-what-if.json']).sales.every((x) => x.term !== 'short' || x.longTermOn));
   for (const kind of ['tax-return', 'tax-form', 'pay-stub', 'offer', 'w4', 'state-w4']) assert.equal(ProfileReadResult.parse(f[`profile-read-${kind}.json`]).kind, kind.replace('-', '_'));
+  // what the Swift decode tests of the pay schedule and stub kind read
+  const read = f['profile-read-pay-stub.json'] as { draft: Record<string, unknown>; stubs: { draft: Record<string, unknown> }[] };
+  assert.deepEqual([read.draft, ...read.stubs.map((s) => s.draft)].map((d) => [d.kind, d.paySchedule]), Array(3).fill(['bonus', 'biweekly']));
+  const offer = (f['profile-read-offer.json'] as { draft: Record<string, unknown> }).draft;
+  assert.deepEqual([offer.paySchedule, offer.payDays], ['semimonthly', [15, 31]]);
+  const job = f['job.json'] as Record<string, unknown> & { stubs: { kind: string }[] };
+  assert.deepEqual([job.paySchedule, job.payDays, job.proposedPaySchedule, job.stubs[0]!.kind], [null, null, 'biweekly', 'regular']);
+  assert.deepEqual(['proposedPayDays', 'suggestFinalStubId', 'stubAfterFinal'].filter((k) => k in job), []);
 });

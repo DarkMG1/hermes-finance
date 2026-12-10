@@ -16,6 +16,7 @@
     "netCents": 302500,
     "ytdGrossCents": 2520000,
     "state": "XA",
+    "kind": "regular",
     "transactionIds": [],
     "states": [],
     "createdAt": "seed"

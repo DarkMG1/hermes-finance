@@ -14,6 +14,8 @@
   "relocationCents": null,
   "note": null,
   "state": null,
+  "paySchedule": null,
+  "payDays": null,
   "createdAt": "seed",
   "updatedAt": "seed",
   "grants": [
@@ -74,6 +76,7 @@
       "netCents": 300000,
       "ytdGrossCents": 2520000,
       "state": "XA",
+      "kind": "regular",
       "transactionIds": [
         "txn-2"
       ],
@@ -132,5 +135,6 @@
       "exempt": false,
       "updatedAt": "2026-03-15T12:00:00.000Z"
     }
-  ]
+  ],
+  "proposedPaySchedule": "biweekly"
 }
