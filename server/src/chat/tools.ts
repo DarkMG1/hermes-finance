@@ -8,7 +8,7 @@ import { getRecurring } from '../recurring.ts';
 import { getPerson, listPeople } from '../people.ts';
 import { openItems, receiptIds, settlePerson } from '../ious.ts';
 import { getNetWorth } from '../networth.ts';
-import { localDay } from '../days.ts';
+import { addDays, localDay } from '../days.ts';
 import { getHoldingHistory, getInvestments } from '../investments.ts';
 import { getJob, getProfile, listJobs, payStubs, taxYears } from '../profile.ts';
 import { openYears, project, whatIf } from '../tax/projection.ts';
@@ -48,6 +48,27 @@ const entry = <T extends z.ZodType>(name: string, description: string, schema: T
   input_schema = jsonSchema(schema)): [string, Entry] =>
   [name, { def: { name, description, input_schema }, schema, run: run as Entry['run'] }];
 
+/** Loan payments in two or more of the last three months that land on no visible linked loan account: a debt net worth may not see. A payment is a
+ *  posted money-out row the bank calls a loan payment or the owner filed under a loan category; not a transfer, and not one a card received.
+ *  shortcut: a linked loan account that reports no balance still takes its payments off this list; upgrade if such an account turns up. */
+const untrackedDebt = (db: Deps['db'], today: string) => (db.prepare(`SELECT count(DISTINCT substr(t.date, 1, 7)) FROM transactions t
+  JOIN accounts a ON a.id = t.account_id LEFT JOIN categories k ON k.id = t.category_id
+  WHERE t.removed_at IS NULL AND t.pending = 0 AND t.amount_cents < 0 AND t.date BETWEEN ? AND ? AND a.type = 'depository' AND a.hidden = 0 AND coalesce(k.is_transfer, 0) = 0
+    AND (k.name LIKE '%loan%' OR (k.id IS NULL AND t.plaid_category GLOB 'LOAN_PAYMENTS*' AND t.plaid_category <> 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT'))
+    AND NOT EXISTS (SELECT 1 FROM transactions o JOIN accounts b ON b.id = o.account_id WHERE b.hidden = 0 AND o.removed_at IS NULL AND o.pending = 0
+      AND (b.type = 'loan' OR (b.type = 'credit' AND (o.plaid_category IS NULL OR o.plaid_category GLOB 'LOAN_PAYMENTS*'))) AND o.amount_cents = -t.amount_cents AND o.date BETWEEN date(t.date, '-3 days') AND date(t.date, '+7 days'))`).pluck().get(addDays(today, -90), today) as number) >= 2;
+/** A security named by id or by ticker: its ids. heldIn: only that account's holdings with shares (a sale); otherwise any security with the ticker. */
+const securityIds = (db: Deps['db'], security: string, heldIn?: string): string[] => (db.prepare('SELECT 1 FROM securities WHERE id = ?').get(security) ? [security]
+  : heldIn === undefined ? db.prepare('SELECT id FROM securities WHERE upper(ticker) = upper(?)').pluck().all(security) as string[]
+    : db.prepare(`SELECT DISTINCT s.id FROM securities s JOIN holdings h ON h.security_id = s.id
+        WHERE h.quantity > 0 AND h.account_id = ? AND upper(s.ticker) = upper(?)`).pluck().all(heldIn, security) as string[]);
+/** A what-if sale may name its security by ticker; one that fits several holdings is refused, one that fits none is left for the plan to block. */
+const byTicker = (db: Deps['db'], change: TaxWhatIfChange): TaxWhatIfChange => (change.sell ? { ...change, sell: change.sell.map((s) => {
+  const ids = securityIds(db, s.securityId, s.accountId);
+  if (ids.length > 1) throw new ApiError(400, 'INVALID_REQUEST', `securityId: ${ids.length} holdings in this account have the ticker ${s.securityId}; use a securityId from tax_lots`, 'securityId');
+  return ids.length ? { ...s, securityId: ids[0]! } : s;
+}) } : change);
+
 const MONEY: [string, Entry][] = [
   entry('spending', 'Money in, out and net for a month or year, with spending by category (out is spending, refunds reduce it); same numbers as the Spending tab.', SpendingQuery,
     (d, q) => getSpending(d.db, q), {
@@ -75,9 +96,9 @@ const MONEY: [string, Entry][] = [
         .map((p) => ({ personId: p.id, name: p.name, items: openItems(settlePerson(d.db, p.id), receipts) }))
         .filter((p) => p.items.length);
     }),
-  entry('net_worth', 'Daily net worth history over a range with the current value and the change, hidden accounts left out; give accountIds (from accounts) and/or type for those accounts\' daily balance alone, e.g. to find which account moved.',
+  entry('net_worth', 'Daily net worth history over a range with the current value and the change, hidden accounts left out; give accountIds (from accounts) and/or type for those accounts\' daily balance alone, e.g. to find which account moved. possibleUntrackedDebt (whole net worth only): loan payments keep going out that land on no linked loan account, so a debt may be missing from net worth; say so when you state net worth.',
     NetWorthQuery.extend({ accountIds: z.array(z.string().min(1)).min(1).max(50).optional(), type: z.enum(['depository', 'credit', 'loan', 'investment', 'other']).optional() }).strict(),
-    (d, { range, ...filter }, today) => getNetWorth(d.db, range, today, filter)),
+    (d, { range, ...filter }, today) => ({ ...getNetWorth(d.db, range, today, filter), ...(!filter.accountIds && !filter.type && untrackedDebt(d.db, today) ? { possibleUntrackedDebt: true } : {}) })),
   entry('investments', 'Investment holdings with value, cost basis and gain; give holding (a holding key) for that holding\'s value history over range (default 1y). Trades, dividends and contributions are in investment_activity, not in transactions.',
     z.object({ holding: z.string().min(1).optional(), range: Range.optional() }).strict(),
     (d, q, today) => (q.holding ? getHoldingHistory(d.db, q.holding, q.range ?? '1y', today) : getInvestments(d.db))),
@@ -109,30 +130,31 @@ const ENTRIES = new Map<string, Entry>([
   entry('tax_projection', 'Use for tax questions. The owner\'s projected tax for a year (default: the first open year, the prior year until Apr 15): withholding, balance due or refund, ways to save and heads-up items, with the assumptions behind it. complete false: a state return has no figures, so its tax is missing from combinedBalanceCents (say so). Use it for any tax amount. ' + CENTS,
     z.object({ year: z.number().int().min(2000).max(2100).optional() }).strict(),
     (d, q, today) => once(project(d, q.year ?? openYears(today)[0]!, today))),
-  entry('tax_what_if', 'Use for tax questions. The tax projection for a year before and after a change (sell shares by account and security, extra withholding, scenario edits), with the change in the combined balance (deltaCents, positive is better) and the planned sales (term, wash-sale disallowed loss, and longTermOn: the first day a short-term lot would be long-term). A sale it marks blocked changes nothing: say what is missing. ' + CENTS,
+  entry('tax_what_if', 'Use for tax questions. The tax projection for a year before and after a change (sell shares by account and security: securityId as in tax_lots or investment_activity, or the ticker; extra withholding; scenario edits), with the change in the combined balance (deltaCents, positive is better) and the planned sales (term, wash-sale disallowed loss, and longTermOn: the first day a short-term lot would be long-term). A sale it marks blocked changes nothing: say what is missing. ' + CENTS,
     z.object({ year: z.number().int().min(2000).max(2100), change: TaxWhatIfChange }).strict(),
     (d, q, today) => {
-      const r = whatIf(d, q.year, today, q.change);
+      const r = whatIf(d, q.year, today, byTicker(d.db, q.change));
       return { ...r, before: once(r.before), after: once(r.after) };
     }),
-  entry('investment_activity', 'Stored investment transactions (buys, sells, dividends, contributions) newest first with ticker and account name, filtered by dates, accountId or type, plus sales: realized sales in the range with term and wash-sale disallowed loss. cashCents is cash in (+) or out (-) of the account. ' + CENTS,
+  entry('investment_activity', 'Stored investment transactions (buys, sells, dividends, contributions) newest first with ticker and account name, filtered by dates, accountId or type, plus sales: realized sales in the range with term and wash-sale disallowed loss. cashCents is cash in (+) or out (-) of the account. quantity is in shares: an option contract counts as 100. imported: the row came from a broker report the owner imported. In a Roth IRA a cash row with subtype contribution that is not imported is the broker\'s match on a deposit, not the owner\'s own deposit; an imported one is the owner\'s deposit (tax_projection has the owner\'s contributions). ' + CENTS,
     z.object({ from: Day.optional(), to: Day.optional(), accountId: z.string().min(1).optional(), type: z.string().min(1).optional() }).strict(),
     (d, q, today) => {
       const rows = d.db.prepare(`SELECT t.id, t.date, t.type, t.subtype, t.quantity, -t.amount_cents AS cashCents, t.price_cents AS priceCents, t.account_id AS accountId, a.name AS account,
-          t.security_id AS securityId, s.ticker, s.name AS securityName
+          t.security_id AS securityId, s.ticker, s.name AS securityName, t.source IS NOT NULL AS imported
         FROM investment_transactions t JOIN accounts a ON a.id = t.account_id LEFT JOIN securities s ON s.id = t.security_id
         WHERE (? IS NULL OR t.date >= ?) AND (? IS NULL OR t.date <= ?) AND (? IS NULL OR t.account_id = ?) AND (? IS NULL OR t.type = ?)
         ORDER BY t.date DESC, t.id DESC`).all(...[q.from, q.to, q.accountId, q.type].flatMap((v) => [v ?? null, v ?? null]));
       const sales = buildLots(d.db, today).sales.filter((x) => (!q.from || x.date >= q.from) && (!q.to || x.date <= q.to) && (!q.accountId || x.accountId === q.accountId));
       const tickers = new Map((d.db.prepare('SELECT id, ticker FROM securities').all() as { id: string; ticker: string | null }[]).map((r) => [r.id, r.ticker]));
       const accounts = new Map((d.db.prepare('SELECT id, name FROM accounts').all() as { id: string; name: string }[]).map((r) => [r.id, r.name]));
-      return { transactions: rows, sales: sales.map((x) => ({ ...x, ticker: tickers.get(x.securityId) ?? null, account: accounts.get(x.accountId) ?? null })) };
+      return { transactions: (rows as { imported: number }[]).map((r) => ({ ...r, imported: !!r.imported })), sales: sales.map((x) => ({ ...x, ticker: tickers.get(x.securityId) ?? null, account: accounts.get(x.accountId) ?? null })) };
     }),
-  entry('tax_lots', 'Tax lots as {lots, methods, inferred, basisMatched, unresolved}, optionally for one account or security. lots: shares with acquired date, quantity, cost and whether the lot is known, entered or unverified (unverified: bought before the trade history, or the history doesn\'t match the holding; such shares can\'t be planned for a sale). methods: each account\'s lot-matching method (fifo, hifo or specific); inferred: true when the owner didn\'t set it; basisMatched: the inferred method reproduces the broker\'s cost basis (false: FIFO by default). unresolved: all shares bought before the trade history that no entered lot covers, per account and security where past sales took some (a fully sold position too; transfers out are no sale): those sales count no gain until the owner enters their purchase date and cost on the Tax screen. ' + CENTS,
+  entry('tax_lots', 'Tax lots as {lots, methods, inferred, basisMatched, unresolved}, optionally for one account or security (securityId or a ticker). lots: shares with acquired date, quantity, cost and whether the lot is known, entered or unverified (unverified: bought before the trade history, or the history doesn\'t match the holding; such shares can\'t be planned for a sale). methods: each account\'s lot-matching method (fifo, hifo or specific); inferred: true when the owner didn\'t set it; basisMatched: the inferred method reproduces the broker\'s cost basis (false: FIFO by default). unresolved: all shares bought before the trade history that no entered lot covers, per account and security where past sales took some (a fully sold position too; transfers out are no sale): those sales count no gain until the owner enters their purchase date and cost on the Tax screen. ' + CENTS,
     z.object({ accountId: z.string().min(1).optional(), securityId: z.string().min(1).optional() }).strict(),
     (d, q, today) => {
       const v = lotsView(buildLots(d.db, today));
-      const mine = (x: { accountId: string; securityId: string }) => (!q.accountId || x.accountId === q.accountId) && (!q.securityId || x.securityId === q.securityId);
+      const ids = q.securityId ? securityIds(d.db, q.securityId) : null;
+      const mine = (x: { accountId: string; securityId: string }) => (!q.accountId || x.accountId === q.accountId) && (!ids || ids.includes(x.securityId));
       const accounts = (r: Record<string, unknown>) => Object.fromEntries(Object.entries(r).filter(([id]) => !q.accountId || id === q.accountId));
       return { lots: v.lots.filter(mine), methods: accounts(v.methods), inferred: accounts(v.inferred), basisMatched: accounts(v.basisMatched), unresolved: v.unresolved.filter(mine) };
     }),

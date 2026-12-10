@@ -27,7 +27,7 @@ type Msg = { role: string; content: unknown };
 const bare = <T>(v: T): T => JSON.parse(JSON.stringify(v, (k, x: unknown) => (k === 'cache_control' ? undefined : x))) as T;
 const lastMessage = (body: Record<string, unknown>) => bare(body.messages as Msg[]).at(-1)!;
 const TZ = process.env.TZ ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
-const q = (t: string, day = '2026-03-15') => [{ type: 'text', text: t }, { type: 'text', text: `(Asked on ${day}, ${TZ}.)` }];
+const q = (t: string, day = '2026-03-15') => [{ type: 'text', text: t }, { type: 'text', text: `(Asked on ${day} at ${new Date(`${day}T12:00:00.000Z`).toTimeString().slice(0, 5)} ${new Date(`${day}T12:00:00.000Z`).toTimeString().slice(9, 17)}, ${TZ}.)` }];
 const ROUND_COST = toCents(costMicros('fake-chat-model', { input_tokens: 1000, output_tokens: 50 }));
 
 test('plain answer streams text and saves done', async () => {
@@ -497,7 +497,7 @@ test('a web search runs on the server: its line shows, its blocks and the cited 
     { type: 'content_block_stop', index: 2 }, ...searched(1)]], 'What is the 2026 IRA limit?');
   await s.run();
   const tools = s.fake.requests[0]!.tools as { name: string; type?: string; max_uses?: number }[];
-  assert.deepEqual(tools[0], { type: 'web_search_20260209', name: 'web_search', max_uses: 5 });
+  assert.deepEqual(tools[0], { type: 'web_search_20260209', name: 'web_search', max_uses: 8 });
   assert.match(JSON.stringify(s.fake.requests[0]!.system), /never put the owner's names, employers, amounts/);
   assert.deepEqual(s.events.filter((e) => e.type === 'tool'), [{ type: 'tool', name: 'web_search', label: 'Web search · 2026 IRA limit', input: { query: '2026 IRA limit' } }]);
   const done = s.events.at(-1) as { costCents: number };
@@ -706,4 +706,16 @@ test('an answer past the cost cap makes its next call the last one and saves wha
   await p.run();
   assert.equal(p.fake.requests.length, 1);
   assert.equal(getChat(p.db, p.chatId)!.messages[1]!.text, 'So far.');
+});
+
+test('a question carries its local day, time and UTC offset', () => {
+  const s = setup([]);
+  const zone = process.env.TZ;
+  process.env.TZ = 'Asia/Kolkata';
+  try {
+    const first = (replay(s.db, s.chatId, s.assistantId)[0]!.content as { text: string }[]).at(-1)!.text;
+    assert.equal(first, '(Asked on 2026-03-15 at 17:30 GMT+0530, Asia/Kolkata.)');
+  } finally {
+    if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone;
+  }
 });

@@ -7,6 +7,7 @@ import { RESULT_MAX, TOOLS, runTool, type ToolContext } from '../src/chat/tools.
 import { toolLabel } from '../src/chat/labels.ts';
 import { getExpenses, getSpending } from '../src/cashflow.ts';
 import { getNetWorth, localDay } from '../src/networth.ts';
+import { addDays } from '../src/days.ts';
 import { getInvestments } from '../src/investments.ts';
 import { getRecurring } from '../src/recurring.ts';
 import { listAccounts, listTransactions } from '../src/ledger.ts';
@@ -404,4 +405,96 @@ test('document tools refuse while the profile is locked', () => {
     const r = runTool(deps, name, input);
     assert.deepEqual([r.isError, /financial profile is locked/.test(r.content), r.images], [true, true, undefined]);
   }
+});
+
+test('net_worth flags a possible debt: loan payments in two months that land on no linked loan account', () => {
+  const { deps, db } = setup();
+  const today = localDay(deps.now()), last = addDays(today, -35);
+  const flagged = (q: object = {}) => (call(deps, 'net_worth', { range: '1m', ...q }) as { possibleUntrackedDebt?: boolean }).possibleUntrackedDebt;
+  const pay = (id: string, date: string, extra: object = { plaidCategory: 'LOAN_PAYMENTS_OTHER_PAYMENT' }) => seedTxn(db, { id, accountId: 'a1', date, amountCents: -5000, ...extra });
+  assert.equal(flagged(), undefined);
+  pay('one', today);
+  pay('old', '2025-06-01');
+  pay('card', last, { plaidCategory: 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT' });
+  pay('pending', last, { plaidCategory: 'LOAN_PAYMENTS_OTHER_PAYMENT', pending: true });
+  assert.equal(flagged(), undefined, 'one month of payments, an old one, a card payment and a pending one are not enough');
+  // a card payment the bank calls a loan payment: the card received it
+  seedAccount(db, { id: 'cc', type: 'credit' });
+  seedTxn(db, { id: 'paid', accountId: 'a1', date: last, amountCents: -7000, plaidCategory: 'LOAN_PAYMENTS_OTHER_PAYMENT' });
+  seedTxn(db, { id: 'got', accountId: 'cc', date: addDays(last, 2), amountCents: 7000 });
+  seedCategory(db, { id: 'c-move', name: 'Transfers', isTransfer: true });
+  pay('moved', last, { plaidCategory: 'LOAN_PAYMENTS_OTHER_PAYMENT', categoryId: 'c-move' });
+  pay('food', last, { plaidCategory: 'LOAN_PAYMENTS_OTHER_PAYMENT', categoryId: 'c-food' });
+  assert.equal(flagged(), undefined, 'a payment a card received, a transfer and a row the owner filed elsewhere are not loan payments');
+  // the owner's own loan category counts where the bank gave none
+  seedCategory(db, { id: 'c-loan', name: 'Loan Payment' });
+  pay('mine', last, { categoryId: 'c-loan' });
+  assert.equal(flagged(), true);
+  assert.equal(flagged({ type: 'depository' }), undefined, 'not on one kind of account');
+  assert.equal(flagged({ accountIds: ['a1'] }), undefined, 'not on chosen accounts');
+  // a visible linked loan the payments land on is already in net worth; a hidden one is not; another loan's payments still flag
+  seedAccount(db, { id: 'ln', type: 'loan', subtype: 'student', hidden: true });
+  seedTxn(db, { id: 'ln1', accountId: 'ln', date: today, amountCents: 5000 });
+  seedTxn(db, { id: 'refund', accountId: 'cc', date: today, amountCents: 5000, plaidCategory: 'GENERAL_MERCHANDISE_OTHER' });
+  assert.equal(flagged(), true, 'a hidden loan account is left out of net worth, and a card refund of the same amount is not the payment');
+  db.prepare("UPDATE accounts SET hidden = 0 WHERE id = 'ln'").run();
+  assert.equal(flagged(), undefined, 'this month\'s payment landed on the linked loan');
+  db.prepare("UPDATE accounts SET hidden = 1 WHERE id = 'a1'").run();
+  seedAccount(db, { id: 'a2', subtype: 'checking' });
+  assert.equal(flagged(), undefined);
+  db.prepare("UPDATE transactions SET account_id = 'a2' WHERE id = 'mine'").run();
+  seedTxn(db, { id: 'car', accountId: 'a1', date: today, amountCents: -9000, plaidCategory: 'LOAN_PAYMENTS_CAR_PAYMENT' });
+  assert.equal(flagged(), undefined, 'payments from a hidden account are not counted');
+  db.prepare("UPDATE transactions SET account_id = 'a2' WHERE id = 'car'").run();
+  assert.equal(flagged(), true, 'a second loan with no account');
+});
+
+test('tax_what_if and tax_lots take a ticker for a security held in the account; an id wins and two matches are refused', () => {
+  const { deps, db } = setup();
+  seedAccount(db, { id: 'br', type: 'investment', subtype: 'brokerage' });
+  seedAccount(db, { id: 'b2', type: 'investment', subtype: 'brokerage' });
+  const security = db.prepare("INSERT INTO securities (id, name, ticker, type, is_cash, updated_at) VALUES (?, 'Synthetic Fund', ?, 'etf', 0, 'x')");
+  const buy = db.prepare("INSERT INTO investment_transactions (id, account_id, security_id, date, type, subtype, quantity, amount_cents, updated_at) VALUES (?, ?, ?, '2025-01-05', 'buy', 'buy', 10, 100000, 'x')");
+  const hold = db.prepare("INSERT INTO holdings (account_id, security_id, quantity, price_cents, value_cents, cost_basis_cents, updated_at) VALUES (?, ?, ?, 12000, 120000, 100000, 'x')");
+  security.run('s1', 'SYNA');
+  security.run('s2', 'SYNA');
+  security.run('SYNB', 'SYNC');
+  security.run('s4', 'SYNB');
+  buy.run('i1', 'br', 's1');
+  hold.run('br', 's1', 10);
+  buy.run('i2', 'b2', 's2');
+  hold.run('b2', 's2', 10);
+  buy.run('i3', 'br', 'SYNB');
+  hold.run('br', 'SYNB', 10);
+  hold.run('br', 's4', 10);
+  hold.run('br', 's2', 0);
+  type Plan = { blocked: string | null; sales: { securityId: string; accountId: string }[] };
+  const sell = (securityId: string, accountId = 'br', lotIds?: string[]) => runTool(deps, 'tax_what_if', { year: 2026, change: { sell: [{ accountId, securityId, quantity: 4, ...(lotIds ? { lotIds } : {}) }] } }, UNLOCKED);
+  const plan = (...a: Parameters<typeof sell>) => JSON.parse(sell(...a).content) as Plan;
+  assert.deepEqual(plan('syna').sales.map((x) => [x.accountId, x.securityId]), [['br', 's1']], 'the ticker in the named account, whatever its case; a holding with no shares is not a match');
+  assert.deepEqual(plan('SYNA', 'b2').sales.map((x) => x.securityId), ['s2'], 'the same ticker is another security in another account');
+  assert.deepEqual(plan('syna'), plan('s1'));
+  assert.deepEqual(plan('SYNB').sales.map((x) => x.securityId), ['SYNB'], 'an id wins over a held security whose ticker is spelled the same');
+  assert.equal(plan('SYND').blocked, 'No current holding to sell');
+  const lot = (JSON.parse(runTool(deps, 'tax_lots', { accountId: 'br', securityId: 'SYNA' }, UNLOCKED).content) as { lots: { id: string; securityId: string }[] }).lots;
+  assert.deepEqual(lot.map((l) => l.securityId), ['s1'], 'tax_lots by ticker');
+  security.run('s6', 'SYNF');
+  db.prepare("INSERT INTO investment_transactions (id, account_id, security_id, date, type, subtype, quantity, amount_cents, updated_at) VALUES ('i6', 'br', 's6', '2025-02-05', 'buy', 'buy', 3, 30000, 'x'), ('i7', 'br', 's6', '2025-03-05', 'sell', 'sell', -3, -33000, 'x')").run();
+  assert.deepEqual(JSON.parse(runTool(deps, 'tax_lots', { securityId: 'synf' }, UNLOCKED).content), JSON.parse(runTool(deps, 'tax_lots', { securityId: 's6' }, UNLOCKED).content), 'a sold-out position by ticker');
+  assert.deepEqual(plan('SYNA', 'br', [lot[0]!.id]).sales.map((x) => x.securityId), ['s1'], 'chosen lots with a ticker');
+  db.prepare("UPDATE holdings SET quantity = 5 WHERE account_id = 'br' AND security_id = 's2'").run();
+  const twice = sell('SYNA');
+  assert.equal(twice.isError, true);
+  assert.match(twice.content, /2 holdings in this account have the ticker SYNA/);
+  assert.equal(JSON.parse(runTool(deps, 'tax_what_if', { year: 2026, change: {} }, UNLOCKED).content).blocked, null, 'a change with no sale passes through');
+});
+
+test('investment_activity says which rows the owner imported', () => {
+  const { deps, db } = setup();
+  seedAccount(db, { id: 'ro', type: 'investment', subtype: 'roth' });
+  const ins = db.prepare("INSERT INTO investment_transactions (id, account_id, security_id, date, type, subtype, quantity, amount_cents, source, updated_at) VALUES (?, 'ro', NULL, '2026-02-01', 'cash', 'contribution', 0, ?, ?, 'x')");
+  ins.run('match', -420, null);
+  ins.run('own', -42000, 'broker');
+  const rows = (call(deps, 'investment_activity', {}, UNLOCKED) as { transactions: { id: string; imported: boolean; cashCents: number }[] }).transactions;
+  assert.deepEqual(rows.map((r) => [r.id, r.imported, r.cashCents]).sort(), [['match', false, 420], ['own', true, 42000]]);
 });

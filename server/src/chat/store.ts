@@ -195,10 +195,10 @@ function trimTurn(turn: ApiMessage[]): ApiMessage[] {
   return out;
 }
 
-// the day a question was asked rides with it (not in the system prompt), so every replay of it is byte-identical; so does the profile lock
+// the day and time a question was asked ride with it (not in the system prompt), so every replay of it is byte-identical; so does the profile lock
 export const LOCKED_NOTE = `The financial profile is locked for this question: the ${[...PROFILE_TOOLS].join(', ')} tools refuse. If the question needs `
   + 'them, say the profile is locked and ask the owner to unlock it, then ask again.';
-const asked = (r: Row): Block => ({ type: 'text', text: `(Asked on ${localDay(new Date(r.created_at))}, ${process.env.TZ ?? Intl.DateTimeFormat().resolvedOptions().timeZone}.)`
+const asked = (r: Row): Block => ({ type: 'text', text: `(Asked on ${localDay(new Date(r.created_at))} at ${new Date(r.created_at).toTimeString().slice(0, 5)} ${new Date(r.created_at).toTimeString().slice(9, 17)}, ${process.env.TZ ?? Intl.DateTimeFormat().resolvedOptions().timeZone}.)`
   + (r.profile_locked ? ` ${LOCKED_NOTE}` : '') });
 
 /** The conversation as Anthropic messages. activeAssistantId (the answer being written) is left out but its question stays, so it is last. */
