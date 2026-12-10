@@ -47,8 +47,10 @@ export async function readProfile(deps: Deps, kind: ProfileKind, pages: Buffer[]
     const saved = deps.db.prepare('SELECT 1 FROM pay_stubs WHERE pay_date = ? AND gross_cents = ? AND net_cents = ?');
     const stubs = r.stubs.map((s) => {
       // never 'regular': a re-read then can't downgrade a kind the owner set
-      const draft = { ...s.draft, kind: s.draft.kind === 'regular' ? null : s.draft.kind };
-      return { ...clean({ draft, uncertain: s.uncertain }), saved: !!saved.get(draft.payDate, draft.grossCents, draft.netCents) };
+      // a reimbursement above the other pay read could not be saved: blank, and flagged for the owner
+      const over = (s.draft.reimbursementCents ?? 0) > (s.draft.otherPayCents ?? 0);
+      const draft = { ...s.draft, kind: s.draft.kind === 'regular' ? null : s.draft.kind, ...(over && { reimbursementCents: null }) };
+      return { ...clean({ draft, uncertain: over ? [...new Set([...s.uncertain, 'reimbursementCents'])] : s.uncertain }), saved: !!saved.get(draft.payDate, draft.grossCents, draft.netCents) };
     });
     return { kind: r.kind, draft: stubs[0]!.draft, uncertain: stubs[0]!.uncertain, stubs } as ProfileReadResult;
   } catch (e) {
@@ -70,6 +72,8 @@ const KINDS: Record<ProfileKind, [label: string, hints: string]> = {
   pay_stub: ['pay stub', 'The pages may hold several pay stubs: put each in stubs, in page order, once each (a stub over two pages is one entry). '
     + 'Amounts are for that stub\'s pay period; ytdGrossCents is the year-to-date gross. otherDeductionsCents: the sum of every deduction and tax '
     + 'without its own field (local tax, disability, insurance, HSA and the rest). otherPayCents: after-tax additions such as reimbursements. '
+    + 'reimbursementCents: the part of otherPayCents that repays expenses the employee paid (expense reimbursement, mileage, travel); never null: 0 when the stub has no reimbursement line; '
+    + 'a stipend or allowance is not one; never more than otherPayCents. '
     + 'Gross minus all deductions plus otherPayCents must equal netCents. states: every state income tax line on the stub, '
     + 'each with its 2-letter state code, withheldCents for this pay period (not year to date) and wagesCents: that state\'s taxable wages for this period when '
     + 'the stub prints them, else null. stateCents: the lines\' total; state: the first line\'s code. employer: the employer name. '

@@ -45,6 +45,8 @@ public struct CreateJobBody: Codable, Sendable, Equatable {
     public var paySchedule: String?
     /// days of the month for semimonthly (two) and monthly (one); 31 is the month's last day
     public var payDays: [Int]?
+    /// who pays back this job's expenses: a person from IOUs; nil: no one (and from a server before it)
+    public var reimburserPersonId: String?
     public init() {}
 
     /// Pay days typed with no schedule picked confirm the proposed one.
@@ -113,6 +115,8 @@ public struct PayStubBody: Codable, Sendable, Equatable {
     public var otherDeductionsCents: Int?
     /// after-tax additions (reimbursements, stipends)
     public var otherPayCents: Int?
+    /// the part of other pay that pays back expenses; nil: not stated (a stub from before it); a read's 0: the stub has no such line
+    public var reimbursementCents: Int?
     public var netCents: Int?
     public var ytdGrossCents: Int?
     /// the first state line's code; stateCents is the lines' total
@@ -131,6 +135,14 @@ public struct PayStubBody: Codable, Sendable, Equatable {
     public var kindOrRegular: String? {
         get { kind ?? "regular" }
         set { if newValue != kindOrRegular { kind = newValue } }
+    }
+
+    /// What a save sends: a new stub (`saved` nil) always states the reimbursement, an empty one as 0. An edit states it only once the
+    /// stub has: nil on a stub from before reimbursements stays nil (the job's list offers its other pay instead); a cleared one is 0.
+    public func stated(from saved: PayStubBody?) -> PayStubBody {
+        var body = self
+        if saved == nil || saved?.reimbursementCents != nil { body.reimbursementCents = reimbursementCents ?? 0 }
+        return body
     }
 
     /// The kind a review starts from: a re-read that shows none keeps the saved stub's.
@@ -162,6 +174,7 @@ public struct PayStubBody: Codable, Sendable, Equatable {
             return "Off by \(Money.format(abs(off))): gross minus deductions plus other pay is \(Money.format(net + off)), net is \(Money.format(net))"
         }
         if let ytd = ytdGrossCents, let gross = grossCents, ytd < gross { return "Gross year to date is less than gross pay" }
+        if let reimbursementCents, reimbursementCents > (otherPayCents ?? 0) { return "Reimbursement is more than other pay" }
         return nil
     }
 }
@@ -313,9 +326,16 @@ public struct JobDetail: Codable, Sendable, Equatable {
     /// the latest stub, when the job has left and a check is still projected: is it the final one?
     public let suggestFinalStubId: String?
     public let stubAfterFinal: Bool
+    /// who reimburses the job, when someone does
+    public let reimburser: Person?
+    /// the stubs whose single unsplit deposit can be split into pay and a payback from the reimburser, newest first
+    public let reimbursementSplits: [ReimbursementSplit]
+    /// ids of the stubs with a reimbursement that can't be offered: paid in several deposits, or the deposit no longer matches the net
+    public let reimbursementByHand: [String]?
 
     private enum Keys: String, CodingKey {
         case grants, nextVests, stubs, forms, w4, stateW4s, proposedPaySchedule, proposedPayDays, suggestFinalStubId, stubAfterFinal
+        case reimburser, reimbursementSplits, reimbursementByHand
     }
 
     public init(from decoder: Decoder) throws {
@@ -331,6 +351,9 @@ public struct JobDetail: Codable, Sendable, Equatable {
         proposedPayDays = try c.decodeIfPresent([Int].self, forKey: .proposedPayDays)
         suggestFinalStubId = try c.decodeIfPresent(String.self, forKey: .suggestFinalStubId)
         stubAfterFinal = try c.decodeIfPresent(Bool.self, forKey: .stubAfterFinal) ?? false
+        reimburser = try c.decodeIfPresent(Person.self, forKey: .reimburser)
+        reimbursementSplits = try c.decodeIfPresent([ReimbursementSplit].self, forKey: .reimbursementSplits) ?? []
+        reimbursementByHand = try c.decodeIfPresent([String].self, forKey: .reimbursementByHand)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -346,9 +369,20 @@ public struct JobDetail: Codable, Sendable, Equatable {
         try c.encodeIfPresent(proposedPayDays, forKey: .proposedPayDays)
         try c.encodeIfPresent(suggestFinalStubId, forKey: .suggestFinalStubId)
         try c.encode(stubAfterFinal, forKey: .stubAfterFinal)
+        try c.encodeIfPresent(reimburser, forKey: .reimburser)
+        try c.encode(reimbursementSplits, forKey: .reimbursementSplits)
+        try c.encodeIfPresent(reimbursementByHand, forKey: .reimbursementByHand)
     }
 
     public subscript<T>(dynamicMember path: KeyPath<CreateJobBody, T>) -> T { job.fields[keyPath: path] }
+
+    /// Under the Reimbursed by row: what the owner has to do before reimbursements can be tracked; nil with nothing to do.
+    public var reimburserNote: String? {
+        if let reimburser, reimburser.archived { return "\(reimburser.name) is archived: pick someone else" }
+        // a stub from before reimbursements states none: its other pay is what the list would offer
+        let stated = stubs.contains { ($0.reimbursementCents ?? $0.otherPayCents ?? 0) > 0 }
+        return job.fields.reimburserPersonId == nil && stated ? "Pick who reimburses you to track this" : nil
+    }
 
     /// twice a month or monthly: the schedules with pay days
     private var schedule: (value: String, hasDays: Bool)? {
@@ -395,6 +429,21 @@ public struct PayStubSummary: Codable, Sendable, Hashable {
 public struct PayStubMatches: Codable, Sendable {
     public let deposits: [LedgerTransaction]
     public let suggestions: [[String]]
+    /// per deposit that linking can split into pay and a payback from the job's reimburser; nil with none, or from a server before them
+    public let reimbursementSplits: [ReimbursementSplit]?
+    /// why a stub with a reimbursement has no split: "pick" (the job names no reimburser), "archived" or "pending" (the deposit hasn't posted)
+    public let reimbursementHint: String?
+
+    /// The hint in words; nil with none, or one from a newer server.
+    public var reimbursementHintText: String? {
+        ["pick": "Pick who reimburses you to track this", "archived": "The reimburser is archived: pick someone else on the job.",
+         "pending": "Split it from the job once the deposit posts"][reimbursementHint ?? ""]
+    }
+
+    /// The split on offer when exactly this one deposit is selected.
+    public func split(for selected: Set<String>) -> ReimbursementSplit? {
+        selected.count == 1 ? reimbursementSplits?.first { selected.contains($0.transactionId) } : nil
+    }
 }
 
 public enum ProfileKind: String, Codable, Sendable, CaseIterable {

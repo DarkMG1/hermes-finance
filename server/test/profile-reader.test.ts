@@ -166,6 +166,12 @@ test('the Anthropic reader sends every page and one tool per kind, without forci
     const schemaText = JSON.stringify(body.tools[0]!.input_schema);
     if (kind === 'pay_stub') assert.ok(['"kind":', '"paySchedule":'].every((k) => schemaText.includes(k)) && !schemaText.includes('"payDays":'));
     if (kind === 'offer') assert.ok(['"paySchedule":', '"payDays":'].every((k) => schemaText.includes(k)));
+    if (kind === 'pay_stub') assert.ok(schemaText.includes('"reimbursementCents":'));
+    if (kind === 'pay_stub') assert.ok(body.messages[0]!.content[2]!.text!.includes('otherPayCents: after-tax additions such as reimbursements. '
+      + 'reimbursementCents: the part of otherPayCents that repays expenses the employee paid (expense reimbursement, mileage, travel); never null: 0 when the stub has no reimbursement line; '
+      + 'a stipend or allowance is not one; never more than otherPayCents. Gross minus all deductions'));
+    // who reimburses a job is the owner's to say, never read off a letter
+    assert.ok(!schemaText.includes('reimburserPersonId'));
     const content = body.messages[0]!.content;
     assert.deepEqual(content.map((c) => c.type), ['image', 'image', 'text']);
     assert.deepEqual(content[0]!.source, { type: 'base64', media_type: 'image/jpeg', data: JPEG.toString('base64') });
@@ -217,6 +223,23 @@ test('a pay stub read never says regular, and carries a schedule only when the p
   assert.deepEqual(stubs.map((s) => [s.draft.kind, s.draft.paySchedule]), [[null, null], ['bonus', null], [null, 'monthly'], ['final', 'weekly'], [null, null]]);
   assert.deepEqual(stubs[1]!.uncertain, ['kind']);
   assert.deepEqual([body.draft.kind, body.draft.paySchedule], [null, null], 'the first stub, as older apps read it');
+  assert.ok(ProfileReadResult.parse(body));
+});
+
+test('a pay stub read carries the reimbursement it read, zero included, and drops one above other pay', async () => {
+  const { read, profileReader } = setup();
+  const stub = (payDate: string, more: object) => ({ payDate, grossCents: 200000, netCents: 160000, ...more });
+  const next = stubRead([stub('2026-03-20', { otherPayCents: 6000, reimbursementCents: 6000 }), stub('2026-03-21', { otherPayCents: 6000, reimbursementCents: 0 }),
+    stub('2026-03-22', { otherPayCents: 2500, reimbursementCents: 6000 }), stub('2026-03-23', { reimbursementCents: 1 }), stub('2026-03-24', { otherPayCents: 6000 }),
+    stub('2026-03-25', { reimbursementCents: 0 })], ['netCents']);
+  next.stubs[3]!.uncertain = ['reimbursementCents'];
+  profileReader.next = next;
+  const body = (await read({ kind: 'pay_stub', pages: [PAGE] })).json();
+  assert.deepEqual(body.stubs.map((s: { draft: { otherPayCents: number | null; reimbursementCents: number | null } }) => [s.draft.otherPayCents, s.draft.reimbursementCents]),
+    [[6000, 6000], [6000, 0], [2500, null], [null, null], [6000, null], [null, 0]]);
+  // a reimbursement dropped for being above other pay is flagged for the owner to fill in
+  assert.deepEqual(body.stubs.map((s: { uncertain: string[] }) => s.uncertain), [['netCents'], ['netCents'], ['netCents', 'reimbursementCents'], ['reimbursementCents'], ['netCents'], ['netCents']]);
+  assert.equal(body.draft.reimbursementCents, 6000, 'the first stub, as older apps read it');
   assert.ok(ProfileReadResult.parse(body));
 });
 

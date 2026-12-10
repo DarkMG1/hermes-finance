@@ -209,6 +209,30 @@ public struct Person: Codable, Sendable, Identifiable, Hashable {
     public let balanceCents: Int
 }
 
+/// What splitting a stub's deposit would write: pay stays in the deposit's category, the reimbursement becomes a payback from the person.
+public struct ReimbursementSplit: Codable, Sendable, Hashable, Identifiable {
+    public let stubId: String
+    public let payDate: String
+    public let transactionId: String
+    public let personId: String
+    public let personName: String
+    public let payCents: Int
+    public let reimbursementCents: Int
+    /// the pay line's; nil: the deposit is uncategorized, so the pay line will be too
+    public let categoryId: String?
+    /// the amount is the stub's other pay: the stub states no reimbursement
+    public let fromOtherPay: Bool
+    /// the person's balance once this split alone is applied
+    public let balanceAfterCents: Int
+
+    public var id: String { stubId }
+
+    public var balanceText: String {
+        if balanceAfterCents > 0 { return "\(personName) will owe \(Money.format(balanceAfterCents))" }
+        return balanceAfterCents == 0 ? "\(personName) will be settled up" : "\(personName) will have overpaid \(Money.format(-balanceAfterCents))"
+    }
+}
+
 public struct HistoryEntry: Codable, Sendable, Identifiable, Hashable {
     public let transactionId: String
     public let lineId: String?

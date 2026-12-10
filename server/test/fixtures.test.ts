@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { AppleCardImportResult, Bank, Home, InboxList, Investments, Itemization, LinkSession, NetWorthHistory, PayeeHistory, PaybackChoices, PersonDetail, ProfileReadResult, RecurringList, Reimbursements, ReimbursementsCleanup, Spending, SyncStatus, TaxHeadsUp, TaxInputs, TaxLots, TaxProjection, TaxScenario, TaxWhatIf, Transaction, TransactionPage } from '@hermes/shared';
+import { AppleCardImportResult, Bank, Home, InboxList, Investments, Itemization, JobDetail, LinkSession, NetWorthHistory, PayeeHistory, PayStubMatches, PaybackChoices, PersonDetail, ProfileReadResult, RecurringList, Reimbursements, ReimbursementsCleanup, Spending, SyncStatus, TaxHeadsUp, TaxInputs, TaxLots, TaxProjection, TaxScenario, TaxWhatIf, Transaction, TransactionPage } from '@hermes/shared';
 import { buildFixtures, FIXTURE_DIR } from './fixtures/generate.ts';
 
 const root = join(import.meta.dirname, '..', '..');
@@ -65,4 +65,18 @@ test('fixtures satisfy the shared contract', async () => {
   const job = f['job.json'] as Record<string, unknown> & { stubs: { kind: string }[] };
   assert.deepEqual([job.paySchedule, job.payDays, job.proposedPaySchedule, job.stubs[0]!.kind], [null, null, 'biweekly', 'regular']);
   assert.deepEqual(['proposedPayDays', 'suggestFinalStubId', 'stubAfterFinal'].filter((k) => k in job), []);
+  // what the Swift decode tests of reimbursements read
+  const paid = JobDetail.parse(job);
+  assert.deepEqual([paid.reimburserPersonId, paid.reimburser?.name, paid.stubs.map((s) => [s.id, s.reimbursementCents])],
+    ['person-1', 'Synthetic Quill', [['stub-1', null], ['stub-3', 2500]]]);
+  const split = { stubId: 'stub-3', payDate: '2026-02-27', transactionId: 'txn-stub-3', personId: 'person-1', personName: 'Synthetic Quill', payCents: 300000,
+    reimbursementCents: 2500, categoryId: 'cat-pay', fromOtherPay: false, balanceAfterCents: paid.reimburser!.balanceCents - 2500 };
+  assert.deepEqual(paid.reimbursementSplits, [split]);
+  const offered = PayStubMatches.parse(f['pay-stub-matches-reimbursement.json']);
+  assert.deepEqual([offered.suggestions, offered.reimbursementSplits, 'reimbursementHint' in offered], [[['txn-stub-3']], [split], false]);
+  assert.deepEqual(['reimbursementSplits', 'reimbursementHint'].filter((k) => k in (f['pay-stub-matches.json'] as object)), []);
+  const hinted = PayStubMatches.parse(f['pay-stub-matches-hint.json']);
+  assert.deepEqual([hinted.suggestions, hinted.reimbursementHint, 'reimbursementSplits' in hinted], [[['txn-stub-3']], 'pick', false]);
+  assert.deepEqual((f['pay-stubs-unassigned.json'] as { id: string; reimbursementCents: unknown }[]).map((x) => [x.id, x.reimbursementCents]), [['stub-2', null]]);
+  assert.deepEqual([read.draft, ...read.stubs.map((x) => x.draft)].map((d) => d.reimbursementCents), [0, 0, 0]);
 });

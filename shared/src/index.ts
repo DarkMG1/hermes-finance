@@ -513,6 +513,8 @@ const JobFields = z.object({
   state: StateCode.nullable(),
   /** how often it pays (null: not confirmed) and, for semimonthly (two days) and monthly (one), on which days; kept only for those two */
   paySchedule: PaySchedule.nullable(), payDays: PayDays.nullable(),
+  /** who repays this job's expenses through payroll: a person from IOUs */
+  reimburserPersonId: Id.nullable(),
 });
 /** semimonthly takes two different pay days, monthly one, any other schedule (or none) no pay days */
 export const payDaysFit = (schedule: string | null | undefined, payDays: number[] | null | undefined) =>
@@ -562,6 +564,8 @@ const PayStubFields = z.object({
   otherDeductionsCents: Money,
   /** after-tax additions (reimbursements, stipends) */
   otherPayCents: Money, netCents: Money, ytdGrossCents: Money.nullable(),
+  /** the part of otherPayCents that repaid expenses (null: not stated) */
+  reimbursementCents: Money.nullable(),
   /** the first state line's code; stateCents is the lines' total (older apps read these two alone) */
   state: StateCode.nullable(),
   /** every state line, first first; a write that leaves it out (or empty) saves one line from state and stateCents */
@@ -584,19 +588,30 @@ export const PayStubBody = PayStubFields.partial().required({ payDate: true, gro
   .refine((s) => s.ytdGrossCents == null || s.ytdGrossCents >= s.grossCents, { message: 'must be at least grossCents', path: ['ytdGrossCents'] })
   .refine((s) => !s.states?.length || s.states.reduce((n, l) => n + l.withheldCents, 0) === (s.stateCents ?? 0), { message: 'must equal the state lines\' total', path: ['stateCents'] })
   .refine((s) => new Set(s.states?.map((l) => l.state)).size === (s.states?.length ?? 0), { message: 'a state is listed twice', path: ['states'] })
-  .refine((s) => !s.periodStart || !s.periodEnd || s.periodStart <= s.periodEnd, { message: 'must be on or after periodStart', path: ['periodEnd'] });
+  .refine((s) => !s.periodStart || !s.periodEnd || s.periodStart <= s.periodEnd, { message: 'must be on or after periodStart', path: ['periodEnd'] })
+  .refine((s) => (s.reimbursementCents ?? 0) <= (s.otherPayCents ?? 0), { message: 'must be at most otherPayCents', path: ['reimbursementCents'] });
 export type PayStubBody = z.infer<typeof PayStubBody>;
 /** a cleared deduction line (null) is 0, as when a create leaves it out */
 export const PatchPayStubBody = PayStubFields.partial()
   .extend(Object.fromEntries(STUB_PARTS.map((k) => [k, Money.nullable().transform((v) => v ?? 0).optional()])) as { [K in typeof STUB_PARTS[number]]: z.ZodOptional<z.ZodPipe<z.ZodNullable<typeof Money>, z.ZodTransform<number, number | null>>> })
   .extend(DocRef).extend(StubSchedule).strict().refine((b) => Object.keys(b).length > 0, { message: 'at least one field is required' });
 export type PatchPayStubBody = z.infer<typeof PatchPayStubBody>;
-/** The stub's deposits, replacing any linked before; they add up to its net exactly. Empty unlinks. */
-export const LinkPayStubBody = z.object({ transactionIds: z.array(Id).max(10) }).strict();
+/** The stub's deposits, replacing any linked before; they add up to its net exactly. Empty unlinks.
+ *  splitReimbursement: also split the one deposit into pay and the reimbursement the stub states, a payback from the job's reimburser (409
+ *  NO_REIMBURSEMENT_SPLIT, nothing linked, when it can't); ignored on an unlink. */
+export const LinkPayStubBody = z.object({ transactionIds: z.array(Id).max(10), splitReimbursement: z.boolean().optional() }).strict();
 export type LinkPayStubBody = z.infer<typeof LinkPayStubBody>;
 /** Deposits on bank accounts within 3 days of the pay date, at most the net and held by no other stub, closest first; suggestions are
  *  single deposits and pairs that add up to the net (ids into deposits). */
-export const PayStubMatches = z.object({ deposits: z.array(Transaction), suggestions: z.array(z.array(Id)) });
+/** What splitting a stub's deposit would write. payCents and categoryId: the income line; fromOtherPay: the amount is otherPayCents because
+ *  the stub states no reimbursement; balanceAfterCents: what the person owes after this one split (negative: they overpaid). */
+export const ReimbursementSplit = z.object({ stubId: Id, payDate: DateStr, transactionId: Id, personId: Id, personName: z.string(),
+  payCents: Cents, reimbursementCents: Cents, categoryId: Id.nullable(), fromOtherPay: z.boolean(), balanceAfterCents: Cents });
+export type ReimbursementSplit = z.infer<typeof ReimbursementSplit>;
+/** reimbursementSplits: the single-deposit suggestions that can be split, for a stub that states a reimbursement; reimbursementHint: why none is
+ *  offered for such a stub (pick: the job names no reimburser; archived: the one it names is archived; pending: its deposit has not posted). */
+export const PayStubMatches = z.object({ deposits: z.array(Transaction), suggestions: z.array(z.array(Id)),
+  reimbursementSplits: z.array(ReimbursementSplit).optional(), reimbursementHint: z.enum(['pick', 'archived', 'pending']).optional() });
 export type PayStubMatches = z.infer<typeof PayStubMatches>;
 
 const TaxFormFields = z.object({
@@ -764,6 +779,10 @@ export const JobDetail = Job.extend({
   proposedPaySchedule: PaySchedule.optional(), proposedPayDays: PayDays.optional(),
   /** the latest stub when a check is still projected for a job that has left; a stub is dated after the one marked final */
   suggestFinalStubId: Id.optional(), stubAfterFinal: z.boolean().optional(),
+  /** the reimburser, and its stubs whose one linked deposit can still be split (newest first) */
+  reimburser: Person.optional(), reimbursementSplits: z.array(ReimbursementSplit).optional(),
+  /** its stubs with a reimbursement only a hand-made split can track: paid in several deposits, or the deposit no longer equals the net */
+  reimbursementByHand: z.array(Id).optional(),
 });
 export type JobDetail = z.infer<typeof JobDetail>;
 
@@ -776,7 +795,7 @@ export const ProfileDrafts = {
   pay_stub: draft(PayStubFields.omit({ jobId: true }).extend({ employer: JobFields.shape.employer, paySchedule: PaySchedule })),
   w4: draft(W4Fields.extend({ employer: JobFields.shape.employer })),
   state_w4: draft(StateW4Fields.extend({ employer: JobFields.shape.employer })),
-  offer: draft(JobFields.omit({ status: true })).extend({ grants: z.array(draft(GrantFields).nullable().catch(null)).default([]).catch([])
+  offer: draft(JobFields.omit({ status: true, reimburserPersonId: true })).extend({ grants: z.array(draft(GrantFields).nullable().catch(null)).default([]).catch([])
     .transform((g) => g.filter((x) => x !== null).slice(0, 20)) }),
 };
 export const ProfileKind = z.enum(['tax_return', 'tax_form', 'pay_stub', 'offer', 'w4', 'state_w4']);
