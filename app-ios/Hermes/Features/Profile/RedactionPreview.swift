@@ -6,8 +6,11 @@ import Vision
 struct RedactedPage: Sendable {
     let image: UIImage
     let found: [Box]
+    let addresses: [Box]
     var drawn: [Box] = []
-    var boxes: [Box] { found + drawn }
+    var boxes: [Box] { found + addresses + drawn }
+    /// a hidden address doesn't show the page's ID number was found
+    var checked: Int { found.count + drawn.count }
 }
 
 /// Finds identifiers on each page and blacks them out; the owner checks every page, drags over anything else to hide, then sends.
@@ -60,10 +63,11 @@ struct RedactionPreview: View {
                     if !pages[index].drawn.isEmpty {
                         Button("Undo last box") { pages[index].drawn.removeLast() }.disabled(reading)
                     }
-                    Text("Black boxes hide ID and account numbers. Drag across anything else you want hidden; pinch to zoom, two fingers to move. "
-                         + "Sent pages are read by Claude and kept on your server as shown here, where Ask can view them, until you delete the document.")
+                    Text("Black boxes hide ID numbers, account numbers and addresses. Drag across anything else you want hidden; pinch to zoom, "
+                         + "two fingers to move. Sent pages are read by Claude and kept on your server as shown here, where Ask can view them, "
+                         + "until you delete the document.")
                         .textStyle(.caption, color: Palette.secondaryText)
-                    if !Redaction.pagesToCheck(kind: kind, boxCounts: [pages[index].boxes.count]).isEmpty {
+                    if !Redaction.pagesToCheck(kind: kind, boxCounts: [pages[index].checked]).isEmpty {
                         Text("Nothing hidden on this page — check it before sending.").textStyle(.caption, color: Palette.loss)
                     }
                     if pages.count > 1 && viewed.count < pages.count {
@@ -152,15 +156,16 @@ struct RedactionPreview: View {
             return TextLine(text: top.string, box: upright(o.boundingBox))
         }
         // each match where Vision measured its glyphs; Redaction boxes the whole line when it can't say
-        return RedactedPage(image: image, found: Redaction.boxes(lines) { i, r in
+        let locate = { (i: Int, r: Range<Int>) -> Box? in
             let s = texts[i].string
             let range = String.Index(utf16Offset: r.lowerBound, in: s)..<String.Index(utf16Offset: r.upperBound, in: s)
             return (try? texts[i].boundingBox(for: range)).map { upright($0.boundingBox) }
-        })
+        }
+        return RedactedPage(image: image, found: Redaction.boxes(lines, locate: locate), addresses: Redaction.addresses(lines, locate: locate))
     }
 
     private func confirmSend() {
-        unchecked = Redaction.pagesToCheck(kind: kind, boxCounts: pages.map(\.boxes.count))
+        unchecked = Redaction.pagesToCheck(kind: kind, boxCounts: pages.map(\.checked))
         if unchecked.isEmpty { Task { await send() } }
     }
 

@@ -135,3 +135,59 @@ private func boxed(_ text: String) -> Bool { !Redaction.boxes([line(text)]).isEm
     #expect(Redaction.boxes([label, line("00 00 00 00", y: 0.38)]).isEmpty, "above the label")
     #expect(Redaction.boxes([line("00 00 00 00")]).isEmpty, "no label")
 }
+
+private func addressed(_ lines: [TextLine]) -> Int { Redaction.addresses(lines, padding: 0).count }
+
+/// the characters of one line that would be measured for boxing
+private func hidden(_ text: String) -> [String] {
+    var asked: [String] = []
+    _ = Redaction.addresses([line(text)]) { _, range in
+        asked.append(String(decoding: Array(text.utf16)[range], as: UTF16.self))
+        return nil
+    }
+    return asked
+}
+
+@Test func aCityStateZipLineIsBoxedWithItsStreetAndUnitLinesAbove() throws {
+    for text in ["Synthetic City, OH 12345", "Synthetic City OH 12345-6789", "SYNTHETIC CITY, TX. 12345", "Synthetic City,OH 12345",
+                 "SYNTHETIC CITY OH 123O5"] {
+        #expect(addressed([line(text)]) == 1, "\(text)")
+    }
+    let block = [line("Synthetic Quill", y: 0.34, w: 0.3), line("100 Synthetic St", y: 0.37, w: 0.3), line("Apt 4B", y: 0.40, w: 0.3),
+                 line("Synthetic City, OH 12345", y: 0.43, w: 0.3), line("200 Wages", y: 0.37, x: 0.6, w: 0.3), line("15 State", y: 0.46, w: 0.3)]
+    let boxes = Redaction.addresses(block, padding: 0)
+    #expect(boxes.count == 3, "street, unit and city lines; not the name, another column or the row below")
+    #expect(Set(boxes.map(\.y)) == [0.37, 0.40, 0.43] && boxes.allSatisfy { $0.x == 0 })
+    #expect(addressed([line("PO Box 100", y: 0.40), line("Synthetic City, OH 12345", y: 0.43)]) == 2)
+    #expect(addressed([line("100 Synthetic St", y: 0.10), line("Synthetic City, OH 12345", y: 0.43)]) == 1, "a street-like line far above stays")
+    #expect(addressed([line("80 Regular", y: 0.40, x: 0, w: 0.2), line("Synthetic City, OH 12345", y: 0.43, x: 0.6, w: 0.3)]) == 1,
+            "another column's line stays")
+}
+
+@Test func onlyTheAddressOnALineIsMeasured() {
+    #expect(hidden("Wages 1,234.56 Synthetic City, OH 12345 and more") == ["Synthetic City, OH 12345"])
+    #expect(hidden("Check Date 01/15/2026 Synthetic City, OH 12345") == ["Synthetic City, OH 12345"], "a date's year stays")
+    #expect(hidden("Net Pay 1500 Synthetic City OH 12345") == ["Synthetic City OH 12345"], "a whole-dollar figure stays")
+    #expect(hidden("Synthetic City-Upon, OH 12345") == ["Synthetic City-Upon, OH 12345"])
+    #expect(hidden("O'Synthetic, OH 12345") == ["O'Synthetic, OH 12345"])
+    #expect(hidden("Synthetic Inc.Synthetic City, OH 12345") == ["Synthetic Inc.Synthetic City, OH 12345"])
+    let whole = "100 Synthetic St Apt 4, Synthetic City, NY 12345"
+    #expect(hidden(whole) == [whole], "a street starting the city's line goes with it")
+}
+
+@Test func anAddressInSeparateCellsIsBoxedCellByCell() {
+    let cells = [line("Synthetic City", y: 0.5, x: 0.05, w: 0.3), line("OH", y: 0.5, x: 0.55, w: 0.05), line("12345", y: 0.5, x: 0.7, w: 0.1),
+                 line("1,234.56", y: 0.5, x: 0.85, w: 0.1)]
+    #expect(addressed(cells) == 3, "city, state and ZIP cells; not the amount")
+    let street = line("100 Synthetic St", y: 0.44, x: 0.05, w: 0.4), apartment = line("4B", y: 0.44, x: 0.6, w: 0.05)
+    #expect(addressed(cells + [street, apartment]) == 5, "a bare apartment number beside the street")
+    #expect(addressed(cells + [apartment]) == 3, "a bare number with no street beside it stays")
+    #expect(addressed([line("Net Pay 1500", y: 0.5, x: 0, w: 0.3), line("Synthetic City OH 12345", y: 0.5, x: 0.6, w: 0.3)]) == 1, "the next cell's words stay")
+}
+
+@Test func textThatOnlyLooksLikeAnAddressIsNotBoxed() {
+    for text in ["12345", "Synthetic City, ST 12345", "OH 123456", "OH 12345.67", "Total IN 2026", "Box 15 OH 12-3456789", "oh 12345", "$1,200 OR 12345.00",
+                 "PA 50000", "Box 16 PA 50000", "MEMO 12345", "Synthetic City OH BOOLS", "Synthetic City OH 12345A"] {
+        #expect(addressed([line(text)]) == 0, "\(text)")
+    }
+}
