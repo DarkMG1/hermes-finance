@@ -374,3 +374,133 @@ import Testing
     let refused = ClientError.api(status: 400, body: APIErrorBody(code: "INVALID_REQUEST", message: #"request: Unrecognized key: "states""#))
     #expect(refused.message == "Update the server to save this")
 }
+
+@Test func aJobCarriesItsPayScheduleAndFlagsAndAnOlderServerHasNone() throws {
+    let job = try decode(JobDetail.self, "job")
+    #expect(job.paySchedule == nil && job.payDays == nil && job.proposedPaySchedule == "biweekly" && job.proposedPayDays == nil)
+    #expect(job.suggestFinalStubId == nil && !job.stubAfterFinal && job.stubs[0].kind == "regular")
+    var json = try #require(JSONSerialization.jsonObject(with: fixture("job")) as? [String: Any])
+    json["paySchedule"] = "semimonthly"
+    json["payDays"] = [15, 31]
+    json["proposedPayDays"] = [1, 16]
+    json["suggestFinalStubId"] = "stub-1"
+    json["stubAfterFinal"] = true
+    let full = try JSONDecoder().decode(JobDetail.self, from: JSONSerialization.data(withJSONObject: json))
+    #expect(full.paySchedule == "semimonthly" && full.payDays == [15, 31] && full.proposedPayDays == [1, 16])
+    #expect(full.suggestFinalStubId == "stub-1" && full.stubAfterFinal)
+    #expect(try JSONDecoder().decode(JobDetail.self, from: JSONEncoder().encode(full)) == full)
+    for key in ["paySchedule", "payDays", "proposedPaySchedule", "proposedPayDays", "suggestFinalStubId", "stubAfterFinal"] { json.removeValue(forKey: key) }
+    var stubs = try #require(json["stubs"] as? [[String: Any]])
+    stubs[0].removeValue(forKey: "kind")
+    json["stubs"] = stubs
+    let old = try JSONDecoder().decode(JobDetail.self, from: JSONSerialization.data(withJSONObject: json))
+    #expect(old.paySchedule == nil && old.payDays == nil && old.proposedPaySchedule == nil && old.proposedPayDays == nil)
+    #expect(old.suggestFinalStubId == nil && !old.stubAfterFinal && old.stubs[0].kind == nil && old.stubs[0].fields.kindOrRegular == "regular")
+}
+
+@Test func aStubKindLeftAloneSendsNothingAndAChangeSendsIt() async throws {
+    var json = try #require((JSONSerialization.jsonObject(with: fixture("job")) as? [String: Any])?["stubs"] as? [[String: Any]])[0]
+    let reply = try JSONSerialization.data(withJSONObject: json)
+    json.removeValue(forKey: "kind")
+    let old = try JSONDecoder().decode(PayStub.self, from: JSONSerialization.data(withJSONObject: json)).fields
+    var s = old
+    s.kindOrRegular = "regular"
+    #expect(s == old, "an older server is sent nothing new")
+    s.kindOrRegular = "final"
+    let transport = FakeTransport([.success(HTTPResponse(status: 200, body: reply))])
+    _ = try await APIClient(baseURL: testBase, token: "t", transport: transport).patchPayStub(id: "stub-1", body: s, from: old, idempotencyKey: "k")
+    #expect(transport.requests.first.flatMap { String(data: $0.body ?? Data(), encoding: .utf8) } == #"{"kind":"final"}"#)
+    #expect(PayStubBody.reviewKind(read: nil, saved: "final") == "final" && PayStubBody.reviewKind(read: "bonus", saved: "final") == "bonus")
+    #expect(PayStubBody.reviewKind(read: nil, saved: nil) == "regular")
+    #expect(try decode([PayStub].self, "pay-stubs-unassigned")[0].kind == "regular")
+}
+
+@Test func payDaysReadAndWriteAsText() {
+    #expect(PaySchedule.daysText([15, 31]) == "15, last" && PaySchedule.daysText([1, 16]) == "1, 16" && PaySchedule.daysText(nil) == "")
+    #expect(PaySchedule.days("15, last") == [15, 31] && PaySchedule.days("Last") == [31] && PaySchedule.days("16 and 1") == [1, 16])
+    #expect(PaySchedule.days("0") == nil && PaySchedule.days("32") == nil && PaySchedule.days("1, 2, 3") == nil && PaySchedule.days("soon") == nil)
+    #expect(PaySchedule.days("") == nil && PaySchedule.days("1.5") == nil)
+    #expect(PaySchedule.label("biweekly") == "Every two weeks" && PaySchedule.label(nil) == nil && PaySchedule.label("daily") == nil)
+}
+
+@Test func readDraftsCarryKindAndScheduleAndAnOlderServersHaveNeither() throws {
+    guard case .payStub(let s, _) = try decode(ProfileReadResult.self, "profile-read-pay-stub").draft else { Issue.record("not a stub"); return }
+    #expect(s.kind == "bonus" && s.paySchedule == "biweekly")
+    guard case .offer(let j, _) = try decode(ProfileReadResult.self, "profile-read-offer").draft else { Issue.record("not an offer"); return }
+    #expect(j.paySchedule == "semimonthly" && j.payDays == [15, 31])
+    // an older server's drafts have none of them
+    func stripped(_ name: String) throws -> ProfileDraft {
+        var json = try #require(JSONSerialization.jsonObject(with: fixture(name)) as? [String: Any])
+        var draft = try #require(json["draft"] as? [String: Any])
+        for key in ["kind", "paySchedule", "payDays"] { draft.removeValue(forKey: key) }
+        json["draft"] = draft
+        json.removeValue(forKey: "stubs")
+        return try JSONDecoder().decode(ProfileReadResult.self, from: JSONSerialization.data(withJSONObject: json)).draft
+    }
+    guard case .payStub(let oldStub, _) = try stripped("profile-read-pay-stub") else { Issue.record("not a stub"); return }
+    #expect(oldStub.kind == nil && oldStub.paySchedule == nil && oldStub.kindOrRegular == "regular")
+    guard case .offer(let oldJob, _) = try stripped("profile-read-offer") else { Issue.record("not an offer"); return }
+    #expect(oldJob.paySchedule == nil && oldJob.payDays == nil)
+}
+
+/// The job fixture with these keys set (NSNull removes one).
+private func job(_ changes: [String: Any]) throws -> JobDetail {
+    var json = try #require(JSONSerialization.jsonObject(with: fixture("job")) as? [String: Any])
+    for (key, value) in changes { json[key] = value is NSNull ? nil : value }
+    return try JSONDecoder().decode(JobDetail.self, from: JSONSerialization.data(withJSONObject: json))
+}
+
+@Test func thePayScheduleRowSaysWhatIsStoredProposedOrAssumed() throws {
+    let stored = try job(["paySchedule": "semimonthly", "payDays": [1, 16], "proposedPaySchedule": NSNull()])
+    #expect(stored.payScheduleText == "Twice a month · 1, 16" && stored.confirmedSchedule == nil && !stored.payDaysUnset)
+    let weekly = try job(["paySchedule": "weekly", "proposedPaySchedule": NSNull()])
+    #expect(weekly.payScheduleText == "Every week" && weekly.confirmedSchedule == nil && !weekly.payDaysUnset)
+    let proposed = try decode(JobDetail.self, "job")
+    #expect(proposed.payScheduleText == "Every two weeks: confirm?" && proposed.confirmedSchedule?.paySchedule == "biweekly" && !proposed.payDaysUnset)
+    let both = try job(["proposedPaySchedule": "semimonthly", "proposedPayDays": [15, 31]])
+    #expect(both.payScheduleText == "Twice a month · 15, last: confirm?" && both.confirmedSchedule?.payDays == [15, 31])
+    let daysOnly = try job(["paySchedule": "monthly", "proposedPaySchedule": NSNull(), "proposedPayDays": [31]])
+    #expect(daysOnly.payScheduleText == "Every month · last: confirm?" && daysOnly.confirmedSchedule?.payDays == [31] && !daysOnly.payDaysUnset)
+    let assumed = try job(["paySchedule": "semimonthly", "proposedPaySchedule": NSNull()])
+    #expect(assumed.payScheduleText == "Twice a month · assuming 15, last" && assumed.confirmedSchedule == nil && assumed.payDaysUnset)
+    let unset = try job(["paySchedule": "monthly", "proposedPaySchedule": NSNull()])
+    #expect(unset.payScheduleText == "Every month · day not set" && unset.confirmedSchedule == nil && unset.payDaysUnset)
+    let guess = try job(["proposedPaySchedule": "semimonthly"])
+    #expect(guess.payScheduleText == "Twice a month · assuming 15, last: confirm?" && guess.confirmedSchedule?.payDays == nil)
+    let old = try job(["proposedPaySchedule": NSNull()])
+    #expect(old.payScheduleText == nil && old.confirmedSchedule == nil && !old.payDaysUnset, "an older server: no row")
+}
+
+@Test func confirmSendsTheProposedScheduleAndTheDaysOnlyWhenProposed() async throws {
+    let reply = HTTPResponse(status: 200, body: try fixture("job"))
+    let transport = FakeTransport([.success(reply), .success(reply), .success(reply)])
+    let client = APIClient(baseURL: testBase, token: "t", transport: transport)
+    for changes: [String: Any] in [[:], ["proposedPaySchedule": "semimonthly", "proposedPayDays": [15, 31]],
+                                   ["paySchedule": "semimonthly", "proposedPaySchedule": NSNull(), "proposedPayDays": [15, 31]]] {
+        let detail = try job(changes)
+        _ = try await client.patchJob(id: "job-1", body: try #require(detail.confirmedSchedule), from: detail.job.fields, idempotencyKey: "k")
+    }
+    #expect(transport.requests.map { String(data: $0.body ?? Data(), encoding: .utf8) }
+        == [#"{"paySchedule":"biweekly"}"#, #"{"payDays":[15,31],"paySchedule":"semimonthly"}"#, #"{"payDays":[15,31]}"#])
+}
+
+@Test func typedPayDaysTakeTheProposedScheduleOrAskForOne() {
+    let saved = CreateJobBody()
+    var typed = saved
+    typed.payDays = [15, 31]
+    #expect(typed.payDaysProblem(from: saved) == "Pick the pay schedule first")
+    let confirmed = typed.scheduled(proposed: "semimonthly")
+    #expect(confirmed.paySchedule == "semimonthly" && confirmed.payDaysProblem(from: saved) == nil)
+    #expect(typed.scheduled(proposed: nil) == typed && saved.scheduled(proposed: "monthly") == saved, "no days typed: nothing is confirmed")
+    #expect(typed.scheduled(proposed: "monthly").payDaysProblem(from: saved) == "Every month has one pay day")
+    typed.payDays = [31]
+    #expect(typed.scheduled(proposed: "semimonthly").payDaysProblem(from: saved) == "Twice a month has two pay days")
+    #expect(typed.scheduled(proposed: "biweekly").payDaysProblem(from: saved) == "Only twice a month and every month have pay days")
+    // a changed schedule alone is sent alone and the server clears the old days
+    var stored = CreateJobBody()
+    stored.paySchedule = "semimonthly"
+    stored.payDays = [15, 31]
+    var weekly = stored
+    weekly.paySchedule = "weekly"
+    #expect(weekly.payDaysProblem(from: stored) == nil && weekly.scheduled(proposed: nil) == weekly)
+}

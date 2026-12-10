@@ -204,7 +204,7 @@ test('028 keeps AI usage rows, lets the profile reader record, and allows one pr
   const ins = db.prepare("INSERT INTO ai_usage (at, month, key, feature, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_microdollars) VALUES ('x', '2026-03', 'main', ?, 'm', 1, 1, 0, 0, 7)");
   ins.run('receipt');
   ins.run('chat');
-  assert.equal(migrate(db), 40);
+  assert.equal(migrate(db), 41);
   assert.deepEqual(db.prepare('SELECT id, feature, cost_microdollars AS c FROM ai_usage ORDER BY id').all(), [{ id: 1, feature: 'receipt', c: 7 }, { id: 2, feature: 'chat', c: 7 }]);
   ins.run('profile');
   assert.throws(() => ins.run('other'), /CHECK/);
@@ -276,6 +276,131 @@ test('a job keeps the state it is worked in', async () => {
   assert.equal((await send('PATCH', `/v1/jobs/${job.id}`, { state: 'xb' })).json().field, 'state');
 });
 
+test('a job keeps its pay schedule and pay days; a write that omits them keeps them', async () => {
+  const { get, send } = setup();
+  const base = { employer: 'SYNTHETIC EMPLOYER', status: 'current' };
+  const job = (await send('POST', '/v1/jobs', { ...base, paySchedule: 'semimonthly', payDays: [31, 15] })).json();
+  assert.deepEqual([job.paySchedule, job.payDays], ['semimonthly', [15, 31]], 'stored sorted');
+  const kept = (await send('PATCH', `/v1/jobs/${job.id}`, { title: 'Synthetic Engineer' })).json();
+  assert.deepEqual([kept.paySchedule, kept.payDays], ['semimonthly', [15, 31]], 'what an older build sends');
+  for (const [body, field] of [
+    [{ paySchedule: 'monthly', payDays: [15, 31] }, 'payDays'], [{ paySchedule: 'semimonthly', payDays: [15] }, 'payDays'],
+    [{ paySchedule: 'semimonthly', payDays: [15, 15] }, 'payDays'], [{ payDays: [0] }, 'payDays'], [{ payDays: [32] }, 'payDays'], [{ payDays: [] }, 'payDays'],
+    [{ payDays: [1, 2, 3] }, 'payDays'], [{ payDays: [1.5] }, 'payDays'], [{ paySchedule: 'fortnightly' }, 'paySchedule'],
+    // pay days with a schedule that has none are refused, not dropped
+    [{ paySchedule: 'weekly', payDays: [15] }, 'payDays'], [{ paySchedule: 'biweekly', payDays: [15, 31] }, 'payDays'], [{ paySchedule: null, payDays: [15, 31] }, 'payDays'],
+  ] as const) {
+    for (const r of [await send('POST', '/v1/jobs', { ...base, ...body }), await send('PATCH', `/v1/jobs/${job.id}`, body)]) {
+      assert.deepEqual([r.statusCode, r.json().field], [400, field], JSON.stringify(body));
+    }
+  }
+  assert.deepEqual([(await send('POST', '/v1/jobs', { ...base, payDays: [15, 31] })).json().field, (await send('POST', '/v1/jobs', { ...base, paySchedule: 'weekly', payDays: [15] })).json().field], ['payDays', 'payDays']);
+  // a changed schedule without pay days drops the stored ones, so the change saves
+  const month = (await send('PATCH', `/v1/jobs/${job.id}`, { paySchedule: 'monthly' })).json();
+  assert.deepEqual([month.paySchedule, month.payDays], ['monthly', null]);
+  const back = (await send('PATCH', `/v1/jobs/${job.id}`, { paySchedule: 'semimonthly', payDays: [16, 1] })).json();
+  assert.deepEqual([back.paySchedule, back.payDays, (await send('PATCH', `/v1/jobs/${job.id}`, { paySchedule: 'semimonthly' })).json().payDays], ['semimonthly', [1, 16], [1, 16]]);
+  const two = (await send('PATCH', `/v1/jobs/${job.id}`, { paySchedule: 'biweekly' })).json();
+  assert.deepEqual([two.paySchedule, two.payDays], ['biweekly', null], 'pay days mean nothing for it');
+  const plain = (await send('POST', '/v1/jobs', base)).json();
+  const listed = (await get('/v1/jobs')).json().find((j: { id: string }) => j.id === plain.id);
+  const detail = (await get(`/v1/jobs/${plain.id}`)).json();
+  assert.deepEqual([listed.paySchedule, listed.payDays, detail.paySchedule, detail.payDays], [null, null, null, null]);
+});
+
+test('a stub has a kind: regular unless stated, kept by a write that omits it', async () => {
+  const { send, db } = setup();
+  const plain = (await send('POST', '/v1/pay-stubs', stub)).json();
+  assert.equal(plain.kind, 'regular');
+  const bonus = (await send('POST', '/v1/pay-stubs', { ...twinStub, kind: 'bonus' })).json();
+  assert.equal(bonus.kind, 'bonus');
+  assert.equal((await send('PATCH', `/v1/pay-stubs/${bonus.id}`, { ytdGrossCents: 500000 })).json().kind, 'bonus', 'an older build leaves it out');
+  assert.equal((await send('PATCH', `/v1/pay-stubs/${bonus.id}`, { kind: 'final' })).json().kind, 'final');
+  for (const kind of ['weird', null]) {
+    const r = await send('PATCH', `/v1/pay-stubs/${bonus.id}`, { kind });
+    assert.deepEqual([r.statusCode, r.json().field], [400, 'kind']);
+  }
+  db.prepare(`INSERT INTO pay_stubs (id, pay_date, gross_cents, federal_cents, state_cents, social_security_cents, medicare_cents, retirement_cents,
+    other_deductions_cents, other_pay_cents, net_cents, created_at) VALUES ('raw', '2026-01-02', 1, 0, 0, 0, 0, 0, 0, 0, 1, 'x')`).run();
+  assert.equal((await send('PATCH', '/v1/pay-stubs/raw', { ytdGrossCents: 1 })).json().kind, 'regular');
+  assert.throws(() => db.prepare("UPDATE pay_stubs SET kind = 'weird'").run(), /CHECK/);
+  db.prepare("INSERT INTO jobs (id, employer, status, created_at, updated_at) VALUES ('j', 'SYNTHETIC EMPLOYER', 'current', 'x', 'x')").run();
+  assert.throws(() => db.prepare("UPDATE jobs SET pay_schedule = 'x'").run(), /CHECK/);
+});
+
+test("a stub's pay schedule goes to its job only when the job has none", async () => {
+  const { get, send } = setup();
+  const jobId = (await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'current' })).json().id;
+  const schedule = async () => (await get(`/v1/jobs/${jobId}`)).json().paySchedule;
+  const first = (await send('POST', '/v1/pay-stubs', { ...stub, jobId, paySchedule: 'biweekly' })).json();
+  assert.equal(await schedule(), 'biweekly');
+  assert.ok(!('paySchedule' in first));
+  assert.equal((await send('POST', '/v1/pay-stubs', { ...twinStub, jobId, paySchedule: 'weekly' })).statusCode, 201);
+  assert.equal((await send('PATCH', `/v1/pay-stubs/${first.id}`, { paySchedule: 'monthly' })).statusCode, 200);
+  assert.equal(await schedule(), 'biweekly', 'never overwrites a stored one');
+  await send('PATCH', `/v1/jobs/${jobId}`, { paySchedule: null });
+  await send('PATCH', `/v1/pay-stubs/${first.id}`, { paySchedule: 'monthly' });
+  assert.equal(await schedule(), 'monthly', 'an edit fills it too');
+  assert.equal((await send('POST', '/v1/pay-stubs', { ...stub, payDate: '2026-02-27', paySchedule: 'weekly' })).statusCode, 201, 'a stub without a job');
+});
+
+test('a job with no stored schedule carries the proposal; a stored one carries none', async () => {
+  const { get, send } = setup();
+  const jobId = (await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'current' })).json().id;
+  for (const payDate of ['2026-01-15', '2026-01-31', '2026-02-15', '2026-02-28', '2026-03-15']) await send('POST', '/v1/pay-stubs', { ...stub, periodStart: null, periodEnd: null, jobId, payDate });
+  const job = (await get(`/v1/jobs/${jobId}`)).json();
+  assert.deepEqual([job.paySchedule, job.proposedPaySchedule, job.proposedPayDays], [null, 'semimonthly', [15, 31]]);
+  assert.equal((await send('POST', '/v1/pay-stubs', { ...stub, periodStart: null, periodEnd: null, jobId, payDate: '2026-03-18', kind: 'bonus' })).statusCode, 201);
+  assert.equal((await get(`/v1/jobs/${jobId}`)).json().proposedPaySchedule, 'semimonthly', 'a bonus stub never moves the proposal');
+  const j2 = (await send('PATCH', `/v1/jobs/${jobId}`, { paySchedule: 'semimonthly' })).json();
+  assert.deepEqual(['proposedPaySchedule' in j2, j2.proposedPayDays], [false, [15, 31]], 'schedule stored, days still proposed');
+  const j3 = (await send('PATCH', `/v1/jobs/${jobId}`, { payDays: [1, 16] })).json();
+  assert.deepEqual([j3.payDays, 'proposedPayDays' in j3], [[1, 16], false]);
+  await send('PATCH', `/v1/jobs/${jobId}`, { paySchedule: null });
+  // a schedule only a printed period shows is a proposal, never stored: one regular stub printing 02-16 to 02-28
+  const printed = (await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'current' })).json().id;
+  await send('POST', '/v1/pay-stubs', { ...stub, periodStart: '2026-02-16', periodEnd: '2026-02-28', jobId: printed, payDate: '2026-03-06' });
+  const p = (await get(`/v1/jobs/${printed}`)).json();
+  assert.deepEqual([p.paySchedule, p.proposedPaySchedule, 'proposedPayDays' in p], [null, 'semimonthly', false]);
+  // a stored schedule with nothing to propose pay days from carries none
+  const bare = (await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'current', paySchedule: 'semimonthly' })).json();
+  assert.deepEqual([bare.payDays, 'proposedPayDays' in bare, 'proposedPaySchedule' in bare], [null, false, false]);
+  const listed = (await get('/v1/jobs')).json().find((j: { id: string }) => j.id === jobId);
+  assert.deepEqual([listed.paySchedule, 'proposedPaySchedule' in listed, 'proposedPayDays' in listed], [null, false, false], 'the list carries no proposal');
+});
+
+test('a job that has left asks whether its last stub is final while a check is still projected, and says when a stub is dated after the final one', async () => {
+  const { get, send } = setup();
+  /** a job with stubs of 2,000 given as [payDate, periodEnd, kind?]: the job as read, and its stubs' ids in that order */
+  const made = async (job: object, stubs: [string, string | null, string?][]) => {
+    const jobId = (await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'past', ...job })).json().id;
+    const ids = [];
+    for (const [payDate, periodEnd, kind] of stubs) ids.push((await send('POST', '/v1/pay-stubs', { jobId, payDate, periodEnd, kind, grossCents: 200000, netCents: 200000 })).json().id);
+    return { job: (await get(`/v1/jobs/${jobId}`)).json(), ids, jobId };
+  };
+  // paid every two weeks, a week behind; the job ended 02-27, so a check on 03-13 would pay 02-21 to 02-27
+  const behind: [string, string | null, string?][] = [['2026-02-13', '2026-02-06'], ['2026-02-27', '2026-02-20']];
+  const past = await made({ endDate: '2026-02-27' }, behind);
+  assert.equal(past.job.suggestFinalStubId, past.ids[1]);
+  const over = await made({ status: 'current', endDate: '2026-02-27' }, behind);
+  assert.equal(over.job.suggestFinalStubId, over.ids[1], 'still marked current, its end date passed');
+  assert.ok(!('suggestFinalStubId' in (await made({ status: 'current', endDate: '2026-03-20' }, behind)).job), 'it has not left');
+  assert.ok(!('suggestFinalStubId' in (await made({ endDate: '2026-02-27' }, [['2026-02-13', null], ['2026-02-27', null]])).job), 'no stub prints a period: nothing is projected');
+  // a final check two days before the end date: unmarked, 02-23 (01-31 to 02-13) would still pay through the end on 02-11
+  const early = await made({ endDate: '2026-02-11' }, [['2026-01-23', '2026-01-16'], ['2026-02-06', '2026-01-30'], ['2026-02-09', null]]);
+  assert.equal(early.job.suggestFinalStubId, early.ids[2]);
+  await send('PATCH', `/v1/pay-stubs/${early.ids[2]}`, { kind: 'final' });
+  const marked = (await get(`/v1/jobs/${early.jobId}`)).json();
+  assert.ok(!('suggestFinalStubId' in marked) && !('stubAfterFinal' in marked));
+  // the prompt names the newest regular stub, never a bonus after it
+  const bonus = await made({ endDate: '2026-02-27' }, [...behind, ['2026-03-02', null, 'bonus']]);
+  assert.equal(bonus.job.suggestFinalStubId, bonus.ids[1]);
+  // two stubs marked final: the later one is dated after a final stub
+  assert.equal((await made({ endDate: '2026-02-27' }, [['2026-02-13', '2026-02-06', 'final'], ['2026-02-27', '2026-02-20', 'final']])).job.stubAfterFinal, true);
+  const after = (await made({ endDate: '2026-02-27' }, [['2026-02-13', '2026-02-06', 'final'], ['2026-02-27', '2026-02-20']])).job;
+  assert.deepEqual([after.stubAfterFinal, 'suggestFinalStubId' in after], [true, false]);
+});
+
 test('pay stub state lines: several states, the single fields from them, and older apps writing the single fields', async () => {
   const { send } = setup();
   const lines = [{ state: 'XA', withheldCents: 10000, wagesCents: null }, { state: 'XB', withheldCents: 5000, wagesCents: 150000 }];
@@ -299,7 +424,7 @@ test('pay stubs: create, validate the parts against net, patch, delete; the job 
   const made = await send('POST', '/v1/pay-stubs', { ...stub, jobId: job.id }, 'stub');
   assert.equal(made.statusCode, 201);
   const s = made.json();
-  assert.deepEqual(s, { ...stub, id: s.id, jobId: job.id, otherPayCents: 0, ytdGrossCents: null, state: null, transactionIds: [], states: [], createdAt: '2026-03-15T12:00:00.000Z' });
+  assert.deepEqual(s, { ...stub, id: s.id, jobId: job.id, otherPayCents: 0, ytdGrossCents: null, state: null, kind: 'regular', transactionIds: [], states: [], createdAt: '2026-03-15T12:00:00.000Z' });
   const withState = await send('POST', '/v1/pay-stubs', { ...stub, payDate: '2026-02-27', state: 'XA' });
   assert.equal(withState.json().state, 'XA', 'the state its income tax went to');
   assert.equal((await send('PATCH', `/v1/pay-stubs/${withState.json().id}`, { state: 'xa' })).json().field, 'state');

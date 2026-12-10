@@ -71,11 +71,11 @@ struct ProfileDraftForm: View {
         _jobId = State(initialValue: jobId ?? recordId.flatMap { [.w4, .stateW4].contains(kind) ? String($0.prefix { $0 != ":" }) : nil })
         var employer: String?
         var grants: [GrantRow] = []
-        let texts: [String: String] = switch draft {
+        var texts: [String: String] = switch draft {
         case .taxReturn(let b): DraftField.texts(Self.returnFields, b)
         case .taxForm(let b): DraftField.texts(Self.formFields, b)
         case .payStub(let b, let e):
-            { employer = e; return DraftField.texts(Self.stubFields, b) }()
+            { employer = e; return DraftField.texts(Self.stubReadFields, b) }()
         case .offer(let j, let g):
             { grants = g.map { GrantRow(texts: DraftField.texts(Self.grantFields, $0)) }; return DraftField.texts(Self.jobFields, j) }()
         case .w4(let b, let e):
@@ -83,6 +83,8 @@ struct ProfileDraftForm: View {
         case .stateW4(let b, let e):
             { employer = e; return DraftField.texts(Self.stateW4Fields, b) }()
         }
+        // a re-read that shows no kind keeps the saved stub's, filled in once that stub is fetched
+        if case .payStub(let b, _) = draft, b.kind == nil, recordId != nil { texts["kind"] = "" }
         self.employer = employer
         _texts = State(initialValue: texts)
         _grants = State(initialValue: grants)
@@ -124,8 +126,8 @@ struct ProfileDraftForm: View {
                 Section { DraftFields(fields: Self.formFields, texts: $texts, uncertain: uncertain) }.disabled(locked)
             case .payStub:
                 jobSection
-                Section { DraftFields(fields: Self.stubFields, texts: $texts, uncertain: uncertain) }.disabled(locked)
-                if let problem = DraftField.build(Self.stubFields, texts, PayStubBody())?.balanceProblem {
+                Section { DraftFields(fields: Self.stubReadFields, texts: $texts, uncertain: uncertain) }.disabled(locked)
+                if let problem = DraftField.build(Self.stubReadFields, texts, PayStubBody())?.balanceProblem {
                     Section { Text(problem).textStyle(.caption, color: Palette.loss) }
                 }
             case .w4:
@@ -143,6 +145,7 @@ struct ProfileDraftForm: View {
             case .offer:
                 Section("Offer") { DraftFields(fields: Self.jobFields, texts: $texts, uncertain: uncertain) }
                     .disabled(locked || savedJobId != nil)
+                if let offerProblem { Section { Text(offerProblem).textStyle(.caption, color: Palette.loss) } }
                 // an update leaves the job's grants as they are: the read's would be added again
                 if !updating { ForEach($grants) { $grant in
                     let i = grants.firstIndex { $0.id == grant.id } ?? 0
@@ -224,13 +227,18 @@ struct ProfileDraftForm: View {
         switch kind {
         case .taxReturn: DraftField.build(Self.returnFields, texts, TaxReturnBody()) != nil
         case .taxForm: DraftField.build(Self.formFields, texts, TaxFormBody()) != nil
-        case .payStub: DraftField.build(Self.stubFields, texts, PayStubBody()).map { $0.balanceProblem == nil } ?? false
+        case .payStub: DraftField.build(Self.stubReadFields, texts, PayStubBody()).map { $0.balanceProblem == nil } ?? false
         case .w4: jobId != nil && DraftField.build(Self.w4Fields, texts, W4Body()) != nil
         case .stateW4: jobId != nil && DraftField.build(Self.stateW4Fields, texts, StateW4Body()) != nil
         case .offer:
-            DraftField.build(Self.jobFields, texts, CreateJobBody()) != nil
+            DraftField.build(Self.jobFields, texts, CreateJobBody()) != nil && offerProblem == nil
                 && (updating || grants.allSatisfy { DraftField.build(Self.grantFields, $0.texts, GrantBody()) != nil })
         }
+    }
+
+    /// pay days the server would refuse, against the matched job's when it is an update
+    private var offerProblem: String? {
+        DraftField.build(Self.jobFields, texts, CreateJobBody())?.payDaysProblem(from: record?.job?.fields ?? CreateJobBody())
     }
 
     private func loadJobs() async {
@@ -241,6 +249,7 @@ struct ProfileDraftForm: View {
             if recordId != nil, [.taxForm, .payStub].contains(kind) {
                 // an update keeps the record's job; nothing is suggested unless the record is gone
                 let found = try await matched()
+                if kind == .payStub, texts["kind"]?.isEmpty == true { texts["kind"] = PayStubBody.reviewKind(read: nil, saved: found.stub?.kind) }
                 if found.form != nil || found.stub != nil {
                     jobId = found.form?.jobId ?? found.stub?.jobId
                     return
@@ -331,7 +340,7 @@ struct ProfileDraftForm: View {
 
     private func writeStub(_ client: APIClient) async throws -> Bool {
         let match = try await matched().stub
-        guard var body = DraftField.build(Self.stubFields, texts, match?.fields ?? PayStubBody()) else { return false }
+        guard var body = DraftField.build(Self.stubReadFields, texts, match?.fields ?? PayStubBody()) else { return false }
         if match == nil || jobPicked { body.jobId = jobId }
         let saved = try await savingDocument(documentId, key: writes.key) { doc, key in
             guard let match else { return try await client.createPayStub(body, documentId: doc, idempotencyKey: key) }
@@ -474,6 +483,7 @@ extension ProfileDraftForm {
         .init(key: "payDate", label: "Pay date", kind: .date(\.payDate)),
         .init(key: "periodStart", label: "Period start", kind: .date(\.periodStart)),
         .init(key: "periodEnd", label: "Period end", kind: .date(\.periodEnd)),
+        .init(key: "kind", label: "Kind", kind: .choice(\.kindOrRegular, PayStubBody.kinds), required: true),
         .init(key: "grossCents", label: "Gross pay", kind: .money(\.grossCents)),
         .init(key: "federalCents", label: "Federal tax", kind: .money(\.federalCents)),
         .init(key: "socialSecurityCents", label: "Social Security", kind: .money(\.socialSecurityCents)),
@@ -486,6 +496,10 @@ extension ProfileDraftForm {
         .init(key: "states", label: "State tax", kind: .lines(\.stateLines)),
     ]
 
+    /// a read's: the schedule on the stub goes to its job
+    static let stubReadFields = stubFields
+        + [.init(key: "paySchedule", label: "Pay schedule (for a job that has none)", kind: .choice(\.paySchedule, PaySchedule.options))]
+
     /// a saved stub's job, to give one to a stub saved without
     static func stubJobField(_ jobs: [Job]) -> DraftField<PayStubBody> {
         .init(key: "jobId", label: "Job", kind: .choice(\.jobId, jobs.map { ($0.id, [$0.employer, $0.title].compactMap { $0 }.joined(separator: " · ")) }))
@@ -497,6 +511,8 @@ extension ProfileDraftForm {
         .init(key: "startDate", label: "Start date", kind: .date(\.startDate)),
         .init(key: "endDate", label: "End date", kind: .date(\.endDate)),
         .init(key: "state", label: "Work state (blank: where I live)", kind: .code(\.state)),
+        .init(key: "paySchedule", label: "Pay schedule", kind: .choice(\.paySchedule, PaySchedule.options)),
+        .init(key: "payDays", label: "Pay days (twice a month or monthly)", kind: .days(\.payDays)),
         .init(key: "baseCents", label: "Base pay a year", kind: .money(\.baseCents)),
         .init(key: "monthlyCents", label: "Monthly salary", kind: .money(\.monthlyCents)),
         .init(key: "hourlyCents", label: "Hourly rate", kind: .money(\.hourlyCents)),

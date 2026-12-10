@@ -8,6 +8,7 @@ import { federalFigures, filingDeadline, stateFigures } from './figures.ts';
 import { getScenario, getTaxInputs } from './inputs.ts';
 import { buildLots, planSales, SHELTERED, type Sale } from './lots.ts';
 import { futurePaychecks, stubLines, type Paycheck } from './paychecks.ts';
+import { hasLeft } from './schedule.ts';
 import { computeState, type Residency, type StateInput } from './state.ts';
 import type { ReturnResult, TaxNote, TaxProjection, WhatIf } from './types.ts';
 
@@ -126,8 +127,11 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
   const k401 = Math.min(gross, blank(future ? scenario!.k401Cents : inputs.k401Cents, `No 401(k) contributions entered for ${year}`));
   // pre-tax 401(k) lowers the wages a W-4 withholds on
   if (k401) projected = paychecks(k401 / gross);
-  for (const p of projected) note(p.assumption, p.needsInput);
-  if (!future && jobs.some((j) => j.status !== 'past' && (j.endDate ?? today) >= today && j.bonusTargetPct && (j.startDate ?? '') <= end)) note('Bonuses not paid yet this year are not projected');
+  for (const p of projected) {
+    note(p.assumption, p.needsInput);
+    if (p.ask) ask(p.ask);
+  }
+  if (!future && jobs.some((j) => !hasLeft(j, today) && !j.stubs.some((s) => s.kind === 'final') && j.bonusTargetPct && (j.startDate ?? '') <= end)) note('Bonuses not paid yet this year are not projected');
   const pay = [...assigned.map((s) => ({ ...s, date: s.payDate, states: stubLines(s) })), ...earlier, ...projected].map((p) => {
     if (p.states.every((l) => l.state) || p.grossCents === 0) return p;
     ask(home ? `Pay stub state not recorded; counted as ${home}` : 'Pay with no state recorded and no home state: its state tax is not counted');

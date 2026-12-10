@@ -18,7 +18,7 @@ struct JobDetailView: View {
         List {
             InlineError(message: error)
             if let detail {
-                Section("Pay") { pay(detail.job.fields) }
+                Section("Pay") { pay(detail) }
                 Section("Grants") {
                     ForEach(detail.grants) { grant in
                         EditRow(title: "Grant", fields: ProfileDraftForm.grantFields, original: grant.fields,
@@ -78,9 +78,26 @@ struct JobDetailView: View {
                     Button("Add state form") { addingStateW4 = true }
                 }
                 if !detail.stubs.isEmpty {
-                    Section("Pay stubs") { ForEach(detail.stubs) { stub in
-                        PayStubRow(stub: stub, document: documents[DocumentLink(recordType: .payStub, recordId: stub.id)]) { await load() }
-                    } }
+                    Section("Pay stubs") {
+                        if let last = detail.stubs.first(where: { $0.id == detail.suggestFinalStubId }) {
+                            HStack {
+                                Text("A check is still projected: is your last stub the final one?").textStyle(.subhead, color: Palette.secondaryText)
+                                Spacer()
+                                WriteButton(title: "Mark as Final") { key in
+                                    var body = last.fields
+                                    body.kindOrRegular = "final"
+                                    _ = try await model.client?.patchPayStub(id: last.id, body: body, from: last.fields, idempotencyKey: key)
+                                    await load()
+                                }
+                            }
+                        }
+                        if detail.stubAfterFinal {
+                            Text("A stub is dated after the Final one: check which is final.").textStyle(.subhead, color: Palette.loss)
+                        }
+                        ForEach(detail.stubs) { stub in
+                            PayStubRow(stub: stub, document: documents[DocumentLink(recordType: .payStub, recordId: stub.id)]) { await load() }
+                        }
+                    }
                 }
                 if !detail.forms.isEmpty {
                     Section("W-2s and 1099s") { ForEach(detail.forms) { form in
@@ -99,12 +116,14 @@ struct JobDetailView: View {
         }
         .sheet(isPresented: $editing) {
             if let job = detail?.job {
-                EditForm(title: "Job", fields: Self.fields, original: job.fields) { body, key in
+                let proposed = detail?.proposedPaySchedule
+                EditForm(title: "Job", fields: Self.fields, original: job.fields,
+                         check: { $0.scheduled(proposed: proposed).payDaysProblem(from: job.fields) }, save: { body, key in
                     guard let client = model.client else { return }
-                    _ = try await client.patchJob(id: id, body: body, from: job.fields, idempotencyKey: key)
+                    _ = try await client.patchJob(id: id, body: body.scheduled(proposed: proposed), from: job.fields, idempotencyKey: key)
                     await load()
                     await onChange()
-                }
+                })
             }
         }
         .sheet(isPresented: $addingGrant) {
@@ -154,13 +173,31 @@ struct JobDetailView: View {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-    @ViewBuilder private func pay(_ job: CreateJobBody) -> some View {
+    @ViewBuilder private func paySchedule(_ detail: JobDetail) -> some View {
+        if let text = detail.payScheduleText {
+            HStack {
+                LabeledContent("Pay schedule", value: text)
+                if let body = detail.confirmedSchedule {
+                    WriteButton(title: "Confirm") { key in
+                        _ = try await model.client?.patchJob(id: id, body: body, from: detail.job.fields, idempotencyKey: key)
+                        await load()
+                    }
+                } else if detail.payDaysUnset {
+                    Button("Set pay days") { editing = true }.buttonStyle(.borderless)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func pay(_ detail: JobDetail) -> some View {
+        let job = detail.job.fields
         // an offer letter's pages
         LabeledContent("Status", value: ProfileView.statuses.first { $0.value == job.status }?.label ?? job.status ?? "")
             .keptDocument(documents[DocumentLink(recordType: .job, recordId: id)]) { await load(); await onChange() }
         if let title = job.title { LabeledContent("Title", value: title) }
         if let start = job.startDate { LabeledContent("Start", value: DayText.display(start)) }
         if let end = job.endDate { LabeledContent("End", value: DayText.display(end)) }
+        paySchedule(detail)
         let rates = [("Base pay a year", job.baseCents), ("Monthly salary", job.monthlyCents), ("Hourly rate", job.hourlyCents)]
         ForEach(rates.compactMap { label, cents in cents.map { (label, $0) } }, id: \.0) { label, cents in
             LabeledContent(label) { MoneyText(cents: cents, colored: false) }
@@ -247,7 +284,8 @@ struct PayStubRow: View {
         HStack {
             EditRow(title: "Pay stub", fields: fields, original: stub.fields, check: \.balanceProblem,
                     row: ListRow(title: stub.payDate.map(DayText.display) ?? "Pay stub",
-                                 subtitle: [stub.netCents.map { "Net \(Money.format($0))" },
+                                 subtitle: [stub.kind == "regular" ? nil : PayStubBody.kinds.first { $0.value == stub.kind }?.label,
+                                            stub.netCents.map { "Net \(Money.format($0))" },
                                             stub.fields.stateLines.compactMap(\.state).joined(separator: ", "), stub.transactionIds.isEmpty ? nil : "Linked"]
                                     .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))) { body, key in
                 _ = try await model.client?.patchPayStub(id: stub.id, body: body, from: stub.fields, idempotencyKey: key)
@@ -265,6 +303,36 @@ struct PayStubRow: View {
         }
         .sheet(isPresented: $linking, onDismiss: { Task { await onChange() } }, content: { PayStubLinkSheet(stub: stub) })
         .keptDocument(document, onChange: onChange)
+    }
+}
+
+/// A one-tap write; a retry after an unknown outcome reuses its key.
+private struct WriteButton: View {
+    let title: String
+    let action: (String) async throws -> Void
+    @State private var writes = WriteGuard()
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        Button(title) { Task { await write() } }
+            .buttonStyle(.borderless)
+            .disabled(busy)
+            .alert(error ?? "", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {}
+    }
+
+    private func write() async {
+        // a second tap before the row disables
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            try await action(writes.key)
+            writes.didSucceed()
+        } catch {
+            writes.didFail(error)
+            self.error = writes.unresolved ? "Couldn't confirm the save. Tap \(title) to retry; it won't be applied twice." : errorMessage(error)
+        }
     }
 }
 

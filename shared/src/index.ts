@@ -497,6 +497,12 @@ export type Profile = z.infer<typeof Profile>;
 export const PutProfileBody = AboutMe.partial().strict();
 export type PutProfileBody = z.infer<typeof PutProfileBody>;
 
+export const PaySchedule = z.enum(['weekly', 'biweekly', 'semimonthly', 'monthly']);
+export type PaySchedule = z.infer<typeof PaySchedule>;
+export const StubKind = z.enum(['regular', 'bonus', 'final']);
+export type StubKind = z.infer<typeof StubKind>;
+/** one or two days of the month, 1-31; 31 is the month's last day */
+const PayDays = z.array(z.number()).refine((d) => d.length >= 1 && d.length <= 2 && d.every((x) => Number.isInteger(x) && x >= 1 && x <= 31), '1 or 2 days of the month, 1 to 31');
 const JobFields = z.object({
   employer: z.string().trim().min(1).max(200), title: z.string().trim().max(200).nullable(),
   status: z.enum(['offered', 'accepted', 'declined', 'current', 'past']), startDate: DateInput.nullable(), endDate: DateInput.nullable(),
@@ -505,14 +511,20 @@ const JobFields = z.object({
   signingBonusCents: Money.nullable(), relocationCents: Money.nullable(), note: z.string().max(2000).nullable(),
   /** the state it's worked in; null: where the owner lives */
   state: StateCode.nullable(),
+  /** how often it pays (null: not confirmed) and, for semimonthly (two days) and monthly (one), on which days; kept only for those two */
+  paySchedule: PaySchedule.nullable(), payDays: PayDays.nullable(),
 });
+/** semimonthly takes two different pay days, monthly one, any other schedule (or none) no pay days */
+export const payDaysFit = (schedule: string | null | undefined, payDays: number[] | null | undefined) =>
+  !payDays || [payDays.length, new Set(payDays).size].every((n) => n === { semimonthly: 2, monthly: 1 }[schedule as string]);
 const datesInOrder = (j: { startDate?: string | null; endDate?: string | null }) => !j.startDate || !j.endDate || j.startDate <= j.endDate;
 export const Job = JobFields.extend({ id: Id, createdAt: z.string(), updatedAt: z.string() });
 export type Job = z.infer<typeof Job>;
 /** documentId: the kept document this record was read from (POST /v1/profile/read returns it); the save links them */
 const DocRef = { documentId: Id.optional() };
 export const CreateJobBody = JobFields.partial().required({ employer: true, status: true }).extend(DocRef).strict()
-  .refine(datesInOrder, { message: 'must be on or after startDate', path: ['endDate'] });
+  .refine(datesInOrder, { message: 'must be on or after startDate', path: ['endDate'] })
+  .refine((j) => payDaysFit(j.paySchedule, j.payDays), { message: 'semimonthly takes two different days, monthly one, other schedules none', path: ['payDays'] });
 export type CreateJobBody = z.infer<typeof CreateJobBody>;
 /** documentId: a re-read's document, replacing the job's offer document */
 export const PatchJobBody = JobFields.partial().extend(DocRef).strict().refine((b) => Object.keys(b).length > 0, { message: 'at least one field is required' });
@@ -554,7 +566,11 @@ const PayStubFields = z.object({
   state: StateCode.nullable(),
   /** every state line, first first; a write that leaves it out (or empty) saves one line from state and stateCents */
   states: z.array(StubState).max(10).nullish(),
+  /** regular: pays its period; bonus: wages that pay for no days; final: the job's last check */
+  kind: StubKind,
 });
+/** write-only: the pay schedule a stub states goes to its job when the job has none */
+const StubSchedule = { paySchedule: PaySchedule.nullish() };
 /** transactionIds: the linked deposits Plaid still has, oldest first (a paycheck split across accounts has several). */
 export const PayStub = PayStubFields.extend({ id: Id, transactionIds: z.array(Id), createdAt: z.string() });
 export type PayStub = z.infer<typeof PayStub>;
@@ -563,7 +579,7 @@ const STUB_PARTS = ['federalCents', 'stateCents', 'socialSecurityCents', 'medica
 export const stubNet = (s: Partial<Record<(typeof STUB_PARTS)[number], number | null>> & { grossCents: number }) =>
   STUB_PARTS.reduce((n, k) => (k === 'otherPayCents' ? n + (s[k] ?? 0) : n - (s[k] ?? 0)), s.grossCents);
 /** Left-out deduction lines and other pay are 0; gross minus every line plus other pay must equal net within a cent. PATCH checks the merged stub. */
-export const PayStubBody = PayStubFields.partial().required({ payDate: true, grossCents: true, netCents: true }).extend(DocRef).strict()
+export const PayStubBody = PayStubFields.partial().required({ payDate: true, grossCents: true, netCents: true }).extend(DocRef).extend(StubSchedule).strict()
   .refine((s) => Math.abs(stubNet(s) - s.netCents) <= 1, { message: 'gross minus deductions plus other pay must equal net', path: ['netCents'] })
   .refine((s) => s.ytdGrossCents == null || s.ytdGrossCents >= s.grossCents, { message: 'must be at least grossCents', path: ['ytdGrossCents'] })
   .refine((s) => !s.states?.length || s.states.reduce((n, l) => n + l.withheldCents, 0) === (s.stateCents ?? 0), { message: 'must equal the state lines\' total', path: ['stateCents'] })
@@ -573,7 +589,7 @@ export type PayStubBody = z.infer<typeof PayStubBody>;
 /** a cleared deduction line (null) is 0, as when a create leaves it out */
 export const PatchPayStubBody = PayStubFields.partial()
   .extend(Object.fromEntries(STUB_PARTS.map((k) => [k, Money.nullable().transform((v) => v ?? 0).optional()])) as { [K in typeof STUB_PARTS[number]]: z.ZodOptional<z.ZodPipe<z.ZodNullable<typeof Money>, z.ZodTransform<number, number | null>>> })
-  .extend(DocRef).strict().refine((b) => Object.keys(b).length > 0, { message: 'at least one field is required' });
+  .extend(DocRef).extend(StubSchedule).strict().refine((b) => Object.keys(b).length > 0, { message: 'at least one field is required' });
 export type PatchPayStubBody = z.infer<typeof PatchPayStubBody>;
 /** The stub's deposits, replacing any linked before; they add up to its net exactly. Empty unlinks. */
 export const LinkPayStubBody = z.object({ transactionIds: z.array(Id).max(10) }).strict();
@@ -744,6 +760,10 @@ export const JobDetail = Job.extend({
   grants: z.array(EquityGrant), nextVests: z.array(VestEvent), stubs: z.array(PayStub), forms: z.array(TaxForm), w4: W4.nullable(),
   /** by state */
   stateW4s: z.array(StateW4),
+  /** from its regular stubs, while none is stored: shown as a guess until the owner confirms */
+  proposedPaySchedule: PaySchedule.optional(), proposedPayDays: PayDays.optional(),
+  /** the latest stub when a check is still projected for a job that has left; a stub is dated after the one marked final */
+  suggestFinalStubId: Id.optional(), stubAfterFinal: z.boolean().optional(),
 });
 export type JobDetail = z.infer<typeof JobDetail>;
 
@@ -753,7 +773,7 @@ const draft = <S extends z.ZodRawShape>(o: z.ZodObject<S>) => z.object(Object.fr
 export const ProfileDrafts = {
   tax_return: draft(TaxReturnFields),
   tax_form: draft(TaxFormFields.omit({ jobId: true })),
-  pay_stub: draft(PayStubFields.omit({ jobId: true }).extend({ employer: JobFields.shape.employer })),
+  pay_stub: draft(PayStubFields.omit({ jobId: true }).extend({ employer: JobFields.shape.employer, paySchedule: PaySchedule })),
   w4: draft(W4Fields.extend({ employer: JobFields.shape.employer })),
   state_w4: draft(StateW4Fields.extend({ employer: JobFields.shape.employer })),
   offer: draft(JobFields.omit({ status: true })).extend({ grants: z.array(draft(GrantFields).nullable().catch(null)).default([]).catch([])

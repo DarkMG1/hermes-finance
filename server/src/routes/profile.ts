@@ -10,6 +10,7 @@ import { idempotentWrite } from '../idempotency.ts';
 import { readProfile } from '../profile-reader.ts';
 import { getForm, getGrant, getJob, getProfile, getReturn, getStateW4, getStub, getW4, linkable, listJobs, putProfile, stubMatches, taxYears, unassignedStubs } from '../profile.ts';
 import { getScenario, getTaxInputs, listRothContributions } from '../tax/inputs.ts';
+import { suggestFinalStub } from '../tax/paychecks.ts';
 import { filingDeadline } from '../tax/figures.ts';
 import { buildLots, DUST, lotsView, preHistoryRemainder } from '../tax/lots.ts';
 import { openYears, project, whatIf } from '../tax/projection.ts';
@@ -19,17 +20,18 @@ import { isJpeg } from './receipts.ts';
 /** up to 24 pages; the app shrinks them to fit */
 const READ_MAX_BYTES = 8 * 1024 * 1024;
 
-const JOB_COLS = ['employer', 'title', 'status', 'start_date', 'end_date', 'base_cents', 'monthly_cents', 'hourly_cents', 'hours_per_week', 'bonus_target_pct', 'signing_bonus_cents', 'relocation_cents', 'note', 'state'];
+const JOB_COLS = ['employer', 'title', 'status', 'start_date', 'end_date', 'base_cents', 'monthly_cents', 'hourly_cents', 'hours_per_week', 'bonus_target_pct', 'signing_bonus_cents', 'relocation_cents', 'note', 'state', 'pay_schedule', 'pay_days'];
 const GRANT_COLS = ['kind', 'shares', 'value_cents', 'strike_cents', 'grant_date', 'cliff_months', 'vest_months', 'vest_every_months'];
 const jobValues = (j: CreateJobBody) => [j.employer, j.title ?? null, j.status, j.startDate ?? null, j.endDate ?? null, j.baseCents ?? null,
   j.monthlyCents ?? null, j.hourlyCents ?? null, j.hoursPerWeek ?? null, j.bonusTargetPct ?? null, j.signingBonusCents ?? null, j.relocationCents ?? null, j.note ?? null,
-  j.state ?? null];
+  j.state ?? null, j.paySchedule ?? null,
+  j.payDays ? JSON.stringify(j.payDays.toSorted((a, b) => a - b)) : null];
 const grantValues = (g: GrantBody) => [g.kind, g.shares ?? null, g.valueCents ?? null, g.strikeCents ?? null, g.grantDate, g.cliffMonths ?? 0, g.vestMonths, g.vestEveryMonths];
 const assign = (cols: string[]) => cols.map((c) => `${c} = ?`).join(', ');
 const pick = (o: object, keys: string[]) => Object.fromEntries(keys.map((k) => [k, (o as Record<string, unknown>)[k]]));
 const notFound = (what: string) => new ApiError(404, 'NOT_FOUND', `${what} not found`);
 const STUB_COLS = ['job_id', 'pay_date', 'period_start', 'period_end', 'gross_cents', 'federal_cents', 'state_cents', 'social_security_cents', 'medicare_cents',
-  'retirement_cents', 'other_deductions_cents', 'other_pay_cents', 'net_cents', 'ytd_gross_cents', 'state'];
+  'retirement_cents', 'other_deductions_cents', 'other_pay_cents', 'net_cents', 'ytd_gross_cents', 'state', 'kind'];
 const FORM_COLS = ['job_id', 'year', 'kind', 'payer', 'amount_cents', 'federal_withheld_cents', 'state', 'state_withheld_cents', 'ss_wages_cents', 'medicare_wages_cents'];
 const RETURN_COLS = ['year', 'jurisdiction', 'filing_status', 'wages_cents', 'total_income_cents', 'agi_cents', 'deduction_kind', 'deduction_cents',
   'taxable_income_cents', 'total_tax_cents', 'credits_cents', 'withholding_cents', 'refund_cents', 'capital_gains_cents', 'capital_loss_carryover_cents',
@@ -37,7 +39,7 @@ const RETURN_COLS = ['year', 'jurisdiction', 'filing_status', 'wages_cents', 'to
 // left-out deduction lines and other pay are 0
 const stubValues = (s: PayStubBody) => [s.jobId ?? null, s.payDate, s.periodStart ?? null, s.periodEnd ?? null, s.grossCents, s.federalCents ?? 0, s.stateCents ?? 0,
   s.socialSecurityCents ?? 0, s.medicareCents ?? 0, s.retirementCents ?? 0, s.otherDeductionsCents ?? 0, s.otherPayCents ?? 0, s.netCents, s.ytdGrossCents ?? null,
-  stubLines(s)[0]?.state ?? s.state ?? null];
+  stubLines(s)[0]?.state ?? s.state ?? null, s.kind ?? 'regular'];
 const formValues = (f: TaxFormBody) => [f.jobId ?? null, f.year, f.kind, f.payer, f.amountCents, f.federalWithheldCents ?? null, f.state ?? null,
   f.stateWithheldCents ?? null, f.ssWagesCents ?? null, f.medicareWagesCents ?? null];
 const returnValues = (t: TaxReturnBody) => [t.year, t.jurisdiction, t.filingStatus ?? null, t.wagesCents ?? null, t.totalIncomeCents ?? null, t.agiCents ?? null,
@@ -55,10 +57,15 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
   const job = (id: string) => {
     const j = getJob(db, id, today());
     if (!j) throw notFound('job');
-    return j;
+    const suggestFinalStubId = suggestFinalStub(j, today());
+    return { ...j, ...(suggestFinalStubId && { suggestFinalStubId }) };
   };
   const assertJob = (id: string | null | undefined) => {
     if (id && !db.prepare('SELECT 1 FROM jobs WHERE id = ?').get(id)) throw new ApiError(400, 'INVALID_REQUEST', 'jobId: unknown job', 'jobId');
+  };
+  /** the pay schedule a stub states goes to its job when the job has none */
+  const scheduleToJob = (jobId: string | null | undefined, schedule: string | null | undefined) => {
+    if (jobId && schedule) db.prepare('UPDATE jobs SET pay_schedule = ?, updated_at = ? WHERE id = ? AND pay_schedule IS NULL').run(schedule, deps.now().toISOString(), jobId);
   };
   /** owner-entered dates are bounded like every other one in Hermes */
   const assertDates = (o: object, keys: string[]) => keys.forEach((k) => assertOwnerDate((o as Record<string, string | null | undefined>)[k], today(), k));
@@ -166,7 +173,8 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
     const patch = parseBody(PatchJobBody, req.body);
     const r = idempotentWrite(deps, req, () => {
       const current = job(req.params.id);
-      const merged = parseBody(CreateJobBody, { ...pick(current, Object.keys(CreateJobBody.shape)), ...patch });
+      // a changed schedule sent without pay days drops the stored ones: they were the old schedule's
+      const merged = parseBody(CreateJobBody, { ...pick(current, Object.keys(CreateJobBody.shape)), ...(patch.paySchedule !== undefined && patch.paySchedule !== current.paySchedule && { payDays: null }), ...patch });
       assertDates(merged, JOB_DATES);
       db.prepare(`UPDATE jobs SET ${assign(JOB_COLS)}, updated_at = ? WHERE id = ?`).run(...jobValues(merged), deps.now().toISOString(), current.id);
       replaceLink(db, patch.documentId, 'job', current.id);
@@ -283,6 +291,7 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
       const id = randomUUID();
       db.prepare(`INSERT INTO pay_stubs (id, ${STUB_COLS.join(', ')}, created_at) VALUES (?, ${marks(STUB_COLS)}, ?)`).run(id, ...stubValues(body), deps.now().toISOString());
       saveLines(id, body);
+      scheduleToJob(body.jobId, body.paySchedule);
       linkDocument(db, body.documentId, 'pay_stub', id);
       return { status: 201, body: stub(id) };
     });
@@ -303,6 +312,7 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
       if ((['jobId', 'payDate', 'grossCents', 'netCents'] as const).some((k) => (merged[k] ?? null) !== (current[k] ?? null))) assertNotDuplicate(merged, current.id);
       db.prepare(`UPDATE pay_stubs SET ${assign(STUB_COLS)} WHERE id = ?`).run(...stubValues(merged), current.id);
       saveLines(current.id, merged);
+      scheduleToJob(merged.jobId, patch.paySchedule);
       replaceLink(db, patch.documentId, 'pay_stub', current.id);
       const s = stub(current.id);
       if (s.transactionIds.length && (patch.netCents !== undefined || patch.payDate !== undefined) && !linkable(db, s, s.transactionIds)) {

@@ -208,6 +208,17 @@ test('profile tools match the profile functions and never write', () => {
   assert.deepEqual(call(deps, 'tax_years', {}, UNLOCKED), taxYears(db));
   const all = call(deps, 'pay_stubs', {}, UNLOCKED);
   assert.deepEqual(all.stubs.map((s: { id: string }) => s.id), ['s3', 's4', 's2', 's1']);
+  assert.equal(all.stubs[0].kind, 'regular');
+  const about = (name: string) => TOOLS.find((t) => t.name === name)!.description;
+  assert.match(about('jobs'), /A job has paySchedule \(weekly, biweekly, semimonthly or monthly\) and payDays \(days of the month, 31 = the last day\); when none is stored, proposedPaySchedule and proposedPayDays are Hermes's guess from its stubs, not yet confirmed by the owner\. All amounts are integer cents\.$/);
+  assert.match(about('pay_stubs'), /Each stub has a kind: regular, bonus \(a one-off that pays for no days\) or final \(the job's last check; nothing more is projected for that job\)\. All amounts are integer cents\.$/);
+  // one stub: the guess is every two weeks; pay days are proposed for calendar schedules only
+  db.prepare("INSERT INTO jobs (id, employer, status, created_at, updated_at) VALUES ('j2', 'SYNTHETIC EMPLOYER TWO', 'current', 'x', 'x')").run();
+  stub.run('s5', 'j2', '2026-03-13');
+  const guess = call(deps, 'jobs', { id: 'j2' }, UNLOCKED);
+  assert.deepEqual([guess.paySchedule, guess.payDays, guess.proposedPaySchedule, 'proposedPayDays' in guess], [null, null, 'biweekly', false]);
+  db.prepare("DELETE FROM pay_stubs WHERE id = 's5'").run();
+  db.prepare("DELETE FROM jobs WHERE id = 'j2'").run();
   assert.deepEqual(all.ytd, [
     { jobId: 'j1', year: 2025, grossCents: 100, federalCents: 10, stateCents: 5, socialSecurityCents: 6, medicareCents: 2, retirementCents: 5, otherDeductionsCents: 2, otherPayCents: 0, netCents: 70 },
     { jobId: null, year: 2026, grossCents: 100, federalCents: 10, stateCents: 5, socialSecurityCents: 6, medicareCents: 2, retirementCents: 5, otherDeductionsCents: 2, otherPayCents: 0, netCents: 70 },

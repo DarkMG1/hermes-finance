@@ -215,7 +215,8 @@
     "Scenario: moving to XB on 2027-07-01",
     "2026 XA figures used for 2027 until published",
     "No 401(k) contributions entered for 2027",
-    "SYNTHETIC EMPLOYER: future paychecks at the median gross of the last 3 stubs, every 14 days for work through 2027-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions)",
+    "SYNTHETIC EMPLOYER: paid every two weeks; future checks at the usual pay of the last 3 regular stubs, for work through 2027-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions); SYNTHETIC EMPLOYER: no stub prints its pay period, so each check is taken to pay through its payday",
+    "Confirm how often SYNTHETIC EMPLOYER pays",
     "SYNTHETIC EMPLOYER: bonus from the scenario paid in December, withheld at the supplemental rate",
     "Other pre-tax deductions (health insurance, HSA) are not taken off wages",
     "No tuition entered: education credit not counted",
@@ -244,8 +245,12 @@
       "needsInput": true
     },
     {
-      "text": "SYNTHETIC EMPLOYER: future paychecks at the median gross of the last 3 stubs, every 14 days for work through 2027-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions)",
+      "text": "SYNTHETIC EMPLOYER: paid every two weeks; future checks at the usual pay of the last 3 regular stubs, for work through 2027-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions); SYNTHETIC EMPLOYER: no stub prints its pay period, so each check is taken to pay through its payday",
       "needsInput": false
+    },
+    {
+      "text": "Confirm how often SYNTHETIC EMPLOYER pays",
+      "needsInput": true
     },
     {
       "text": "SYNTHETIC EMPLOYER: bonus from the scenario paid in December, withheld at the supplemental rate",

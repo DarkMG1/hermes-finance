@@ -148,7 +148,8 @@
       }
     ],
     "assumptions": [
-      "SYNTHETIC EMPLOYER: future paychecks at the median gross of the last 3 stubs, every 14 days for work through 2026-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions)",
+      "SYNTHETIC EMPLOYER: paid every two weeks; future checks at the usual pay of the last 3 regular stubs, for work through 2026-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions); SYNTHETIC EMPLOYER: no stub prints its pay period, so each check is taken to pay through its payday",
+      "Confirm how often SYNTHETIC EMPLOYER pays",
       "Other pre-tax deductions (health insurance, HSA) are not taken off wages",
       "No tuition entered: education credit not counted",
       "No scholarships entered",
@@ -159,8 +160,12 @@
     ],
     "notes": [
       {
-        "text": "SYNTHETIC EMPLOYER: future paychecks at the median gross of the last 3 stubs, every 14 days for work through 2026-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions)",
+        "text": "SYNTHETIC EMPLOYER: paid every two weeks; future checks at the usual pay of the last 3 regular stubs, for work through 2026-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions); SYNTHETIC EMPLOYER: no stub prints its pay period, so each check is taken to pay through its payday",
         "needsInput": false
+      },
+      {
+        "text": "Confirm how often SYNTHETIC EMPLOYER pays",
+        "needsInput": true
       },
       {
         "text": "Other pre-tax deductions (health insurance, HSA) are not taken off wages",
@@ -365,7 +370,8 @@
       }
     ],
     "assumptions": [
-      "SYNTHETIC EMPLOYER: future paychecks at the median gross of the last 3 stubs, every 14 days for work through 2026-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions)",
+      "SYNTHETIC EMPLOYER: paid every two weeks; future checks at the usual pay of the last 3 regular stubs, for work through 2026-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions); SYNTHETIC EMPLOYER: no stub prints its pay period, so each check is taken to pay through its payday",
+      "Confirm how often SYNTHETIC EMPLOYER pays",
       "Other pre-tax deductions (health insurance, HSA) are not taken off wages",
       "No tuition entered: education credit not counted",
       "No scholarships entered",
@@ -377,8 +383,12 @@
     ],
     "notes": [
       {
-        "text": "SYNTHETIC EMPLOYER: future paychecks at the median gross of the last 3 stubs, every 14 days for work through 2026-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions)",
+        "text": "SYNTHETIC EMPLOYER: paid every two weeks; future checks at the usual pay of the last 3 regular stubs, for work through 2026-12-31; SYNTHETIC EMPLOYER: withholding at the last 3 stubs' rates (at their 401(k) contributions); SYNTHETIC EMPLOYER: no stub prints its pay period, so each check is taken to pay through its payday",
         "needsInput": false
+      },
+      {
+        "text": "Confirm how often SYNTHETIC EMPLOYER pays",
+        "needsInput": true
       },
       {
         "text": "Other pre-tax deductions (health insurance, HSA) are not taken off wages",
