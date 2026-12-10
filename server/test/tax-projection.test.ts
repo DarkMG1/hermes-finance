@@ -230,6 +230,8 @@ test('open years switch on Apr 15', () => {
   assert.deepEqual(openYears('2026-04-15'), [2025, 2026, 2027]);
   assert.deepEqual(openYears('2026-04-16'), [2026, 2027]);
   assert.deepEqual(openYears('2026-12-31'), [2026, 2027]);
+  // 2028-04-15 is a Saturday and the 17th the observed holiday: 2027 stays open through Tuesday the 18th
+  assert.deepEqual([openYears('2028-04-18'), openYears('2028-04-19')], [[2027, 2028, 2029], [2028, 2029]]);
 });
 
 test('empty year', () => {
@@ -647,12 +649,125 @@ test('a check pays a period ending before it: the last one is counted past the j
   assert.deepEqual(futurePaychecks(over, over.stubs, 2026, '2026-04-09', {
     figures: federalFigures(2026).figures, scenario: null, stateOn: () => 'XA', stateTax: () => null, stateSupplementalRate: () => null,
   }).map((c) => [c.date, c.grossCents, c.federalCents]), checks);
-  // a job with no stub yet is paid from its first day: 06-01 to 06-19 is 15 days of the first check and 4 of 14 of the second
-  const fresh = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER TWO', status: 'accepted', startDate: '2026-06-01', endDate: '2026-06-19', baseCents: $(36_400) });
-  const first = getJob(deps.db, fresh.id, TODAY)!;
-  assert.deepEqual(futurePaychecks(first, first.stubs, 2026, TODAY, {
-    figures: federalFigures(2026).figures, scenario: null, stateOn: () => 'XA', stateTax: () => null, stateSupplementalRate: () => null,
-  }).map((c) => [c.date, c.grossCents]), [['2026-06-15', $(1_400)], ['2026-06-29', $(400)]]);
+  // a job with no stub yet is paid from its first day, each check for the 14 days before it: 06-01 to 06-19 is the first check and 5 of 14 of the second
+  const fresh = async (job: object) => upcoming(deps.db, (await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER TWO', status: 'accepted', startDate: '2026-06-01', ...job })).id);
+  assert.deepEqual(await fresh({ endDate: '2026-06-19', baseCents: $(36_400) }), [['2026-06-15', $(1_400)], ['2026-06-29', $(500)]]);
+  assert.deepEqual(await fresh({ endDate: '2026-06-14', baseCents: $(36_400) }), [['2026-06-15', $(1_400)]]);
+  assert.deepEqual(await fresh({ endDate: '2026-06-30', monthlyCents: $(3_000) }), [['2026-07-01', $(3_000)]]);
+});
+
+/** A job's projected checks as [date, gross]. */
+function upcoming(db: Db, jobId: string, year = 2026, today = TODAY) {
+  const j = getJob(db, jobId, today)!;
+  return futurePaychecks(j, j.stubs, year, today, { figures: federalFigures(year).figures, scenario: null, stateOn: () => 'XA', stateTax: () => null, stateSupplementalRate: () => null })
+    .map((c) => [c.date, c.grossCents]);
+}
+/** A job with stubs given as [payDate, gross, periodEnd?]. */
+async function stubbed(send: Awaited<ReturnType<typeof setup>>['send'], job: object, stubs: [string, number, string?][]) {
+  const j = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'current', startDate: '2025-01-01', ...job });
+  for (const [payDate, gross, periodEnd] of stubs) await send('POST', '/v1/pay-stubs', { jobId: j.id, payDate, periodEnd, grossCents: $(gross), netCents: $(gross), state: 'XA' });
+  return j.id as string;
+}
+
+test('pay already on a stub is not projected again: a final check, with or without its period', async () => {
+  const { db, send } = await setup();
+  // the final check (10 of 14 days) came 3 days after the last regular one, through the job's last day
+  assert.deepEqual(upcoming(db, await stubbed(send, { endDate: '2026-08-10' },
+    [['2026-07-10', 2_000, '2026-07-03'], ['2026-07-24', 2_000, '2026-07-17'], ['2026-08-07', 2_000, '2026-07-31'], ['2026-08-10', 1_428.57, '2026-08-10']])), []);
+  // no periods printed: the off-cycle final check on 11-24 pays through the end on 11-22
+  assert.deepEqual(upcoming(db, await stubbed(send, { endDate: '2026-11-22' }, [['2026-11-06', 4_000], ['2026-11-20', 4_000], ['2026-11-24', 1_500]])), []);
+  // the same two days before the end, the regular stubs paying a week behind: still the final check
+  assert.deepEqual(upcoming(db, await stubbed(send, { endDate: '2026-08-12' }, [['2026-07-24', 2_000, '2026-07-17'], ['2026-08-07', 2_000, '2026-07-31'], ['2026-08-10', 1_714.29]])), []);
+});
+
+test('an off-cycle stub pays for no days past its own date, and none at all when it is an undated bonus', async () => {
+  const { db, send } = await setup();
+  // a bonus stub printed for the year (its period ends after its own date) pays for no days: 12-04 and 12-18 are whole
+  assert.deepEqual(upcoming(db, await stubbed(send, {}, [['2026-11-06', 4_000, '2026-10-30'], ['2026-11-20', 4_000, '2026-11-13'], ['2026-11-24', 10_000, '2026-12-31']])),
+    [['2026-12-04', $(4_000)], ['2026-12-18', $(4_000)]]);
+  // weekly, paid 5 days behind: an undated bonus on 11-24 leaves the 11-27 check (11-16 to 11-22) whole
+  assert.deepEqual(upcoming(db, await stubbed(send, {}, [['2026-11-06', 1_000, '2026-11-01'], ['2026-11-13', 1_000, '2026-11-08'], ['2026-11-20', 1_000, '2026-11-15'], ['2026-11-24', 5_000]]))[0],
+    ['2026-11-27', $(1_000)]);
+  // every two weeks, paid 10 days behind: the same for 12-04 (11-11 to 11-24)
+  assert.deepEqual(upcoming(db, await stubbed(send, {}, [['2026-11-06', 4_000, '2026-10-27'], ['2026-11-20', 4_000, '2026-11-10'], ['2026-11-25', 5_000]])),
+    [['2026-12-04', $(4_000)], ['2026-12-18', $(4_000)]]);
+  // a short off-cycle check through 08-10: 08-21 (08-01 to 08-14) pays the 4 days after it, to the end on 08-14
+  assert.deepEqual(upcoming(db, await stubbed(send, { endDate: '2026-08-14' }, [['2026-07-24', 2_000, '2026-07-17'], ['2026-08-07', 2_000, '2026-07-31'], ['2026-08-10', 1_428.57, '2026-08-10']])),
+    [['2026-08-21', $(571.43)]]);
+  // an off-cycle salary stub paid 08-08 to 08-10: 08-28 (08-08 to 08-21) pays 08-11 to the end on 08-20, 10 of 14 days
+  assert.deepEqual(upcoming(db, await stubbed(send, { endDate: '2026-08-20' },
+    [['2026-07-17', 2_000, '2026-07-10'], ['2026-07-31', 2_000, '2026-07-24'], ['2026-08-14', 2_000, '2026-08-07'], ['2026-08-17', 428.57, '2026-08-10']])), [['2026-08-28', $(1_428.57)]]);
+});
+
+test('the pay lag comes from the latest stub that prints its period', async () => {
+  const { db, send } = await setup();
+  // paid 7 days after each period; the 08-14 stub (no period) paid through 08-07, so 08-28 pays 08-08 to 08-14: 7 of 14 days
+  assert.deepEqual(upcoming(db, await stubbed(send, { endDate: '2026-08-14' }, [['2026-07-17', 2_000, '2026-07-10'], ['2026-07-31', 2_000, '2026-07-24'], ['2026-08-14', 2_000]])),
+    [['2026-08-28', $(1_000)]]);
+});
+
+test('a past job whose stubs print no period gets no further check', async () => {
+  const { deps, send } = await setup();
+  const id = await stubbed(send, { status: 'past', endDate: '2026-02-28' }, [['2026-01-30', 2_000], ['2026-02-13', 2_000], ['2026-02-27', 2_000]]);
+  assert.deepEqual(upcoming(deps.db, id), []);
+  assert.equal(line(ret(project(deps, 2026, TODAY), 'federal'), 'wages'), $(6_000));
+  // the same for a job still marked current once its end date has passed
+  assert.deepEqual(upcoming(deps.db, await stubbed(send, { endDate: '2026-02-28', bonusTargetPct: 10 }, [['2026-01-30', 2_000], ['2026-02-13', 2_000], ['2026-02-27', 2_000]])), []);
+  // and it has no bonus still to come
+  assert.ok(!project(deps, 2026, TODAY).assumptions.includes('Bonuses not paid yet this year are not projected'));
+});
+
+test('a bonus a week or more from a regular stub changes neither the cycle nor the schedule', async () => {
+  const { db, send } = await setup();
+  const dates = async (job: object, stubs: [string, number][]) => upcoming(db, await stubbed(send, job, stubs)).map(([date, gross]) => { assert.equal(gross, $(stubs[0]![1])); return date; });
+  // every two weeks from 02-06: 24 checks to 12-25, not 47 weekly ones
+  const biweekly = await dates({}, [['2026-01-09', 2_000], ['2026-01-23', 2_000], ['2026-01-30', 10_000]]);
+  assert.deepEqual([biweekly.length, biweekly[0], biweekly[1], biweekly.at(-1)], [24, '2026-02-06', '2026-02-20', '2026-12-25']);
+  // monthly on the 25th, March to December
+  const monthly = await dates({}, [['2026-01-25', 6_000], ['2026-02-25', 6_000], ['2026-03-10', 10_000]]);
+  assert.deepEqual([monthly.length, monthly[0], monthly.at(-1)], [10, '2026-03-25', '2026-12-25']);
+  // the 15th and the last day
+  assert.deepEqual(await dates({}, [['2026-10-15', 2_000], ['2026-10-31', 2_000], ['2026-11-15', 2_000], ['2026-11-22', 10_000]]), ['2026-11-30', '2026-12-15', '2026-12-31']);
+  assert.deepEqual(await dates({}, [['2026-11-06', 2_000], ['2026-11-20', 2_000], ['2026-11-27', 10_000]]), ['2026-12-04', '2026-12-18']);
+});
+
+test('monthly periods keep to the month; semi-monthly ones follow the day lag', async () => {
+  const { db, send } = await setup();
+  // paid the 25th for the calendar month; the job ends 04-10: 10 of April's 30 days
+  assert.deepEqual(upcoming(db, await stubbed(send, { endDate: '2026-04-10' }, [['2026-01-25', 6_000, '2026-01-31'], ['2026-02-25', 6_000, '2026-02-28']])),
+    [['2026-03-25', $(6_000)], ['2026-04-25', $(2_000)]]);
+  // the undated 02-25 stub paid February, so 03-25 pays March: the job ends 03-01, 1 of 31 days
+  assert.deepEqual(upcoming(db, await stubbed(send, { endDate: '2026-03-01' }, [['2026-01-25', 6_000, '2026-01-31'], ['2026-02-25', 6_000]])), [['2026-03-25', $(193.55)]]);
+  // ending 03-02: 2 of 31 days
+  assert.deepEqual(upcoming(db, await stubbed(send, { endDate: '2026-03-02' }, [['2026-01-25', 6_000, '2026-01-31'], ['2026-02-25', 6_000]])), [['2026-03-25', $(387.10)]]);
+  // paid 01-02 for December, then early on 01-30 (undated) for January: one check, 02-28 for 02-01 to the end on 02-10, 10 of 28 days
+  assert.deepEqual(upcoming(db, await stubbed(send, { endDate: '2026-02-10' }, [['2026-01-02', 6_000, '2025-12-31'], ['2026-01-30', 6_000]])), [['2026-02-28', $(2_142.86)]]);
+  // a payday rolled over a weekend into the next month (03-02) still paid February: 04-02 pays 03-01 to 03-15, 15 of 31 days
+  assert.deepEqual(upcoming(db, await stubbed(send, { endDate: '2026-03-15' }, [['2026-01-30', 6_000, '2026-01-31'], ['2026-03-02', 6_000]])), [['2026-04-02', $(2_903.23)]]);
+  // and 04-01 paid March: 05-01 pays 04-01 to 04-20, 20 of 30 days
+  assert.deepEqual(upcoming(db, await stubbed(send, { endDate: '2026-04-20' }, [['2026-01-30', 6_000, '2026-01-31'], ['2026-02-27', 6_000], ['2026-04-01', 6_000]]), 2026, '2026-04-02'),
+    [['2026-05-01', $(4_000)]]);
+  // periods from the 31st to the 30th: February's 02-28 doesn't shorten them, so 05-05 pays 03-31 to 04-30; the job ends 04-10, 11 of 31 days
+  assert.deepEqual(upcoming(db, await stubbed(send, { endDate: '2026-04-10' }, [['2026-02-05', 6_000, '2026-01-30'], ['2026-03-05', 6_000, '2026-02-28']])),
+    [['2026-04-05', $(6_000)], ['2026-05-05', $(2_129.03)]]);
+  // periods from the 29th to the 28th: February's 28th is no month end, so 05-01 pays 03-29 to 04-28; the job ends 04-10, 13 of 31 days
+  assert.deepEqual(upcoming(db, await stubbed(send, { endDate: '2026-04-10' }, [['2026-02-01', 6_000, '2026-01-28'], ['2026-03-01', 6_000, '2026-02-28']])),
+    [['2026-04-01', $(6_000)], ['2026-05-01', $(2_516.13)]]);
+  // paid the 15th and the last day, 5 days after each period; the job ends 04-02: 04-15 pays 03-27 to 04-10, 7 of 15 days
+  assert.deepEqual(upcoming(db, await stubbed(send, { endDate: '2026-04-02' }, [['2026-01-15', 2_000, '2026-01-10'], ['2026-01-31', 2_000, '2026-01-26'],
+    ['2026-02-15', 2_000, '2026-02-10'], ['2026-02-28', 2_000, '2026-02-23'], ['2026-03-15', 2_000, '2026-03-10']])), [['2026-03-31', $(2_000)], ['2026-04-15', $(933.33)]]);
+});
+
+test("a past job's last check that lands in the next year is in that year's wages", async () => {
+  const { deps, send } = await setup();
+  await stubbed(send, { status: 'past', endDate: '2026-12-24', bonusTargetPct: 10 }, [['2026-11-20', 2_000, '2026-11-13'], ['2026-12-04', 2_000, '2026-11-27'], ['2026-12-18', 2_000, '2026-12-11']]);
+  // 2027-01-01 pays 12-12 to 12-25; worked through 12-24: 13 of 14 days of 2,000 = 1,857.14
+  assert.equal(line(ret(project(deps, 2027, '2026-12-26'), 'federal'), 'wages'), $(1_857.14));
+  const next = project(deps, 2027, '2027-01-02');
+  assert.equal(line(ret(next, 'federal'), 'wages'), $(1_857.14));
+  // a job that's over has no bonus still to come
+  assert.ok(!next.assumptions.includes('Bonuses not paid yet this year are not projected'));
+  assert.equal(line(ret(project(deps, 2026, '2026-12-26'), 'federal'), 'wages'), $(6_000));
 });
 
 test('bank interest and broker-marked qualified dividends are counted; a later job\'s bonus and a doubled stub are said plainly', async () => {
@@ -665,9 +780,13 @@ test('bank interest and broker-marked qualified dividends are counted; a later j
   seedTxn(db, { id: 'i4', accountId: 'chk', date: '2026-02-28', amountCents: -$(5), plaidCategory: 'INCOME_INTEREST_EARNED' });
   seedTxn(db, { id: 'i5', accountId: 'chk', date: '2026-02-28', amountCents: $(6), plaidCategory: 'INCOME_INTEREST_EARNED', removedAt: 'x' });
   seedAccount(db, { id: 'hsa', subtype: 'hsa' });
+  // a hidden account's interest is still taxable
   seedAccount(db, { id: 'gone', hidden: true });
   seedAccount(db, { id: 'card', type: 'credit' });
   for (const accountId of ['hsa', 'gone', 'card']) seedTxn(db, { id: `i-${accountId}`, accountId, date: '2026-02-28', amountCents: $(7), plaidCategory: 'INCOME_INTEREST_EARNED' });
+  // the bank posted it on 12-31; the owner moved its date into the next year
+  seedTxn(db, { id: 'i6', accountId: 'chk', date: '2027-01-01', amountCents: $(9), plaidCategory: 'INCOME_INTEREST_EARNED' });
+  db.prepare("UPDATE transactions SET bank_date = '2026-12-31' WHERE id = 'i6'").run();
   seedAccount(db, { id: 'brk', type: 'investment', subtype: 'brokerage' });
   security(db, 'sx', 'SYNA');
   payout(db, 'brk', 'sx', '2026-02-01', $(100));
@@ -676,17 +795,30 @@ test('bank interest and broker-marked qualified dividends are counted; a later j
   await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER TWO', status: 'accepted', startDate: '2027-02-01', baseCents: $(52_000), bonusTargetPct: 10 });
   const p = project(deps, 2026, TODAY);
   const fed = ret(p, 'federal');
-  assert.deepEqual([line(fed, 'interest'), line(fed, 'ordinaryDividends'), line(fed, 'qualifiedDividends')], [$(40), $(400), $(300)]);
-  // XA taxes the interest too: 26,000 + 40 + 400
-  assert.equal(line(ret(p, 'XA'), 'stateIncome'), $(26_440));
+  assert.deepEqual([line(fed, 'interest'), line(fed, 'ordinaryDividends'), line(fed, 'qualifiedDividends')], [$(56), $(400), $(300)]);
+  assert.equal(fed.lines.find((l) => l.key === 'interest')!.source, 'investment income and bank interest');
+  // XA taxes the interest too: 26,000 + 56 + 400
+  assert.equal(line(ret(p, 'XA'), 'stateIncome'), $(26_456));
   assert.ok(!p.assumptions.includes('Bonuses not paid yet this year are not projected'));
-  // next year repeats this year's
-  assert.equal(line(ret(project(deps, 2027, TODAY), 'federal'), 'interest'), $(40));
+  // next year repeats this year's; once it has started it counts its own, and the row the bank dated 12-31 is not one
+  assert.equal(line(ret(project(deps, 2027, TODAY), 'federal'), 'interest'), $(56));
+  assert.equal(line(ret(project(deps, 2027, '2027-03-15'), 'federal'), 'interest'), undefined);
   assert.ok(!p.assumptions.some((a) => a.includes('saved twice')));
-  // the latest stub's year-to-date is under what the stubs add up to
-  await send('POST', '/v1/pay-stubs', { jobId, payDate: '2026-03-13', grossCents: $(2_000), federalCents: $(200), stateCents: $(80), netCents: $(1_720), state: 'XA', ytdGrossCents: $(10_000) });
+  // the latest stub's year-to-date is under what the stubs add up to (12,000): by half a stub or less is no doubled stub
+  await send('POST', '/v1/pay-stubs', { jobId, payDate: '2026-03-13', grossCents: $(2_000), federalCents: $(200), stateCents: $(80), netCents: $(1_720), state: 'XA', ytdGrossCents: $(11_000) });
+  assert.ok(!project(deps, 2026, TODAY).assumptions.some((a) => a.includes('saved twice')));
+  db.prepare("UPDATE pay_stubs SET ytd_gross_cents = ? WHERE pay_date = '2026-03-13'").run($(10_999.99));
   const twice = project(deps, 2026, TODAY).notes.find((n) => n.text.includes('saved twice'));
   assert.deepEqual(twice, { text: "SYNTHETIC EMPLOYER: its pay stubs add up to more than the latest stub's year-to-date; one may be saved twice", needsInput: true });
+});
+
+test('a stub that paid nothing does not make a one-cent year-to-date gap a doubled stub', async () => {
+  const { deps, send } = await setup();
+  const j = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'past', startDate: '2025-01-01', endDate: '2026-02-06' });
+  for (const [payDate, gross, ytd] of [['2026-01-09', 2_000, null], ['2026-01-23', 0, null], ['2026-02-06', 2_000, 3_999.99]] as const) {
+    await send('POST', '/v1/pay-stubs', { jobId: j.id, payDate, grossCents: $(gross), netCents: $(gross), state: 'XA', ytdGrossCents: ytd && $(ytd) });
+  }
+  assert.ok(!project(deps, 2026, TODAY).assumptions.some((a) => a.includes('saved twice')));
 });
 
 test('a further state line never taxes more than the check\'s wages', async () => {

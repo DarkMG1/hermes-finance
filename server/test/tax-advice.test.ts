@@ -7,7 +7,7 @@ import { buildApp } from '../src/app.ts';
 import type { Db } from '../src/db.ts';
 import { advise, type AdviceCtx } from '../src/tax/advice.ts';
 import type { Lot } from '../src/tax/lots.ts';
-import { federalFigures } from '../src/tax/figures.ts';
+import { dueDay, federalFigures } from '../src/tax/figures.ts';
 import { project, whatIf } from '../src/tax/projection.ts';
 import { AUTH, makeTestDeps, seedAccount, seedCategory, seedTxn } from './helpers.ts';
 
@@ -117,7 +117,7 @@ test('harvest_loss guards: unverified lots, gains and recent buys never reach th
       projection: { year: 2026, openYears: [2026, 2027], asOf: TODAY, complete: true, combinedBalanceCents: 0, assumptions: [], notes: [], figures: { federalYear: 2026, fallback: false },
         returns: [{ jurisdiction: 'federal', supported: true, lines: [], taxCents: 0, withheldCents: 0, balanceCents: 0 }], waysToSave: [], headsUp: [] },
       inputs: { year: 2026, tuitionCents: 0, scholarshipsCents: 0, studentLoanInterestCents: 0, k401Cents: null, updatedAt: null }, scenario: null, move: null,
-      lots: l, remainingPaychecks: 0, smallestPaycheckCents: 0, stateModel: () => null, harvest,
+      lots: l, remainingPaychecks: 0, medianPaycheckCents: 0, stateModel: () => null, harvest,
       delta: () => { calls += 1; return { savedCents: $(100), sales: [] }; },
     };
     return kinds(advise(ctx, TODAY).waysToSave).includes('harvest_loss');
@@ -263,11 +263,11 @@ test('estimated_payment and withholding_short are per return, naming the form th
   // one check left, or a shortfall over half the pay left: withholding can't cover it, and no "each of the 1" wording
   for (const today of ['2026-06-13', '2026-05-30']) {
     const late = project(deps, 2026, today).headsUp.find((a) => a.kind === 'withholding_short')!;
-    assert.ok(late.detail.endsWith("The paychecks left can't cover it by withholding: an estimated payment by 2026-06-15 avoids a penalty."), late.detail);
+    assert.ok(late.detail.endsWith("The paychecks left can't cover it by withholding: an estimated payment by 2026-06-15 limits the penalty."), late.detail);
   }
   // withholding already at the safe harbor (a tiny prior-year tax): nothing to pay early
   await send('PUT', '/v1/tax-returns', { year: 2025, jurisdiction: 'federal', totalTaxCents: 0, agiCents: $(20_000) });
-  assert.ok(project(deps, 2026, '2026-06-13').headsUp.find((a) => a.kind === 'withholding_short')!.detail.endsWith('plan to pay it with the return.'));
+  assert.ok(project(deps, 2026, '2026-06-13').headsUp.find((a) => a.kind === 'withholding_short')!.detail.endsWith("The paychecks left can't cover it by withholding: plan to pay it with the return."));
   // not within 30 days of a due date: no estimated payment item
   assert.ok(!kinds(project(deps, 2026, '2026-05-10').headsUp).includes('estimated_payment'));
 });
@@ -330,7 +330,93 @@ test('estimated_payment: owed over $1,000 with withholding under the safe harbor
   assert.equal(p.headsUp.find((a) => a.kind === 'estimated_payment')?.dueDate, '2026-04-15');
   // owed, but withholding already meets the safe harbor (prior tax tiny): no item
   await send('PUT', '/v1/tax-returns', { year: 2025, jurisdiction: 'federal', totalTaxCents: $(100), agiCents: $(20_000) });
-  assert.ok(!kinds(project(deps, 2026, '2026-04-01').headsUp).includes('estimated_payment'));
+  const met = project(deps, 2026, '2026-04-01');
+  assert.ok(!kinds(met.headsUp).includes('estimated_payment'));
+  assert.equal(met.returns[0]!.lines.find((l) => l.key === 'safeHarbor')!.assumption, "The return's total tax, before any refundable credits");
+});
+
+/** advise() on a federal return alone that owes `owed` with nothing withheld and no paychecks left. */
+function bare(year: number, today: string, owed: number, over: Partial<AdviceCtx> = {}, lines: { key: string; cents: number }[] = []) {
+  return advise({
+    db: makeTestDeps().deps.db, year, fed: NEXT, safeHarborCents: owed, claimable: false, filingStatus: 'single', birthYear: null,
+    projection: { year, openYears: [year], asOf: today, complete: true, combinedBalanceCents: -owed, assumptions: [], notes: [], figures: { federalYear: year, fallback: false },
+      returns: [{ jurisdiction: 'federal', supported: true, lines: lines.map((l) => ({ ...l, label: l.key, source: 'x' })), taxCents: owed, withheldCents: 0, balanceCents: -owed }], waysToSave: [], headsUp: [] },
+    inputs: { year, tuitionCents: 0, scholarshipsCents: 0, studentLoanInterestCents: 0, k401Cents: null, updatedAt: null }, scenario: null, move: null,
+    lots: [], remainingPaychecks: 0, medianPaycheckCents: 0, stateModel: () => null, harvest: false, delta: () => null, ...over,
+  }, today);
+}
+const alert = (a: ReturnType<typeof bare>, kind: string) => a.headsUp.find((x) => x.kind === kind)!;
+
+test('an estimated payment avoids the penalty only while no installment date has passed; after one it limits it', () => {
+  const early = bare(2026, '2026-04-01', $(2_000));
+  assert.ok(alert(early, 'withholding_short').detail.endsWith('an estimated payment by 2026-04-15 avoids a penalty.'), alert(early, 'withholding_short').detail);
+  assert.ok(alert(early, 'estimated_payment').detail.endsWith('paying by then avoids a penalty.'));
+  const late = bare(2026, '2026-05-20', $(2_000));
+  assert.ok(alert(late, 'withholding_short').detail.endsWith('an estimated payment by 2026-06-15 limits the penalty.'), alert(late, 'withholding_short').detail);
+  assert.ok(alert(late, 'estimated_payment').detail.endsWith('paying by then limits the penalty.'));
+});
+
+test('estimated payment dates move off weekends and holidays', () => {
+  // 2026-04-15 is a Wednesday
+  assert.equal(alert(bare(2026, '2026-04-01', $(2_000)), 'estimated_payment').dueDate, '2026-04-15');
+  // 2028-01-15 is a Saturday and Monday the 17th is the third Monday of January
+  assert.equal(alert(bare(2027, '2028-01-10', $(2_000)), 'estimated_payment').dueDate, '2028-01-18');
+  // 2028-04-15 is a Saturday and April 16, a Sunday, is observed on Monday the 17th
+  assert.equal(alert(bare(2028, '2028-04-01', $(2_000)), 'estimated_payment').dueDate, '2028-04-18');
+  // 2033-04-15 is a Friday, the holiday observed for Saturday the 16th: Monday the 18th
+  assert.equal(dueDay('2033-04-15'), '2033-04-18');
+  // 2029-04-15 is a Sunday and Monday the 16th the holiday
+  assert.equal(dueDay('2029-04-15'), '2029-04-17');
+  // 2029-01-15 is the third Monday of January
+  assert.equal(dueDay('2029-01-15'), '2029-01-16');
+  // 2027-04-15 is a Thursday: the holiday on Friday the 16th moves nothing
+  assert.equal(dueDay('2027-04-15'), '2027-04-15');
+});
+
+test('the Roth IRA deadline for a tax year is the day its return is due', () => {
+  const pay = [{ key: 'wages', cents: $(50_000) }, { key: 'agi', cents: $(50_000) }];
+  const room = (today: string) => bare(2027, today, 0, {}, pay).waysToSave.find((a) => a.kind === 'roth_room');
+  assert.equal(room('2028-04-18')?.dueDate, '2028-04-18');
+  assert.match(room('2028-04-18')!.detail, /until 2028-04-18\./);
+  assert.equal(room('2028-04-19'), undefined);
+});
+
+test('roth_room: a joint filer in 2027 is phased out between $250,000 and $260,000', () => {
+  const room = bare(2027, TODAY, 0, { filingStatus: 'married_joint' }, [{ key: 'wages', cents: $(255_000) }, { key: 'agi', cents: $(255_000) }]).waysToSave.find((a) => a.kind === 'roth_room')!;
+  assert.match(room.detail, /put \$3,750\.00 into.*phases the limit down to \$3,750\.00/);
+});
+
+test('withholding advice with two checks left goes by the middle of the two', async () => {
+  const { deps, send } = await setup();
+  // one check left at each job, 2,000 and 4,000: wages 36,000 − 16,100 = 19,900 → 1,240 + 12% × 7,500 = 2,140 owed, 1,070 a check, under half of 3,000
+  await job(send, 0, '2026-03-20', 2_000);
+  await job(send, 0, '2026-03-20', 4_000);
+  const p = project(deps, 2026, TODAY);
+  assert.equal(p.returns[0]!.balanceCents, -$(2_140));
+  assert.ok(p.headsUp.find((a) => a.kind === 'withholding_short' && a.title.startsWith('Federal'))!.detail.includes('Withholding about $1070 more from each of the 2 remaining paychecks'));
+});
+
+test('withholding advice goes by the median regular check, and never counts a check from a job already left', async () => {
+  const { deps, send } = await setup();
+  // paid 7 days after each two-week period; the job ends 11-21, the first day of its last period: 19 checks of 4,000 and one of 285.71
+  const j = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'current', startDate: '2025-01-01', endDate: '2026-11-21' });
+  for (const [payDate, periodEnd] of [['2026-01-09', '2026-01-02'], ['2026-01-23', '2026-01-16'], ['2026-02-06', '2026-01-30'], ['2026-02-20', '2026-02-13'], ['2026-03-06', '2026-02-27']]) {
+    await send('POST', '/v1/pay-stubs', { jobId: j.id, payDate, periodEnd, grossCents: $(4_000), federalCents: $(330), stateCents: $(200), netCents: $(3_470), state: 'XA' });
+  }
+  const fix = () => {
+    const p = project(deps, 2026, TODAY);
+    return [-p.returns[0]!.balanceCents, p.headsUp.find((a) => a.kind === 'withholding_short' && a.title.startsWith('Federal'))!.detail] as const;
+  };
+  const [short, detail] = fix();
+  // more than half the 285.71 check, well under half a regular one
+  assert.ok(short / 20 > $(285.71) / 2 && short / 20 < $(2_000), String(short));
+  assert.ok(detail.includes(`Withholding about $${Math.ceil(short / 2_000)} more from each of the 20 remaining paychecks`), detail);
+  // a job left on 03-10 still owes its 03-20 check: not one a W-4 reaches
+  const past = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER TWO', status: 'past', startDate: '2025-01-01', endDate: '2026-03-10' });
+  for (const [payDate, periodEnd] of [['2026-02-20', '2026-02-13'], ['2026-03-06', '2026-02-27']]) {
+    await send('POST', '/v1/pay-stubs', { jobId: past.id, payDate, periodEnd, grossCents: $(1_000), federalCents: $(100), stateCents: $(50), netCents: $(850), state: 'XA' });
+  }
+  assert.match(fix()[1], /from each of the 20 remaining paychecks/);
 });
 
 test('no advice on a clean year', async () => {

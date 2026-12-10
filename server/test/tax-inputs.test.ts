@@ -42,11 +42,14 @@ test('scenario moveTo must be a 2-letter code and moveDate within the year', asy
   assert.deepEqual([cleared.json().moveDate, cleared.json().bonusCents], [null, null]);
 });
 
-test('roth contribution taxYear may be the deposit year or the year before only when dated Jan 1-Apr 15', async () => {
+test('roth contribution taxYear may be the deposit year or the year before only when dated by that year\'s filing deadline', async () => {
   const { get, send } = setup();
   const post = (date: string, taxYear: number) => send('POST', '/v1/tax/roth-contributions', { date, amountCents: 100000, taxYear });
   assert.equal((await post('2026-03-01', 2026)).statusCode, 201);
   assert.equal((await post('2026-04-15', 2025)).statusCode, 201);
+  // 2023-04-15 was a Saturday and the 17th a holiday: the 2022 return was due on the 18th
+  assert.equal((await post('2023-04-18', 2022)).statusCode, 201);
+  assert.equal((await post('2023-04-19', 2022)).json().field, 'taxYear');
   for (const [date, year] of [['2026-04-16', 2025], ['2026-06-01', 2025], ['2026-03-01', 2027], ['2026-03-01', 2024]] as const) {
     const r = await post(date, year);
     assert.deepEqual([r.statusCode, r.json().field], [400, 'taxYear'], `${date} ${year}`);
@@ -107,9 +110,16 @@ test('roth suggestions follow their source: amount and date refresh, a removed s
   db.prepare("DELETE FROM investment_transactions WHERE id = 'd2'").run();
   assert.deepEqual((await list(2025)).map((c) => [c.transactionId, c.date, c.amountCents]), [['d1', '2026-02-11', 700000]]);
   assert.deepEqual(await list(2026), []);
-  // a date moved past Apr 15 can't stay in the prior year
-  db.prepare("UPDATE investment_transactions SET date = '2026-05-01' WHERE id = 'd1'").run();
+  // a date moved past the deadline can't stay in the prior year: 2026-04-15 is a Wednesday, so the 17th is past it
+  db.prepare("UPDATE investment_transactions SET date = '2026-04-17' WHERE id = 'd1'").run();
   assert.deepEqual((await list(2026)).map((c) => c.transactionId), ['d1']);
+  // 2023-04-15 was a Saturday and the 17th the observed holiday: the 17th still counts for 2022
+  ins.run('d9', 'roth', '2023-02-10', 'cash', 'deposit', -100000, 'x');
+  assert.equal((await send('PUT', `/v1/tax/roth-contributions/${(await list(2023))[0]!.id}`, { taxYear: 2022 })).statusCode, 200);
+  db.prepare("UPDATE investment_transactions SET date = '2023-04-17' WHERE id = 'd9'").run();
+  assert.deepEqual((await list(2022)).map((c) => [c.transactionId, c.date]), [['d9', '2023-04-17']]);
+  db.prepare("UPDATE investment_transactions SET date = '2023-04-19' WHERE id = 'd9'").run();
+  assert.deepEqual([await list(2022), (await list(2023)).map((c) => c.transactionId)], [[], ['d9']]);
 });
 
 test('an owner-edited roth suggestion keeps its amount and date on refresh; an untouched one follows its source', async () => {

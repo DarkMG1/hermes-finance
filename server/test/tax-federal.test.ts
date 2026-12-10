@@ -177,6 +177,13 @@ test('safe harbor is 100% of prior tax (110% above $150k AGI) or 90% of this yea
   assert.equal(computeFederal(input({ ...w, priorYearTaxCents: $(4_000), priorYearAgiCents: $(100_000) }), F).safeHarborCents, $(4_000));
   assert.equal(computeFederal(input({ ...w, priorYearTaxCents: $(4_000), priorYearAgiCents: $(160_000) }), F).safeHarborCents, $(4_400));
   assert.equal(computeFederal(input({ ...w, priorYearTaxCents: $(16_000), priorYearAgiCents: $(160_000) }), F).safeHarborCents, $(15_813));
+  // 90% binds with a prior year present: said without the "no prior year" part
+  const binds = line(computeFederal(input({ ...w, priorYearTaxCents: $(16_000), priorYearAgiCents: $(160_000) }), F), 'safeHarbor')!;
+  assert.deepEqual([binds.label, binds.assumption], ['Pay at least this to avoid a penalty', "90% of this year's tax"]);
+  assert.equal(line(computeFederal(input({ ...w, priorYearTaxCents: $(4_000), priorYearAgiCents: $(100_000) }), F), 'safeHarbor')!.label, 'Pay at least this to avoid a penalty');
+  // married filing separately: 110% from 75,000 of prior AGI
+  assert.equal(computeFederal(input({ ...w, filingStatus: 'married_separate', priorYearTaxCents: $(4_000), priorYearAgiCents: $(100_000) }), F).safeHarborCents, $(4_400));
+  assert.equal(computeFederal(input({ ...w, filingStatus: 'married_separate', priorYearTaxCents: $(4_000), priorYearAgiCents: $(75_000) }), F).safeHarborCents, $(4_000));
   const none = computeFederal(input({ ...w }), F);
   assert.equal(none.safeHarborCents, $(15_813));
   assert.match(assumptions(none), /90% of this year/);
@@ -190,6 +197,12 @@ test('safe harbor is 100% of prior tax (110% above $150k AGI) or 90% of this yea
   const small = computeFederal(input({ wagesCents: $(60_000), priorYearTaxCents: $(4_500), priorYearAgiCents: $(100_000) }), F);
   assert.equal(small.safeHarborCents, $(4_020.01));
   assert.deepEqual([small.lines.find((l) => l.key === 'safeHarbor')!.source, assumptions(small).includes('Owing under $1,000 is never penalized')], ['calculated', true]);
+  // that rule counts withholding only, so its line says withheld: wages 59,833.33 → tax 1,240 + 12% × 31,333.33 = 5,000 → 4,000.01
+  const withheld = line(computeFederal(input({ wagesCents: $(59_833.33) }), F), 'safeHarbor')!;
+  assert.deepEqual([withheld.cents, withheld.label, withheld.assumption], [400_001, 'Have at least this withheld to avoid a penalty', 'Owing under $1,000 is never penalized']);
+  // a prior-year tax of the same 4,000.01 can be met by paying too: the line keeps "pay"
+  const tie = line(computeFederal(input({ wagesCents: $(59_833.33), priorYearTaxCents: $(4_000.01), priorYearAgiCents: $(50_000) }), F), 'safeHarbor')!;
+  assert.deepEqual([tie.cents, tie.label], [400_001, 'Pay at least this to avoid a penalty']);
 });
 
 test('labels: tax by formula under the tax table limit; kiddie tax for any claimable filer with investment income; NIIT floor by status', () => {

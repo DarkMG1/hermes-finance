@@ -1,11 +1,21 @@
 import { readFileSync } from 'node:fs';
 import { z } from 'zod';
+import { addDays } from '../days.ts';
 
 // Published tax figures in cents. Add each year once the IRS publishes its Rev. Proc. (usually October); until then federalFigures falls back
 // to the latest year and says so. State figures live in a file on the server (HERMES_STATE_TAX_FILE), since which states says where the owner lives.
 const $ = (dollars: number) => Math.round(dollars * 100);
 type Bracket = [ceilingCents: number | null, rate: number];
 type Pair = [number, number];
+
+/** A tax due date: weekends, the third Monday of January and DC's April 16 holiday (as observed) push it to the next business day. */
+export const dueDay = (d: string): string => {
+  const dow = new Date(`${d}T00:00:00Z`).getUTCDay(), md = d.slice(5), day = Number(d.slice(8));
+  const holiday = (md.startsWith('01') && dow === 1 && day >= 15 && day <= 21) || md === '04-16' || (md === '04-15' && dow === 5) || (md === '04-17' && dow === 1);
+  return dow === 0 || dow === 6 || holiday ? dueDay(addDays(d, 1)) : d;
+};
+/** The day a tax year's return, and its IRA contributions, are due. */
+export const filingDeadline = (taxYear: number) => dueDay(`${taxYear + 1}-04-15`);
 
 export type FederalFigures = {
   standardDeduction: { single: number; marriedJoint: number; headOfHousehold: number };
