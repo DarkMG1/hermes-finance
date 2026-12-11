@@ -204,7 +204,7 @@ test('028 keeps AI usage rows, lets the profile reader record, and allows one pr
   const ins = db.prepare("INSERT INTO ai_usage (at, month, key, feature, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_microdollars) VALUES ('x', '2026-03', 'main', ?, 'm', 1, 1, 0, 0, 7)");
   ins.run('receipt');
   ins.run('chat');
-  assert.equal(migrate(db), 41);
+  assert.equal(migrate(db), 42);
   assert.deepEqual(db.prepare('SELECT id, feature, cost_microdollars AS c FROM ai_usage ORDER BY id').all(), [{ id: 1, feature: 'receipt', c: 7 }, { id: 2, feature: 'chat', c: 7 }]);
   ins.run('profile');
   assert.throws(() => ins.run('other'), /CHECK/);
@@ -424,7 +424,7 @@ test('pay stubs: create, validate the parts against net, patch, delete; the job 
   const made = await send('POST', '/v1/pay-stubs', { ...stub, jobId: job.id }, 'stub');
   assert.equal(made.statusCode, 201);
   const s = made.json();
-  assert.deepEqual(s, { ...stub, id: s.id, jobId: job.id, otherPayCents: 0, ytdGrossCents: null, state: null, kind: 'regular', transactionIds: [], states: [], createdAt: '2026-03-15T12:00:00.000Z' });
+  assert.deepEqual(s, { ...stub, id: s.id, jobId: job.id, otherPayCents: 0, ytdGrossCents: null, reimbursementCents: null, state: null, kind: 'regular', transactionIds: [], states: [], createdAt: '2026-03-15T12:00:00.000Z' });
   const withState = await send('POST', '/v1/pay-stubs', { ...stub, payDate: '2026-02-27', state: 'XA' });
   assert.equal(withState.json().state, 'XA', 'the state its income tax went to');
   assert.equal((await send('PATCH', `/v1/pay-stubs/${withState.json().id}`, { state: 'xa' })).json().field, 'state');

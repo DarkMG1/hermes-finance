@@ -1,0 +1,51 @@
+{
+  "deposits": [
+    {
+      "id": "txn-stub-3",
+      "accountId": "acct-checking",
+      "source": "plaid",
+      "date": "2026-02-27",
+      "bankDate": null,
+      "amountCents": 302500,
+      "payee": "Synthetic Employer",
+      "bankDescription": "SYNTHETIC",
+      "merchantName": null,
+      "pending": false,
+      "categoryId": "cat-pay",
+      "notes": null,
+      "personId": null,
+      "paidByPersonId": null,
+      "repaymentDismissed": false,
+      "splitLines": [],
+      "reconciled": false,
+      "forgiven": false,
+      "hasReceipt": false,
+      "itemized": false,
+      "hasHistory": false,
+      "recurring": null,
+      "iou": null,
+      "payStub": {
+        "id": "stub-3"
+      }
+    }
+  ],
+  "suggestions": [
+    [
+      "txn-stub-3"
+    ]
+  ],
+  "reimbursementSplits": [
+    {
+      "stubId": "stub-3",
+      "payDate": "2026-02-27",
+      "transactionId": "txn-stub-3",
+      "personId": "person-1",
+      "personName": "Synthetic Quill",
+      "payCents": 300000,
+      "reimbursementCents": 2500,
+      "categoryId": "cat-pay",
+      "fromOtherPay": false,
+      "balanceAfterCents": -2300
+    }
+  ]
+}

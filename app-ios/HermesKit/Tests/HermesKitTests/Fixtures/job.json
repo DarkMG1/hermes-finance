@@ -16,6 +16,7 @@
   "state": null,
   "paySchedule": null,
   "payDays": null,
+  "reimburserPersonId": "person-1",
   "createdAt": "seed",
   "updatedAt": "seed",
   "grants": [
@@ -75,6 +76,7 @@
       "otherPayCents": 0,
       "netCents": 300000,
       "ytdGrossCents": 2520000,
+      "reimbursementCents": null,
       "state": "XA",
       "kind": "regular",
       "transactionIds": [
@@ -92,6 +94,31 @@
           "wagesCents": 300000
         }
       ],
+      "createdAt": "seed"
+    },
+    {
+      "id": "stub-3",
+      "jobId": "job-1",
+      "payDate": "2026-02-27",
+      "periodStart": null,
+      "periodEnd": null,
+      "grossCents": 420000,
+      "federalCents": 50000,
+      "stateCents": 15000,
+      "socialSecurityCents": 26040,
+      "medicareCents": 6090,
+      "retirementCents": 21000,
+      "otherDeductionsCents": 1870,
+      "otherPayCents": 2500,
+      "netCents": 302500,
+      "ytdGrossCents": 2520000,
+      "reimbursementCents": 2500,
+      "state": "XA",
+      "kind": "regular",
+      "transactionIds": [
+        "txn-stub-3"
+      ],
+      "states": [],
       "createdAt": "seed"
     }
   ],
@@ -136,5 +163,26 @@
       "updatedAt": "2026-03-15T12:00:00.000Z"
     }
   ],
-  "proposedPaySchedule": "biweekly"
+  "proposedPaySchedule": "biweekly",
+  "reimburser": {
+    "id": "person-1",
+    "name": "Synthetic Quill",
+    "matchText": "SYNTHETIC QUILL",
+    "archived": false,
+    "balanceCents": 200
+  },
+  "reimbursementSplits": [
+    {
+      "stubId": "stub-3",
+      "payDate": "2026-02-27",
+      "transactionId": "txn-stub-3",
+      "personId": "person-1",
+      "personName": "Synthetic Quill",
+      "payCents": 300000,
+      "reimbursementCents": 2500,
+      "categoryId": "cat-pay",
+      "fromOtherPay": false,
+      "balanceAfterCents": -2300
+    }
+  ]
 }

@@ -227,7 +227,10 @@ struct ProfileDraftForm: View {
         switch kind {
         case .taxReturn: DraftField.build(Self.returnFields, texts, TaxReturnBody()) != nil
         case .taxForm: DraftField.build(Self.formFields, texts, TaxFormBody()) != nil
-        case .payStub: DraftField.build(Self.stubReadFields, texts, PayStubBody()).map { $0.balanceProblem == nil } ?? false
+        case .payStub:
+            // a re-read that shows no reimbursement waits for the saved stub's: saving before then would state none
+            (recordId == nil || record != nil || texts["reimbursementCents"]?.isEmpty == false)
+                && DraftField.build(Self.stubReadFields, texts, PayStubBody()).map { $0.balanceProblem == nil } ?? false
         case .w4: jobId != nil && DraftField.build(Self.w4Fields, texts, W4Body()) != nil
         case .stateW4: jobId != nil && DraftField.build(Self.stateW4Fields, texts, StateW4Body()) != nil
         case .offer:
@@ -250,6 +253,8 @@ struct ProfileDraftForm: View {
                 // an update keeps the record's job; nothing is suggested unless the record is gone
                 let found = try await matched()
                 if kind == .payStub, texts["kind"]?.isEmpty == true { texts["kind"] = PayStubBody.reviewKind(read: nil, saved: found.stub?.kind) }
+                // a re-read that shows no reimbursement keeps the saved stub's
+                if texts["reimbursementCents"]?.isEmpty == true { texts["reimbursementCents"] = FieldText.cents(found.stub?.reimbursementCents) }
                 if found.form != nil || found.stub != nil {
                     jobId = found.form?.jobId ?? found.stub?.jobId
                     return
@@ -340,7 +345,7 @@ struct ProfileDraftForm: View {
 
     private func writeStub(_ client: APIClient) async throws -> Bool {
         let match = try await matched().stub
-        guard var body = DraftField.build(Self.stubReadFields, texts, match?.fields ?? PayStubBody()) else { return false }
+        guard var body = DraftField.build(Self.stubReadFields, texts, match?.fields ?? PayStubBody())?.stated(from: match?.fields) else { return false }
         if match == nil || jobPicked { body.jobId = jobId }
         let saved = try await savingDocument(documentId, key: writes.key) { doc, key in
             guard let match else { return try await client.createPayStub(body, documentId: doc, idempotencyKey: key) }
@@ -491,6 +496,7 @@ extension ProfileDraftForm {
         .init(key: "retirementCents", label: "Retirement", kind: .money(\.retirementCents)),
         .init(key: "otherDeductionsCents", label: "Other deductions", kind: .money(\.otherDeductionsCents)),
         .init(key: "otherPayCents", label: "Other pay after tax", kind: .money(\.otherPayCents)),
+        .init(key: "reimbursementCents", label: "Reimbursement (part of other pay)", kind: .money(\.reimbursementCents)),
         .init(key: "netCents", label: "Net pay", kind: .money(\.netCents)),
         .init(key: "ytdGrossCents", label: "Gross year to date", kind: .money(\.ytdGrossCents)),
         .init(key: "states", label: "State tax", kind: .lines(\.stateLines)),

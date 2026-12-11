@@ -209,9 +209,11 @@ test('profile tools match the profile functions and never write', () => {
   const all = call(deps, 'pay_stubs', {}, UNLOCKED);
   assert.deepEqual(all.stubs.map((s: { id: string }) => s.id), ['s3', 's4', 's2', 's1']);
   assert.equal(all.stubs[0].kind, 'regular');
+  assert.equal(all.stubs[0].reimbursementCents, null);
+  assert.equal(call(deps, 'jobs', {}, UNLOCKED)[0].reimburserPersonId, null);
   const about = (name: string) => TOOLS.find((t) => t.name === name)!.description;
-  assert.match(about('jobs'), /A job has paySchedule \(weekly, biweekly, semimonthly or monthly\) and payDays \(days of the month, 31 = the last day\); when none is stored, proposedPaySchedule and proposedPayDays are Hermes's guess from its stubs, not yet confirmed by the owner\. All amounts are integer cents\.$/);
-  assert.match(about('pay_stubs'), /Each stub has a kind: regular, bonus \(a one-off that pays for no days\) or final \(the job's last check; nothing more is projected for that job\)\. All amounts are integer cents\.$/);
+  assert.match(about('jobs'), /A job has paySchedule \(weekly, biweekly, semimonthly or monthly\) and payDays \(days of the month, 31 = the last day\); when none is stored, proposedPaySchedule and proposedPayDays are Hermes's guess from its stubs, not yet confirmed by the owner\. reimburserPersonId: the person \(see people\) who repays this job's expenses through payroll, or null\. All amounts are integer cents\.$/);
+  assert.match(about('pay_stubs'), /Each stub has a kind: regular, bonus \(a one-off that pays for no days\) or final \(the job's last check; nothing more is projected for that job\)\. reimbursementCents: the part of otherPayCents that repaid expenses \(null: not stated\); it is never wages or income, and once its deposit is split it is a payback from the job's reimburser\. All amounts are integer cents\.$/);
   // one stub: the guess is every two weeks; pay days are proposed for calendar schedules only
   db.prepare("INSERT INTO jobs (id, employer, status, created_at, updated_at) VALUES ('j2', 'SYNTHETIC EMPLOYER TWO', 'current', 'x', 'x')").run();
   stub.run('s5', 'j2', '2026-03-13');

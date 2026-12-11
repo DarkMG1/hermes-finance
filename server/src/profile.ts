@@ -1,7 +1,10 @@
-import type { EquityGrant, Job, JobDetail, PayStub, PayStubMatches, Profile, PutProfileBody, StateW4, StubState, TaxForm, TaxReturn, TaxYears, VestEvent, W4 } from '@hermes/shared';
+import type { EquityGrant, Job, JobDetail, PayStub, PayStubMatches, Person, Profile, PutProfileBody, ReimbursementSplit, StateW4, StubState, TaxForm, TaxReturn, TaxYears, VestEvent, W4 } from '@hermes/shared';
 import type { Db } from './db.ts';
+import { ApiError } from './errors.ts';
 import { lookups, rowToTransaction, TXN_COLS, type TxnRow } from './ledger.ts';
+import { listPeople } from './people.ts';
 import { addInterval, memberships } from './recurring.ts';
+import { writeSplit } from './splits.ts';
 import { proposePayDays, proposeSchedule } from './tax/schedule.ts';
 
 const PROFILE = `SELECT state, filing_status AS filingStatus, birth_year AS birthYear, dependents, retirement_pct AS retirementPct,
@@ -9,7 +12,7 @@ const PROFILE = `SELECT state, filing_status AS filingStatus, birth_year AS birt
   updated_at AS updatedAt FROM profile WHERE id = 1`;
 const JOB = `SELECT id, employer, title, status, start_date AS startDate, end_date AS endDate, base_cents AS baseCents, monthly_cents AS monthlyCents, hourly_cents AS hourlyCents, hours_per_week AS hoursPerWeek,
   bonus_target_pct AS bonusTargetPct, signing_bonus_cents AS signingBonusCents, relocation_cents AS relocationCents, note, state,
-  pay_schedule AS paySchedule, pay_days AS payDays, created_at AS createdAt, updated_at AS updatedAt FROM jobs`;
+  pay_schedule AS paySchedule, pay_days AS payDays, reimburser_person_id AS reimburserPersonId, created_at AS createdAt, updated_at AS updatedAt FROM jobs`;
 const jobRows = (rows: unknown[]): Job[] => (rows as (Omit<Job, 'payDays'> & { payDays: string | null })[])
   .map((j) => ({ ...j, payDays: j.payDays ? JSON.parse(j.payDays) as number[] : null }));
 const GRANT = `SELECT id, job_id AS jobId, kind, shares, value_cents AS valueCents, strike_cents AS strikeCents, grant_date AS grantDate,
@@ -19,7 +22,7 @@ const GRANT = `SELECT id, job_id AS jobId, kind, shares, value_cents AS valueCen
 const STUB = `SELECT id, job_id AS jobId, pay_date AS payDate, period_start AS periodStart, period_end AS periodEnd, gross_cents AS grossCents,
   federal_cents AS federalCents, state_cents AS stateCents, social_security_cents AS socialSecurityCents, medicare_cents AS medicareCents,
   retirement_cents AS retirementCents, other_deductions_cents AS otherDeductionsCents, other_pay_cents AS otherPayCents, net_cents AS netCents,
-  ytd_gross_cents AS ytdGrossCents, state, kind, (SELECT json_group_array(t.id ORDER BY t.date, t.id) FROM pay_stub_deposits d JOIN transactions t ON t.id = d.transaction_id
+  ytd_gross_cents AS ytdGrossCents, reimbursement_cents AS reimbursementCents, state, kind, (SELECT json_group_array(t.id ORDER BY t.date, t.id) FROM pay_stub_deposits d JOIN transactions t ON t.id = d.transaction_id
     AND t.removed_at IS NULL WHERE d.stub_id = pay_stubs.id) AS transactionIds, (SELECT json_group_array(json_object('state', l.state, 'withheldCents', l.withheld_cents,
     'wagesCents', l.wages_cents) ORDER BY l.rowid) FROM pay_stub_states l WHERE l.stub_id = pay_stubs.id) AS states, created_at AS createdAt FROM pay_stubs`;
 const stubRows = (rows: unknown[]): PayStub[] => (rows as (Omit<PayStub, 'transactionIds' | 'states'> & { transactionIds: string; states: string })[])
@@ -75,6 +78,58 @@ export function stubMatches(db: Db, stub: PayStub, today: string): PayStubMatche
 export function linkable(db: Db, stub: PayStub, ids: string[]): boolean {
   const amounts = new Map(candidates(db, stub).map((r) => [r.id, r.amount_cents]));
   return new Set(ids).size === ids.length && ids.every((id) => amounts.has(id)) && ids.reduce((n, id) => n + amounts.get(id)!, 0) === stub.netCents;
+}
+
+const NO_SPLIT = {
+  none: 'the stub has no reimbursement', no_job: 'assign the stub to a job first', no_reimburser: 'pick who reimburses you on the job', archived: 'the reimburser is archived: pick another',
+  unlinked: 'link the stub to its deposit first', several: 'the paycheck is in several deposits: split it by hand', pending: 'the deposit is still pending',
+  split: 'the deposit is already split', tagged: 'the deposit is tagged to someone, paid by someone, or forgiven: clear that first',
+  mismatch: "the deposit no longer matches the stub's net pay",
+  too_large: 'the reimbursement is the whole deposit or more: mark the deposit by hand',
+};
+export type NoSplit = keyof typeof NO_SPLIT;
+
+/** The two lines splitting the stub's one deposit would write (pay in the deposit's category, the reimbursement as a payback from the job's
+ *  reimburser), or the first reason there is no such split. A stub that states no reimbursement uses its other pay. Reads only.
+ *  transactionIds: the deposit to try instead of the linked one; people: `listPeople(db, true)` when the caller already has it. */
+export function reimbursementSplit(db: Db, stub: PayStub, transactionIds?: string[], people?: Person[]): ReimbursementSplit | NoSplit {
+  const cents = stub.reimbursementCents ?? stub.otherPayCents;
+  if (!cents) return 'none';
+  if (!stub.jobId) return 'no_job';
+  const person = db.prepare('SELECT p.id, p.name, p.archived FROM jobs j JOIN people p ON p.id = j.reimburser_person_id WHERE j.id = ?')
+    .get(stub.jobId) as { id: string; name: string; archived: number } | undefined;
+  if (!person) return 'no_reimburser';
+  if (person.archived) return 'archived';
+  // every linked row, the removed ones too: a paycheck in two deposits is still one after the bank removes a half
+  const ids = transactionIds ?? db.prepare('SELECT transaction_id FROM pay_stub_deposits WHERE stub_id = ?').pluck().all(stub.id) as string[];
+  if (ids.length > 1) return 'several';
+  // tagged also covers what a hand-made split refuses: a row someone else paid, a forgiveness
+  const t = db.prepare(`SELECT id, amount_cents AS amountCents, pending, category_id AS categoryId,
+      person_id IS NOT NULL OR paid_by_person_id IS NOT NULL OR forgiven AS tagged,
+      EXISTS (SELECT 1 FROM split_lines l WHERE l.transaction_id = transactions.id) AS split
+    FROM transactions WHERE id = ? AND removed_at IS NULL`).get(ids[0] ?? null) as
+    { id: string; amountCents: number; pending: number; categoryId: string | null; tagged: number; split: number } | undefined;
+  if (!t) return 'unlinked';
+  if (t.pending) return 'pending';
+  if (t.split) return 'split';
+  if (t.tagged) return 'tagged';
+  // the bank changed the amount after the link: pay would no longer be net minus the reimbursement
+  if (t.amountCents !== stub.netCents) return 'mismatch';
+  if (cents >= t.amountCents) return 'too_large';
+  return { stubId: stub.id, payDate: stub.payDate, transactionId: t.id, personId: person.id, personName: person.name, payCents: t.amountCents - cents,
+    reimbursementCents: cents, categoryId: t.categoryId, fromOtherPay: stub.reimbursementCents === null,
+    balanceAfterCents: (people ?? listPeople(db, true)).find((p) => p.id === person.id)!.balanceCents - cents };
+}
+
+/** Splits the stub's deposit as `reimbursementSplit` says, through the split write a hand-made split uses; 409 when there is nothing to split
+ *  (so a second call never splits twice: the deposit is already split). stated: only a reimbursement the stub states, never its other pay. */
+export function splitReimbursement(db: Db, stub: PayStub, nowIso: string, stated = false): void {
+  const s = stated && !stub.reimbursementCents ? 'none' : reimbursementSplit(db, stub);
+  if (typeof s === 'string') throw new ApiError(409, 'NO_REIMBURSEMENT_SPLIT', NO_SPLIT[s]);
+  writeSplit(db, s.transactionId, s.payCents + s.reimbursementCents, [
+    { amountCents: s.payCents, categoryId: s.categoryId, personId: null, payee: null },
+    { amountCents: s.reimbursementCents, categoryId: null, personId: s.personId, payee: null },
+  ], 'splitReimbursement', nowIso);
 }
 
 export function taxYears(db: Db): TaxYears {

@@ -255,8 +255,17 @@ extension APIClient {
     public func payStubMatches(id: String) async throws -> PayStubMatches { try decode(try await getData("/v1/pay-stubs/\(id)/matches")) }
 
     /// The deposits replace any linked before and add up to the net exactly; none unlinks. A deposit another stub has is 409 ALREADY_LINKED.
-    public func linkPayStub(id: String, transactionIds: [String], idempotencyKey: String) async throws -> PayStub {
-        try await write("PUT", "/v1/pay-stubs/\(id)/link", body: ["transactionIds": transactionIds], key: idempotencyKey)
+    /// `splitReimbursement` also splits the one deposit into pay and a payback from the job's reimburser (409 NO_REIMBURSEMENT_SPLIT, and
+    /// nothing linked, when it can't); the key goes out only when true, since a server before it refuses an unknown one.
+    public func linkPayStub(id: String, transactionIds: [String], splitReimbursement: Bool = false, idempotencyKey: String) async throws -> PayStub {
+        var body: [String: JSONValue] = ["transactionIds": .array(transactionIds.map(JSONValue.string))]
+        if splitReimbursement { body["splitReimbursement"] = .bool(true) }
+        return try await write("PUT", "/v1/pay-stubs/\(id)/link", body: body, key: idempotencyKey)
+    }
+
+    /// Splits a linked stub's deposit into pay and a payback from the job's reimburser; 409 with the reason when it can't.
+    public func splitReimbursement(stubId: String, idempotencyKey: String) async throws -> PayStub {
+        try decode(try await send("POST", "/v1/pay-stubs/\(stubId)/split-reimbursement", body: nil, idempotencyKey: idempotencyKey, timeout: 30).body)
     }
 
     /// Replaces the job's W-4: what `body` leaves out is null.

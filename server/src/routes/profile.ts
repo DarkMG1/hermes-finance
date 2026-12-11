@@ -7,8 +7,9 @@ import { localDay } from '../days.ts';
 import { documentPage, getDocument, linkDocument, listDocuments, purgeUnlinked, replaceLink, saveDocument, unlinkRecord, withRecordIds } from '../documents.ts';
 import { ApiError } from '../errors.ts';
 import { idempotentWrite } from '../idempotency.ts';
+import { assertPersonTaggable, listPeople } from '../people.ts';
 import { readProfile } from '../profile-reader.ts';
-import { getForm, getGrant, getJob, getProfile, getReturn, getStateW4, getStub, getW4, linkable, listJobs, putProfile, stubMatches, taxYears, unassignedStubs } from '../profile.ts';
+import { getForm, getGrant, getJob, getProfile, getReturn, getStateW4, getStub, getW4, linkable, listJobs, putProfile, reimbursementSplit, splitReimbursement, stubMatches, taxYears, unassignedStubs } from '../profile.ts';
 import { getScenario, getTaxInputs, listRothContributions } from '../tax/inputs.ts';
 import { suggestFinalStub } from '../tax/paychecks.ts';
 import { filingDeadline } from '../tax/figures.ts';
@@ -20,18 +21,18 @@ import { isJpeg } from './receipts.ts';
 /** up to 24 pages; the app shrinks them to fit */
 const READ_MAX_BYTES = 8 * 1024 * 1024;
 
-const JOB_COLS = ['employer', 'title', 'status', 'start_date', 'end_date', 'base_cents', 'monthly_cents', 'hourly_cents', 'hours_per_week', 'bonus_target_pct', 'signing_bonus_cents', 'relocation_cents', 'note', 'state', 'pay_schedule', 'pay_days'];
+const JOB_COLS = ['employer', 'title', 'status', 'start_date', 'end_date', 'base_cents', 'monthly_cents', 'hourly_cents', 'hours_per_week', 'bonus_target_pct', 'signing_bonus_cents', 'relocation_cents', 'note', 'state', 'pay_schedule', 'pay_days', 'reimburser_person_id'];
 const GRANT_COLS = ['kind', 'shares', 'value_cents', 'strike_cents', 'grant_date', 'cliff_months', 'vest_months', 'vest_every_months'];
 const jobValues = (j: CreateJobBody) => [j.employer, j.title ?? null, j.status, j.startDate ?? null, j.endDate ?? null, j.baseCents ?? null,
   j.monthlyCents ?? null, j.hourlyCents ?? null, j.hoursPerWeek ?? null, j.bonusTargetPct ?? null, j.signingBonusCents ?? null, j.relocationCents ?? null, j.note ?? null,
   j.state ?? null, j.paySchedule ?? null,
-  j.payDays ? JSON.stringify(j.payDays.toSorted((a, b) => a - b)) : null];
+  j.payDays ? JSON.stringify(j.payDays.toSorted((a, b) => a - b)) : null, j.reimburserPersonId ?? null];
 const grantValues = (g: GrantBody) => [g.kind, g.shares ?? null, g.valueCents ?? null, g.strikeCents ?? null, g.grantDate, g.cliffMonths ?? 0, g.vestMonths, g.vestEveryMonths];
 const assign = (cols: string[]) => cols.map((c) => `${c} = ?`).join(', ');
 const pick = (o: object, keys: string[]) => Object.fromEntries(keys.map((k) => [k, (o as Record<string, unknown>)[k]]));
 const notFound = (what: string) => new ApiError(404, 'NOT_FOUND', `${what} not found`);
 const STUB_COLS = ['job_id', 'pay_date', 'period_start', 'period_end', 'gross_cents', 'federal_cents', 'state_cents', 'social_security_cents', 'medicare_cents',
-  'retirement_cents', 'other_deductions_cents', 'other_pay_cents', 'net_cents', 'ytd_gross_cents', 'state', 'kind'];
+  'retirement_cents', 'other_deductions_cents', 'other_pay_cents', 'net_cents', 'ytd_gross_cents', 'state', 'kind', 'reimbursement_cents'];
 const FORM_COLS = ['job_id', 'year', 'kind', 'payer', 'amount_cents', 'federal_withheld_cents', 'state', 'state_withheld_cents', 'ss_wages_cents', 'medicare_wages_cents'];
 const RETURN_COLS = ['year', 'jurisdiction', 'filing_status', 'wages_cents', 'total_income_cents', 'agi_cents', 'deduction_kind', 'deduction_cents',
   'taxable_income_cents', 'total_tax_cents', 'credits_cents', 'withholding_cents', 'refund_cents', 'capital_gains_cents', 'capital_loss_carryover_cents',
@@ -39,7 +40,7 @@ const RETURN_COLS = ['year', 'jurisdiction', 'filing_status', 'wages_cents', 'to
 // left-out deduction lines and other pay are 0
 const stubValues = (s: PayStubBody) => [s.jobId ?? null, s.payDate, s.periodStart ?? null, s.periodEnd ?? null, s.grossCents, s.federalCents ?? 0, s.stateCents ?? 0,
   s.socialSecurityCents ?? 0, s.medicareCents ?? 0, s.retirementCents ?? 0, s.otherDeductionsCents ?? 0, s.otherPayCents ?? 0, s.netCents, s.ytdGrossCents ?? null,
-  stubLines(s)[0]?.state ?? s.state ?? null, s.kind ?? 'regular'];
+  stubLines(s)[0]?.state ?? s.state ?? null, s.kind ?? 'regular', s.reimbursementCents ?? null];
 const formValues = (f: TaxFormBody) => [f.jobId ?? null, f.year, f.kind, f.payer, f.amountCents, f.federalWithheldCents ?? null, f.state ?? null,
   f.stateWithheldCents ?? null, f.ssWagesCents ?? null, f.medicareWagesCents ?? null];
 const returnValues = (t: TaxReturnBody) => [t.year, t.jurisdiction, t.filingStatus ?? null, t.wagesCents ?? null, t.totalIncomeCents ?? null, t.agiCents ?? null,
@@ -58,7 +59,15 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
     const j = getJob(db, id, today());
     if (!j) throw notFound('job');
     const suggestFinalStubId = suggestFinalStub(j, today());
-    return { ...j, ...(suggestFinalStubId && { suggestFinalStubId }) };
+    // previews of what Split would write; not in getJob, which the projection and Ask also read
+    const people = j.reimburserPersonId ? listPeople(db, true) : [];
+    const reimburser = people.find((p) => p.id === j.reimburserPersonId);
+    const tried = j.stubs.map((s) => [s.id, reimbursementSplit(db, s, undefined, people)] as const);
+    const reimbursementSplits = tried.map(([, r]) => r).filter((r) => typeof r !== 'string');
+    // a reimbursement Hermes can't split: the paycheck is in several deposits, or the deposit no longer equals the net
+    const reimbursementByHand = tried.filter(([, r]) => r === 'several' || r === 'mismatch').map(([id]) => id);
+    return { ...j, ...(suggestFinalStubId && { suggestFinalStubId }), ...(reimburser && { reimburser }), ...(reimbursementSplits.length && { reimbursementSplits }),
+      ...(reimbursementByHand.length && { reimbursementByHand }) };
   };
   const assertJob = (id: string | null | undefined) => {
     if (id && !db.prepare('SELECT 1 FROM jobs WHERE id = ?').get(id)) throw new ApiError(400, 'INVALID_REQUEST', 'jobId: unknown job', 'jobId');
@@ -159,6 +168,7 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
     const body = parseBody(CreateJobBody, req.body);
     assertDates(body, JOB_DATES);
     const r = idempotentWrite(deps, req, () => {
+      assertPersonTaggable(db, body.reimburserPersonId, 'reimburserPersonId', '');
       const id = randomUUID();
       const now = deps.now().toISOString();
       db.prepare(`INSERT INTO jobs (id, ${JOB_COLS.join(', ')}, created_at, updated_at) VALUES (?, ${JOB_COLS.map(() => '?').join(', ')}, ?, ?)`)
@@ -176,6 +186,8 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
       // a changed schedule sent without pay days drops the stored ones: they were the old schedule's
       const merged = parseBody(CreateJobBody, { ...pick(current, Object.keys(CreateJobBody.shape)), ...(patch.paySchedule !== undefined && patch.paySchedule !== current.paySchedule && { payDays: null }), ...patch });
       assertDates(merged, JOB_DATES);
+      // a reimburser archived since it was set stays; only a new one must be live
+      if (merged.reimburserPersonId !== current.reimburserPersonId) assertPersonTaggable(db, merged.reimburserPersonId, 'reimburserPersonId', '');
       db.prepare(`UPDATE jobs SET ${assign(JOB_COLS)}, updated_at = ? WHERE id = ?`).run(...jobValues(merged), deps.now().toISOString(), current.id);
       replaceLink(db, patch.documentId, 'job', current.id);
       return { status: 200, body: job(current.id) };
@@ -305,7 +317,9 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
       const current = stub(req.params.id);
       // an older app's edit of the single state fields replaces the lines with one
       const legacy = patch.states === undefined && (patch.state !== undefined || patch.stateCents !== undefined);
-      const merged = parseBody(PayStubBody, { ...pick(current, Object.keys(PayStubBody.shape)), ...(legacy && { states: null }), ...patch });
+      // an older app lowering other pay below the reimbursement it has never heard of: the reimbursement is no longer known
+      const stale = patch.reimbursementCents === undefined && patch.otherPayCents !== undefined && patch.otherPayCents < (current.reimbursementCents ?? 0);
+      const merged = parseBody(PayStubBody, { ...pick(current, Object.keys(PayStubBody.shape)), ...(legacy && { states: null }), ...(stale && { reimbursementCents: null }), ...patch });
       assertDates(merged, STUB_DATES);
       assertJob(merged.jobId);
       // a legacy duplicate can still be edited in ways the duplicate test doesn't look at
@@ -326,10 +340,22 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
   app.get('/v1/pay-stubs/unassigned', async () => unassignedStubs(db));
   app.get<{ Params: { id: string } }>('/v1/pay-stubs/:id', async (req) => stub(req.params.id));
   app.delete('/v1/pay-stubs/:id', del('pay_stubs', 'pay stub', 'pay_stub'));
-  app.get<{ Params: { id: string } }>('/v1/pay-stubs/:id/matches', async (req) => stubMatches(db, stub(req.params.id), today()));
+  app.get<{ Params: { id: string } }>('/v1/pay-stubs/:id/matches', async (req) => {
+    const s = stub(req.params.id);
+    const m = stubMatches(db, s, today());
+    // only a reimbursement the stub states is offered on by default; the other-pay fallback is offered in the job's list
+    if (!s.reimbursementCents) return m;
+    const people = listPeople(db, true);
+    const tried = m.suggestions.filter((ids) => ids.length === 1).map((ids) => reimbursementSplit(db, s, ids, people));
+    const reimbursementSplits = tried.filter((x) => typeof x !== 'string');
+    const why = reimbursementSplit(db, s, []);
+    // pending: the only thing in the way is a deposit that has not posted
+    const reimbursementHint = why === 'no_reimburser' ? 'pick' : why === 'archived' ? 'archived' : !reimbursementSplits.length && tried.includes('pending') ? 'pending' : null;
+    return { ...m, ...(reimbursementSplits.length && { reimbursementSplits }), ...(reimbursementHint && { reimbursementHint }) };
+  });
 
   app.put<{ Params: { id: string } }>('/v1/pay-stubs/:id/link', async (req, reply) => {
-    const { transactionIds: ids } = parseBody(LinkPayStubBody, req.body);
+    const { transactionIds: ids, splitReimbursement: split } = parseBody(LinkPayStubBody, req.body);
     const r = idempotentWrite(deps, req, () => {
       const s = stub(req.params.id);
       if (ids.some((id) => db.prepare(`SELECT 1 FROM pay_stub_deposits d JOIN transactions t ON t.id = d.transaction_id AND t.removed_at IS NULL
@@ -342,7 +368,19 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
       db.prepare('DELETE FROM pay_stub_deposits WHERE stub_id = ?').run(s.id);
       const add = db.prepare('INSERT INTO pay_stub_deposits (stub_id, transaction_id) VALUES (?, ?)');
       for (const id of ids) add.run(s.id, id);
+      // a refusal undoes the link too: the app only asks for a split the matches read offered (never the other-pay fallback); an unlink has nothing to split
+      if (split && ids.length) splitReimbursement(db, stub(s.id), deps.now().toISOString(), true);
       return { status: 200, body: stub(s.id) };
+    });
+    return reply.code(r.status).send(r.body);
+  });
+
+  // a past stub: no re-link, whose 3-day window a re-dated deposit would fail
+  app.post<{ Params: { id: string } }>('/v1/pay-stubs/:id/split-reimbursement', async (req, reply) => {
+    const r = idempotentWrite(deps, req, () => {
+      const s = stub(req.params.id);
+      splitReimbursement(db, s, deps.now().toISOString());
+      return { status: 200, body: s };
     });
     return reply.code(r.status).send(r.body);
   });

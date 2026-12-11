@@ -161,13 +161,16 @@ export async function buildFixtures(): Promise<Record<string, string>> {
   db.prepare("INSERT INTO ai_usage (at, month, key, feature, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_microdollars) VALUES (?, '2026-03', 'main', 'chat', 'fixture-model', 1000, 50, 0, 0, 420000)").run(deps.now().toISOString());
   out['ai-usage'] = await get('/v1/ai/usage');
   // the financial profile goes in last so the fixtures above stay as they are
-  db.prepare(`INSERT INTO jobs (id, employer, title, status, start_date, base_cents, bonus_target_pct, created_at, updated_at)
-    VALUES ('job-1', 'SYNTHETIC EMPLOYER', 'Synthetic Engineer', 'current', '2025-06-01', 12000000, 10, 'seed', 'seed')`).run();
+  db.prepare(`INSERT INTO jobs (id, employer, title, status, start_date, base_cents, bonus_target_pct, reimburser_person_id, created_at, updated_at)
+    VALUES ('job-1', 'SYNTHETIC EMPLOYER', 'Synthetic Engineer', 'current', '2025-06-01', 12000000, 10, 'person-1', 'seed', 'seed')`).run();
   db.prepare("INSERT INTO equity_grants VALUES ('grant-1', 'job-1', 'rsu', 400, NULL, NULL, '2025-06-01', 12, 48, 3)").run();
-  const stubRow = db.prepare('INSERT INTO pay_stubs VALUES (?, ?, ?, ?, ?, 420000, 50000, 15000, 26040, 6090, 21000, 1870, ?, ?, 2520000, \'seed\', \'XA\', \'regular\')');
-  stubRow.run('stub-1', 'job-1', '2026-03-13', '2026-02-28', '2026-03-13', 0, 300000);
-  stubRow.run('stub-2', null, '2026-02-27', null, null, 2500, 302500);
-  db.prepare("INSERT INTO pay_stub_deposits VALUES ('stub-1', 'txn-2')").run();
+  const stubRow = db.prepare('INSERT INTO pay_stubs VALUES (?, ?, ?, ?, ?, 420000, 50000, 15000, 26040, 6090, 21000, 1870, ?, ?, 2520000, \'seed\', \'XA\', \'regular\', ?)');
+  stubRow.run('stub-1', 'job-1', '2026-03-13', '2026-02-28', '2026-03-13', 0, 300000, null);
+  stubRow.run('stub-2', null, '2026-02-27', null, null, 2500, 302500, null);
+  // a stub whose 2500 of other pay is a reimbursement, linked to its unsplit deposit: the job lists it to split
+  stubRow.run('stub-3', 'job-1', '2026-02-27', null, null, 2500, 302500, 2500);
+  seedTxn(db, { id: 'txn-stub-3', accountId: 'acct-checking', date: '2026-02-27', amountCents: 302500, source: 'plaid', sourceId: 'ps-stub-3', categoryId: 'cat-pay', payee: 'Synthetic Employer' });
+  db.prepare("INSERT INTO pay_stub_deposits VALUES ('stub-1', 'txn-2'), ('stub-3', 'txn-stub-3')").run();
   db.prepare("INSERT INTO pay_stub_states VALUES ('stub-1', 'XA', 10000, NULL), ('stub-1', 'XB', 5000, 300000)").run();
   db.prepare("INSERT INTO tax_forms VALUES ('form-1', 'job-1', 2025, 'w2', 'SYNTHETIC EMPLOYER', 6500000, 800000, 'XA', 270000, 7000000, 7000000, 'seed')").run();
   db.prepare(`INSERT INTO tax_returns VALUES ('return-1', 2025, 'federal', 'single', 6500000, 6520000, 6520000, 'standard', 1500000, 5020000, 650000, 0,
@@ -184,11 +187,16 @@ export async function buildFixtures(): Promise<Record<string, string>> {
   out['transaction-pay-stub'] = await get('/v1/transactions/txn-2');
   out['pay-stubs-unassigned'] = await get('/v1/pay-stubs/unassigned');
   out['pay-stub-matches'] = await get('/v1/pay-stubs/stub-1/matches');
+  out['pay-stub-matches-reimbursement'] = await get('/v1/pay-stubs/stub-3/matches');
+  // the same read while the job names no reimburser: the hint
+  db.prepare("UPDATE jobs SET reimburser_person_id = NULL WHERE id = 'job-1'").run();
+  out['pay-stub-matches-hint'] = await get('/v1/pay-stubs/stub-3/matches');
+  db.prepare("UPDATE jobs SET reimburser_person_id = 'person-1' WHERE id = 'job-1'").run();
   const page = Buffer.from([0xff, 0xd8, 0xff, 0xe0]).toString('base64');
   for (const [kind, [draft, uncertain]] of Object.entries({
     tax_return: [{ year: 2025, jurisdiction: 'federal', filingStatus: 'single', totalIncomeCents: 6520000, totalTaxCents: 650000, refundCents: 150000 }, ['agiCents']],
     tax_form: [{ year: 2025, kind: 'w2', payer: 'SYNTHETIC EMPLOYER', amountCents: 6500000, federalWithheldCents: 800000, state: 'XA' }, ['state']],
-    pay_stub: [{ employer: 'SYNTHETIC EMPLOYER', payDate: '2026-03-13', grossCents: 420000, federalCents: 50000, netCents: 370000, kind: 'bonus', paySchedule: 'biweekly' }, ['grossCents']],
+    pay_stub: [{ employer: 'SYNTHETIC EMPLOYER', payDate: '2026-03-13', grossCents: 420000, federalCents: 50000, netCents: 370000, kind: 'bonus', paySchedule: 'biweekly', reimbursementCents: 0 }, ['grossCents']],
     state_w4: [{ employer: 'SYNTHETIC EMPLOYER', state: 'XA', filingStatus: 'single', allowances: 1, extraWithholdingCents: 1000 }, ['allowances']],
     w4: [{ employer: 'SYNTHETIC EMPLOYER', signedOn: '2026-01-05', filingStatus: 'single', multipleJobs: true, extraWithholdingCents: 2500, exempt: false }, ['multipleJobs']],
     offer: [{ employer: 'SYNTHETIC EMPLOYER', title: 'Synthetic Engineer', baseCents: 12000000, grants: [{ kind: 'rsu', shares: 400, grantDate: '2026-06-01', cliffMonths: 12, vestMonths: 48, vestEveryMonths: 3 }], paySchedule: 'semimonthly', payDays: [15, 31] }, ['baseCents']],

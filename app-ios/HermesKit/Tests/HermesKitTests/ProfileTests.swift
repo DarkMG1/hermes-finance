@@ -444,7 +444,7 @@ import Testing
 }
 
 /// The job fixture with these keys set (NSNull removes one).
-private func job(_ changes: [String: Any]) throws -> JobDetail {
+func job(_ changes: [String: Any]) throws -> JobDetail {
     var json = try #require(JSONSerialization.jsonObject(with: fixture("job")) as? [String: Any])
     for (key, value) in changes { json[key] = value is NSNull ? nil : value }
     return try JSONDecoder().decode(JobDetail.self, from: JSONSerialization.data(withJSONObject: json))

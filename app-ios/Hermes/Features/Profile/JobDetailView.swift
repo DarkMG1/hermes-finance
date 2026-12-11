@@ -77,6 +77,28 @@ struct JobDetailView: View {
                     }
                     Button("Add state form") { addingStateW4 = true }
                 }
+                if !detail.reimbursementSplits.isEmpty {
+                    Section("Reimbursements to track") { ForEach(detail.reimbursementSplits) { split in
+                        HStack {
+                            VStack(alignment: .leading, spacing: Space.xs) {
+                                Text(DayText.display(split.payDate)).textStyle(.body)
+                                Text("""
+                                Pay \(Money.format(split.payCents)) · \(model.categoryName(split.categoryId))
+                                From \(split.personName) \(Money.format(split.reimbursementCents))\(split.fromOtherPay ? " (other pay on the stub)" : "")
+                                \(split.balanceText)
+                                """).textStyle(.caption, color: Palette.secondaryText)
+                            }
+                            Spacer(minLength: Space.s)
+                            // a refused split reloads once its message is read: the row may no longer be one to split
+                            WriteButton(title: "Split", afterError: { await load() }, action: { key in
+                                _ = try await model.client?.splitReimbursement(stubId: split.stubId, idempotencyKey: key)
+                                await load()
+                                // the person's balance changed
+                                await model.refreshReferenceData()
+                            })
+                        }
+                    } }
+                }
                 if !detail.stubs.isEmpty {
                     Section("Pay stubs") {
                         if let last = detail.stubs.first(where: { $0.id == detail.suggestFinalStubId }) {
@@ -95,7 +117,8 @@ struct JobDetailView: View {
                             Text("A stub is dated after the Final one: check which is final.").textStyle(.subhead, color: Palette.loss)
                         }
                         ForEach(detail.stubs) { stub in
-                            PayStubRow(stub: stub, document: documents[DocumentLink(recordType: .payStub, recordId: stub.id)]) { await load() }
+                            PayStubRow(stub: stub, byHand: detail.reimbursementByHand?.contains(stub.id) == true,
+                                       document: documents[DocumentLink(recordType: .payStub, recordId: stub.id)]) { await load() }
                         }
                     }
                 }
@@ -198,6 +221,7 @@ struct JobDetailView: View {
         if let start = job.startDate { LabeledContent("Start", value: DayText.display(start)) }
         if let end = job.endDate { LabeledContent("End", value: DayText.display(end)) }
         paySchedule(detail)
+        ReimburserRow(detail: detail) { await load() }
         let rates = [("Base pay a year", job.baseCents), ("Monthly salary", job.monthlyCents), ("Hourly rate", job.hourlyCents)]
         ForEach(rates.compactMap { label, cents in cents.map { (label, $0) } }, id: \.0) { label, cents in
             LabeledContent(label) { MoneyText(cents: cents, colored: false) }
@@ -276,6 +300,8 @@ struct PayStubRow: View {
     @Environment(AppModel.self) private var model
     let stub: PayStub
     var fields = ProfileDraftForm.stubFields
+    /// its reimbursement can't be split off for the owner: several deposits, or one that no longer matches the net
+    var byHand = false
     let document: KeptDocument?
     let onChange: () async -> Void
     @State private var linking = false
@@ -284,11 +310,12 @@ struct PayStubRow: View {
         HStack {
             EditRow(title: "Pay stub", fields: fields, original: stub.fields, check: \.balanceProblem,
                     row: ListRow(title: stub.payDate.map(DayText.display) ?? "Pay stub",
-                                 subtitle: [stub.kind == "regular" ? nil : PayStubBody.kinds.first { $0.value == stub.kind }?.label,
+                                 subtitle: [byHand ? "Split the reimbursement by hand" : nil,
+                                            stub.kind == "regular" ? nil : PayStubBody.kinds.first { $0.value == stub.kind }?.label,
                                             stub.netCents.map { "Net \(Money.format($0))" },
                                             stub.fields.stateLines.compactMap(\.state).joined(separator: ", "), stub.transactionIds.isEmpty ? nil : "Linked"]
                                     .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))) { body, key in
-                _ = try await model.client?.patchPayStub(id: stub.id, body: body, from: stub.fields, idempotencyKey: key)
+                _ = try await model.client?.patchPayStub(id: stub.id, body: body.stated(from: stub.fields), from: stub.fields, idempotencyKey: key)
                 await onChange()
             }
             if stub.transactionIds.isEmpty {
@@ -309,6 +336,8 @@ struct PayStubRow: View {
 /// A one-tap write; a retry after an unknown outcome reuses its key.
 private struct WriteButton: View {
     let title: String
+    /// once a failure's alert closes (a reload before then could take the row, and the alert with it)
+    var afterError: () async -> Void = {}
     let action: (String) async throws -> Void
     @State private var writes = WriteGuard()
     @State private var busy = false
@@ -318,7 +347,7 @@ private struct WriteButton: View {
         Button(title) { Task { await write() } }
             .buttonStyle(.borderless)
             .disabled(busy)
-            .alert(error ?? "", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {}
+            .alert(error ?? "", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil; Task { await afterError() } } })) {}
     }
 
     private func write() async {
@@ -332,6 +361,41 @@ private struct WriteButton: View {
         } catch {
             writes.didFail(error)
             self.error = writes.unresolved ? "Couldn't confirm the save. Tap \(title) to retry; it won't be applied twice." : errorMessage(error)
+        }
+    }
+}
+
+/// Who pays back the job's expenses, from IOUs: picking saves at once.
+private struct ReimburserRow: View {
+    @Environment(AppModel.self) private var model
+    let detail: JobDetail
+    let onChange: () async -> Void
+    // its own alert: the screen's reload on coming back from the picker would clear an inline error
+    @State private var error: String?
+
+    var body: some View {
+        NavigationLink {
+            PersonPicker(selection: Binding(get: { detail.reimburserPersonId }, set: { id in Task { await save(id) } }),
+                         noneTitle: "No one", title: "Reimbursed by")
+        } label: {
+            LabeledContent("Reimbursed by", value: detail.reimburser?.name ?? "No one")
+        }
+        .alert(error ?? "", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {}
+        if let note = detail.reimburserNote { Text(note).textStyle(.subhead, color: Palette.secondaryText) }
+    }
+
+    private func save(_ personId: String?) async {
+        guard let client = model.client, personId != detail.reimburserPersonId else { return }
+        var body = detail.job.fields
+        body.reimburserPersonId = personId
+        do {
+            // a fresh key each time: picking again after an unknown outcome sets the same person, which changes nothing
+            _ = try await client.patchJob(id: detail.job.id, body: body, from: detail.job.fields, idempotencyKey: WriteGuard().key)
+            await onChange()
+        } catch {
+            self.error = errorMessage(error)
+            // the save may have gone through: the next pick compares against what the server has
+            await onChange()
         }
     }
 }
@@ -369,6 +433,7 @@ private struct UnlinkButton: View {
 }
 
 /// The deposits a saved pay stub can link: one, or several that add up to its net (a paycheck split across accounts); linking closes it.
+/// A single deposit whose stub has a reimbursement can be split in the same step into pay and a payback from the job's reimburser.
 struct PayStubLinkSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -379,6 +444,7 @@ struct PayStubLinkSheet: View {
     @State private var matches: PayStubMatches?
     @State private var matchesError: String?
     @State private var selected: Set<String> = []
+    @State private var split = true
     @State private var writes = WriteGuard()
     @State private var busy = false
     @State private var error: String?
@@ -419,6 +485,17 @@ struct PayStubLinkSheet: View {
                         .textStyle(.caption, color: total == net ? Palette.secondaryText : Palette.loss)
                 }
             }
+            if let offer = matches?.split(for: selected) {
+                Section {
+                    // after an unconfirmed link the retry must send the same body
+                    Toggle("Split off \(Money.format(offer.reimbursementCents)) from \(offer.personName)", isOn: $split).disabled(busy || writes.unresolved)
+                } footer: {
+                    let pay = offer.categoryId == nil ? "Uncategorized" : "in \(model.categoryName(offer.categoryId))"
+                    Text("Pay \(Money.format(offer.payCents)) stays \(pay). \(offer.balanceText).").textStyle(.caption, color: Palette.secondaryText)
+                }
+            } else if let hint = matches?.reimbursementHintText {
+                Section { Text(hint).textStyle(.subhead, color: Palette.secondaryText) }
+            }
             if let error { Section { InlineError(message: error) } }
         }
         .task { await loadMatches() }
@@ -445,12 +522,18 @@ struct PayStubLinkSheet: View {
         error = nil
         do {
             let ids = matches?.deposits.map(\.id).filter(selected.contains) ?? []
-            _ = try await client.linkPayStub(id: stub.id, transactionIds: ids, idempotencyKey: writes.key)
+            let splitting = split && matches?.split(for: selected) != nil
+            _ = try await client.linkPayStub(id: stub.id, transactionIds: ids, splitReimbursement: splitting, idempotencyKey: writes.key)
             writes.didSucceed()
+            // the person's balance changed
+            if splitting { await model.refreshReferenceData() }
             close()
         } catch {
             writes.didFail(error)
             self.error = writes.unresolved ? "Couldn't confirm the link. Tap Link to retry; it won't be applied twice." : errorMessage(error)
+            // the split was refused: the offer shown is out of date, and without one Link sends none
+            if case .api(status: 409, let body)? = error as? ClientError, body.code == "NO_REIMBURSEMENT_SPLIT",
+               let fresh = try? await client.payStubMatches(id: stub.id) { matches = fresh }
         }
     }
 }
