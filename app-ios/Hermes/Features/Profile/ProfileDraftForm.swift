@@ -37,6 +37,8 @@ struct ProfileDraftForm: View {
     @State private var jobId: String?
     /// the picker was set, from the matched record or by hand; until then an update keeps the record's job
     @State private var jobPicked = false
+    /// the job the schedule field showed for when Save was first tapped (inner nil: hidden): a retry after an unknown outcome sends the same body
+    @State private var scheduleJob: String??
     @State private var writes = WriteGuard()
     @State private var busy = false
     @State private var error: String?
@@ -101,6 +103,9 @@ struct ProfileDraftForm: View {
 
     private var locked: Bool { writes.unresolved || busy }
 
+    /// A stub's schedule only goes to a job that has none; a save sends it only when the field showed for the job it saves to.
+    private var asksSchedule: Bool { jobs.first { $0.id == jobId }.map { $0.fields.paySchedule == nil } ?? false }
+
     private var form: some View {
         Sheet(title: step.map { "\(kind.title) \($0.0) of \($0.1)" } ?? kind.title, canSave: !busy && built, busy: busy, unresolved: writes.unresolved,
               onCancel: { dismiss() },
@@ -126,7 +131,7 @@ struct ProfileDraftForm: View {
                 Section { DraftFields(fields: Self.formFields, texts: $texts, uncertain: uncertain) }.disabled(locked)
             case .payStub:
                 jobSection
-                Section { DraftFields(fields: Self.stubReadFields, texts: $texts, uncertain: uncertain) }.disabled(locked)
+                Section { DraftFields(fields: asksSchedule ? Self.stubReadFields : Self.stubFields, texts: $texts, uncertain: uncertain) }.disabled(locked)
                 if let problem = DraftField.build(Self.stubReadFields, texts, PayStubBody())?.balanceProblem {
                     Section { Text(problem).textStyle(.caption, color: Palette.loss) }
                 }
@@ -277,7 +282,10 @@ struct ProfileDraftForm: View {
     private func save() async {
         guard let client = model.client else { return }
         busy = true
-        defer { busy = false }
+        defer {
+            busy = false
+            if !writes.unresolved { scheduleJob = nil }
+        }
         error = nil
         do {
             guard try await write(client) else { return }
@@ -344,9 +352,14 @@ struct ProfileDraftForm: View {
     }
 
     private func writeStub(_ client: APIClient) async throws -> Bool {
+        // before the awaits: the job list may arrive during them and change the job
+        let shownFor: String? = scheduleJob ?? (asksSchedule ? jobId : nil)
+        scheduleJob = .some(shownFor)
         let match = try await matched().stub
         guard var body = DraftField.build(Self.stubReadFields, texts, match?.fields ?? PayStubBody())?.stated(from: match?.fields) else { return false }
         if match == nil || jobPicked { body.jobId = jobId }
+        // a matched stub may keep another job than the one the field showed for
+        if shownFor == nil || body.jobId != shownFor { body.paySchedule = nil }
         let saved = try await savingDocument(documentId, key: writes.key) { doc, key in
             guard let match else { return try await client.createPayStub(body, documentId: doc, idempotencyKey: key) }
             guard doc != nil || body != match.fields else { return match }
@@ -504,7 +517,7 @@ extension ProfileDraftForm {
 
     /// a read's: the schedule on the stub goes to its job
     static let stubReadFields = stubFields
-        + [.init(key: "paySchedule", label: "Pay schedule (for a job that has none)", kind: .choice(\.paySchedule, PaySchedule.options))]
+        + [.init(key: "paySchedule", label: "Pay schedule (saved to this job)", kind: .choice(\.paySchedule, PaySchedule.options))]
 
     /// a saved stub's job, to give one to a stub saved without
     static func stubJobField(_ jobs: [Job]) -> DraftField<PayStubBody> {
