@@ -424,7 +424,7 @@ struct TransactionDetailSheet: View {
 }
 
 /// A linked paycheck's figures, behind Face ID each time; dropped when the sheet closes or the app goes to the background.
-private struct PayStubSection: View {
+struct PayStubSection: View {
     @Environment(AppModel.self) private var model
     @Environment(AppLock.self) private var lock
     @Environment(\.scenePhase) private var scenePhase
