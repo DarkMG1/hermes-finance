@@ -198,15 +198,24 @@ struct JobDetailView: View {
 
     @ViewBuilder private func paySchedule(_ detail: JobDetail) -> some View {
         if let text = detail.payScheduleText {
-            HStack {
+            if detail.confirmedSchedule == nil, !detail.payDaysUnset {
                 LabeledContent("Pay schedule", value: text)
-                if let body = detail.confirmedSchedule {
-                    WriteButton(title: "Confirm") { key in
-                        _ = try await model.client?.patchJob(id: id, body: body, from: detail.job.fields, idempotencyKey: key)
-                        await load()
+            } else {
+                // the proposal under the title, so the button keeps the trailing edge
+                LabeledContent {
+                    if let body = detail.confirmedSchedule {
+                        WriteButton(title: "Confirm") { key in
+                            _ = try await model.client?.patchJob(id: id, body: body, from: detail.job.fields, idempotencyKey: key)
+                            await load()
+                        }
+                    } else {
+                        Button("Set pay days") { editing = true }.buttonStyle(.borderless)
                     }
-                } else if detail.payDaysUnset {
-                    Button("Set pay days") { editing = true }.buttonStyle(.borderless)
+                } label: {
+                    VStack(alignment: .leading) {
+                        Text("Pay schedule")
+                        Text(text).textStyle(.subhead, color: Palette.secondaryText)
+                    }
                 }
             }
         }
