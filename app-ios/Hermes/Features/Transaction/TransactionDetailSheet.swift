@@ -451,13 +451,15 @@ struct PayStubSection: View {
                 let lines = [("Gross pay", stub.grossCents), ("Federal tax", stub.federalCents.map { -$0 })] + states + [
                              ("Social Security", stub.socialSecurityCents.map { -$0 }), ("Medicare", stub.medicareCents.map { -$0 }),
                              ("Retirement", stub.retirementCents.map { -$0 }), ("Other deductions", stub.otherDeductionsCents.map { -$0 }),
-                             ("Other pay", stub.otherPayCents), ("Net pay", stub.netCents),
+                             ("Other pay", stub.otherPayCents),
                 ]
                 ForEach(lines, id: \.0) { line in
                     LabeledContent(line.0) { MoneyText(cents: line.1 ?? 0, colored: false) }
                 }
-                // pages only: a re-read from here could change the stub or its link behind this sheet (the job's page has both)
-                .keptDocument(document, readOnly: true)
+                // on one row: on the ForEach every row would present the viewer's sheet, and they close each other
+                LabeledContent("Net pay") { MoneyText(cents: stub.netCents ?? 0, colored: false) }
+                    // pages only: a re-read from here could change the stub or its link behind this sheet (the job's page has both)
+                    .keptDocument(document, readOnly: true)
             } else {
                 Button { Task { await show() } } label: {
                     HStack { Text("Show"); Spacer(); if busy { ProgressView() } }
