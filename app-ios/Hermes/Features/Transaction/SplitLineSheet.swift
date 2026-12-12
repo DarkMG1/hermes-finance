@@ -41,7 +41,7 @@ struct SplitLineSheet: View {
                     if !transaction.bankDescription.isEmpty { LabeledContent("Bank description", value: transaction.bankDescription) }
                 }
                 // a paycheck split into pay and a reimbursement opens here from Income
-                if let stub = transaction.payStub { PayStubSection(id: stub.id) }
+                if let stub = transaction.payStub { PayStubSection(id: stub.id, transactionId: transaction.id) }
                 Section {
                     // blank shows the transaction's payee
                     Field(label: "Payee") { TextField(transaction.payee, text: $name) }
