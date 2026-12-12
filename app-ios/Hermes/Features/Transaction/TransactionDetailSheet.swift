@@ -78,7 +78,7 @@ struct TransactionDetailSheet: View {
                 if current.pending { LabeledContent("Status", value: "Pending") }
                 if !current.bankDescription.isEmpty { LabeledContent("Bank description", value: current.bankDescription) }
             }
-            if let stub = current.payStub { PayStubSection(id: stub.id) }
+            if let stub = current.payStub { PayStubSection(id: stub.id, transactionId: current.id) }
             if !forgiven {
                 Section {
                     Toggle("Reconciled", isOn: Binding(get: { reconciled }, set: { on in Task { await setReconciled(on) } }))
@@ -429,13 +429,22 @@ struct PayStubSection: View {
     @Environment(AppLock.self) private var lock
     @Environment(\.scenePhase) private var scenePhase
     let id: String
+    let transactionId: String
     @State private var stub: PayStub?
+    /// the stub no longer has this deposit (unlinked elsewhere since this transaction was loaded)
+    @State private var unlinked = false
+    /// the stub's kept pages, shown and dropped with its figures
+    @State private var document: KeptDocument?
     @State private var busy = false
     @State private var error: String?
     /// a reply that lands after a trip to the background shows nothing: it needs a new Face ID
     @State private var generation = RevealGeneration()
 
     var body: some View {
+        if !unlinked { section }
+    }
+
+    private var section: some View {
         Section("Pay stub") {
             if let stub {
                 let states = stub.fields.stateLines.map { ("\($0.state ?? "State") tax", $0.withheldCents.map { -$0 }) }
@@ -447,6 +456,8 @@ struct PayStubSection: View {
                 ForEach(lines, id: \.0) { line in
                     LabeledContent(line.0) { MoneyText(cents: line.1 ?? 0, colored: false) }
                 }
+                // pages only: a re-read from here could change the stub or its link behind this sheet (the job's page has both)
+                .keptDocument(document, readOnly: true)
             } else {
                 Button { Task { await show() } } label: {
                     HStack { Text("Show"); Spacer(); if busy { ProgressView() } }
@@ -459,22 +470,34 @@ struct PayStubSection: View {
             guard phase == .background else { return }
             generation.invalidate()
             stub = nil
+            document = nil
         }
     }
 
     private func show() async {
+        let started = generation.value
+        guard let client = await loadStub(started) else { return }
+        let kept = try? await client.documents(linkedTo: DocumentLink(recordType: .payStub, recordId: id)).first
+        if generation.isCurrent(started), scenePhase != .background { document = kept }
+    }
+
+    /// Face ID, then the figures: a call of its own, so none are held and Show is free again while the document is looked up.
+    private func loadStub(_ started: Int) async -> APIClient? {
         busy = true
         defer { busy = false }
         error = nil
-        let started = generation.value
         let check = await confirmShowBalances(lock: lock, model: model, reason: "Show pay stub")
-        guard check.shown, let client = model.client else { error = check.error; return }
+        guard check.shown, let client = model.client else { error = check.error; return nil }
         // the client, never the reader: nothing from the stub goes to the disk cache
         do {
             let loaded = try await client.payStub(id: id)
-            if generation.isCurrent(started), scenePhase != .background { stub = loaded }
+            guard generation.isCurrent(started), scenePhase != .background else { return nil }
+            guard loaded.transactionIds.contains(transactionId) else { unlinked = true; return nil }
+            stub = loaded
+            return client
         } catch {
             self.error = errorMessage(error)
+            return nil
         }
     }
 }

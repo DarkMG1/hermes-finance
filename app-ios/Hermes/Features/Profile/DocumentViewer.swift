@@ -6,6 +6,8 @@ struct DocumentViewer: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let document: KeptDocument
+    /// pages only, no Re-read or Delete: for a screen whose own record those would change behind it
+    var readOnly = false
     @State private var pages: [Int: UIImage] = [:]
     @State private var index = 0
     /// a re-read's or delete's error, or the document being gone
@@ -58,14 +60,16 @@ struct DocumentViewer: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() }.disabled(reading || deleting) }
-                ToolbarItemGroup(placement: .bottomBar) {
-                    Button("Re-read") { Task { await readAgain() } }.disabled(reading || deleting || gone)
-                    Spacer()
-                    Button("Delete document", role: .destructive) { confirmingDelete = true }
-                        .disabled(reading || deleting || gone)
-                        .confirmationDialog("Delete document?", isPresented: $confirmingDelete, titleVisibility: .visible) {
-                            Button("Delete", role: .destructive) { Task { await delete() } }
-                        } message: { Text("The pages are deleted. The saved numbers stay.") }
+                if !readOnly {
+                    ToolbarItemGroup(placement: .bottomBar) {
+                        Button("Re-read") { Task { await readAgain() } }.disabled(reading || deleting || gone)
+                        Spacer()
+                        Button("Delete document", role: .destructive) { confirmingDelete = true }
+                            .disabled(reading || deleting || gone)
+                            .confirmationDialog("Delete document?", isPresented: $confirmingDelete, titleVisibility: .visible) {
+                                Button("Delete", role: .destructive) { Task { await delete() } }
+                            } message: { Text("The pages are deleted. The saved numbers stay.") }
+                    }
                 }
             }
         }
@@ -131,9 +135,9 @@ struct DocumentViewer: View {
 
 extension View {
     /// A "View document" row under this one when its record has kept pages; `onChange` runs when the viewer closes (a re-read may have
-    /// updated records, a delete removed the pages), so the screen reloads its records and documents.
-    func keptDocument(_ document: KeptDocument?, onChange: @escaping () async -> Void) -> some View {
-        modifier(KeptDocumentRow(document: document, onChange: onChange))
+    /// updated records, a delete removed the pages), so the screen reloads its records and documents. `readOnly` shows the pages alone.
+    func keptDocument(_ document: KeptDocument?, readOnly: Bool = false, onChange: @escaping () async -> Void = {}) -> some View {
+        modifier(KeptDocumentRow(document: document, readOnly: readOnly, onChange: onChange))
     }
 }
 
@@ -146,12 +150,13 @@ extension [KeptDocument] {
 
 private struct KeptDocumentRow: ViewModifier {
     let document: KeptDocument?
+    let readOnly: Bool
     let onChange: () async -> Void
     /// kept apart from `document`, so a reload behind the open viewer doesn't empty it
     @State private var viewing: KeptDocument?
 
     func body(content: Content) -> some View {
-        content.sheet(item: $viewing, onDismiss: { Task { await onChange() } }, content: DocumentViewer.init)
+        content.sheet(item: $viewing, onDismiss: { Task { await onChange() } }, content: { DocumentViewer(document: $0, readOnly: readOnly) })
         if let document {
             Button("View document") { viewing = document }
         }
