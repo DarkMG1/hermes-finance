@@ -54,19 +54,22 @@ export function commitFiles(sha: string, git: Git): { path: string; content: str
 const names = (list: string[]) =>
   list.map((n) => `${n} ${splitCamel(n).replace(/[-_./]+/g, ' ')}`).join('\n');
 
+export function scanCommit(sha: string, git: Git, terms: string[], allow?: Set<string>): string[] {
+  const files = commitFiles(sha, git);
+  return [
+    ...findPersonalData([...files, { path: 'file name', content: names(files.map((f) => f.path)) }], terms, allow).map(formatFinding),
+    ...findMessagePersonalData(git(['log', '-1', '--format=%B', sha]), terms, allow).map(formatFinding),
+    ...findPersonalData([{ path: 'identity', content: git(['log', '-1', '--format=%an%n%ae%n%cn%n%ce', sha]) }], terms, allow).map(formatFinding),
+  ].map((f) => `${sha.slice(0, 12)} ${f}`);
+}
+
 export function scanPush(remote: string, refs: PushRef[], git: Git, terms: string[], allow: Set<string>, checkRelease: (v: string) => string[]): string[] {
   const out: string[] = [];
   const scan = (path: string, content: string) => findPersonalData([{ path, content }], terms, allow).map(formatFinding);
   for (const r of refs) {
     if (isZero(r.localSha)) continue;
     for (const sha of outgoingCommits(r, remote, git)) {
-      const files = commitFiles(sha, git);
-      const findings = [
-        ...findPersonalData([...files, { path: 'file name', content: names(files.map((f) => f.path)) }], terms, allow).map(formatFinding),
-        ...findMessagePersonalData(git(['log', '-1', '--format=%B', sha]), terms, allow).map(formatFinding),
-        ...scan('identity', git(['log', '-1', '--format=%an%n%ae%n%cn%n%ce', sha])),
-      ];
-      out.push(...findings.map((f) => `${sha.slice(0, 12)} ${f}`));
+      out.push(...scanCommit(sha, git, terms, allow));
     }
     const name = r.remoteRef.replace(/^refs\/(heads|tags)\//, '');
     out.push(...scan('ref name', names([name])));

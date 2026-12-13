@@ -1,0 +1,22 @@
+name: personal-data
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+  issue_comment:
+    types: [created, edited]
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with: { node-version-file: .nvmrc }
+      - name: Scan commits and text
+        env:
+          DENYLIST_TERMS: ${{ secrets.HERMES_DENYLIST_TERMS }}
+        run: |
+          printf '%s\n' "$DENYLIST_TERMS" > "$RUNNER_TEMP/denylist"
+          HERMES_DENYLIST="$RUNNER_TEMP/denylist" node scripts/ci-personal-data.ts
