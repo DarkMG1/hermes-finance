@@ -51,7 +51,7 @@ export function commitFiles(sha: string, git: Git): { path: string; content: str
 }
 
 // Multi-word terms are written with spaces; names use - _ . / or camelCase instead. Each line holds the name and its spaced form.
-const names = (list: string[]) =>
+export const names = (list: string[]) =>
   list.map((n) => `${n} ${splitCamel(n).replace(/[-_./]+/g, ' ')}`).join('\n');
 
 export function scanCommit(sha: string, git: Git, terms: string[], allow?: Set<string>): string[] {
