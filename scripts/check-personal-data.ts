@@ -30,26 +30,38 @@ export const spaced = (s: string) => splitCamel(s).replace(/[-_./\s]+/g, ' ');
 // sp against the term itself: a one-word term (MossBank) inside glued camelCase (mossbankRate) shows only in the split text
 const matches = (text: string, sp: string, term: string, st: string) => hasTerm(text, term) || hasTerm(sp, term) || hasTerm(sp, st);
 
-// UTF-16 text is decoded: by its BOM, or without one when nearly every NUL sits at odd (LE) or even (BE) offsets; any other file
-// with a NUL byte is binary and gives no text.
+// UTF-16 text is decoded: by its BOM, or without one when the NULs sit mostly at odd (LE) or even (BE) offsets and the result
+// reads as text; any other file with a NUL byte gives no text here.
+const CONTROL = '\\x01-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f-\\x9f\\ufffd';
 export function decodeText(buf: Buffer): string {
   if (buf[0] === 0xff && buf[1] === 0xfe) return new TextDecoder('utf-16le').decode(buf);
   if (buf[0] === 0xfe && buf[1] === 0xff) return new TextDecoder('utf-16be').decode(buf);
   if (!buf.includes(0)) return buf.toString('utf8');
   let odd = 0, even = 0;
   for (let i = 0; i < buf.length; i++) if (buf[i] === 0) { if (i % 2) odd++; else even++; }
-  // mostly-ASCII UTF-16: a third of the bytes are NULs, nearly all on one side (U+3000 or an emoji puts a few on the other)
-  const utf16 = !(buf.length % 2) && (odd + even) * 3 >= buf.length && (odd > 10 * even || even > 10 * odd);
-  return utf16 ? new TextDecoder(odd > even ? 'utf-16le' : 'utf-16be').decode(buf) : '';
+  // U+3000 or an emoji puts a few NULs on the other side
+  if (buf.length % 2 || (odd <= 3 * even && even <= 3 * odd)) return '';
+  // 8-bit text with a few stray NULs is not UTF-16; in mostly-ASCII UTF-16 a third of the bytes or more are NULs
+  if ((odd + even) * 3 < buf.length && !new RegExp(`[${CONTROL}]`).test(buf.toString('utf8'))) return '';
+  const text = new TextDecoder(odd > even ? 'utf-16le' : 'utf-16be').decode(buf);
+  return (text.match(new RegExp(`[\\0${CONTROL}]`, 'g'))?.length ?? 0) * 10 <= text.length ? text : '';
 }
 
-export type ScanFile = { path: string; content: string; added?: Set<number>; wrap?: boolean };
+export type ScanFile = { path: string; content: string; added?: Set<number>; joins?: Set<number>; wrap?: boolean };
 
-// A binary file is scanned as its runs of 4 or more printable ASCII characters, one per line and never joined.
-export function fileText(buf: Buffer): Omit<ScanFile, 'path'> {
+// A file with a NUL byte and no BOM is also scanned as its runs of 4 or more printable ASCII characters (8-bit or UTF-16), one
+// per line and never joined. lines: git diffs the file as text (a diff attribute), so NUL-split text that is not UTF-16 is
+// scanned as lines, the way pre-push scans its diff.
+const RUNS = [/[\t\x20-\x7e]{4,}/g, /(?:[\t\x20-\x7e]\0){4,}/g, /(?:\0[\t\x20-\x7e]){4,}/g];
+// NULs dropped and as spaces (NUL-separated fields), so either form keeps its word boundaries
+export const nulForms = (content: string) => [content.replace(/\0/g, ''), content.replace(/\0/g, ' ')];
+export function fileText(buf: Buffer, lines = false): Omit<ScanFile, 'path'>[] {
   const content = decodeText(buf);
-  if (content || !buf.includes(0)) return { content };
-  return { content: (buf.toString('latin1').match(/[\t\x20-\x7e]{4,}/g) ?? []).join('\n'), wrap: false };
+  if (!buf.includes(0) || (buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff)) return [{ content }];
+  if (lines && !content) return nulForms(buf.toString('utf8')).map((c) => ({ content: c }));
+  const bytes = buf.toString('latin1');
+  const runs = RUNS.flatMap((re) => bytes.match(re) ?? []).map((r) => r.replace(/\0/g, ''));
+  return [...(content ? [{ content }] : []), { content: [...new Set(runs)].join('\n'), wrap: false }];
 }
 
 export function parseDenylist(text: string): string[] {
@@ -67,7 +79,8 @@ export function parseAllowlist(text: string): Set<string> {
 // A multi-word term can also wrap over as many lines as it has words: an occurrence that spans a window of 2..w lines from
 // its first line to its last (counted by inclusion-exclusion, for each way a line can match) is reported at the last line.
 // An allowlisted line, or a window of allowlisted lines, is skipped. added: the other lines are unchanged context, reported
-// only as part of a window that holds an added line. wrap = false: the lines are separate values (file names).
+// only as part of a window that holds an added line, or two lines a deletion brought together (joins: the
+// second one). wrap = false: the lines are separate values (identity lines, a binary's runs).
 export function findPersonalData(
   files: ScanFile[],
   terms: string[],
@@ -75,7 +88,18 @@ export function findPersonalData(
 ): Finding[] {
   const out: Finding[] = [];
   const st = terms.map(spaced);
-  for (const { path, content, added, wrap = true } of files) {
+  // A run that a text line of the same file already reported, or the allowlist cleared, for the same term is that occurrence
+  // again: the line's own ASCII runs, whole or read one byte off (a UTF-16 run then loses a character at one end and takes a
+  // byte of the neighbouring character at the other).
+  const hit = new Map<string, Set<string>>();
+  const again = (key: string, text: string, wrap: boolean) => {
+    const runs = hit.get(key) ?? new Set<string>();
+    if (!wrap) return [text, text.slice(1), text.slice(0, -1)].some((x) => runs.has(x));
+    hit.set(key, runs);
+    for (const r of text.match(RUNS[0]!) ?? []) runs.add(r).add(r.slice(1)).add(r.slice(0, -1));
+    return false;
+  };
+  for (const { path, content, added, joins, wrap = true } of files) {
     if (path.startsWith('docs/')) out.push({ path, line: 0, kind: 'docs' });
     if (/\.(csv|pdf|age|db|sqlite\w*)$/i.test(path)) out.push({ path, line: 0, kind: 'file' });
     const lines = content.split('\n');
@@ -84,30 +108,31 @@ export function findPersonalData(
     const low = lines.map((l, i) => `${l} ${sp[i]}`.toLowerCase());
     lines.forEach((text, i) => {
       const line = i + 1;
-      if (allowed[i] || added?.has(line) === false) return;
+      if (added?.has(line) === false) return;
       terms.forEach((term, termIndex) => {
-        if (term && matches(text, sp[i]!, term, st[termIndex]!)) out.push({ path, line, kind: 'term', termIndex });
+        if (term && matches(text, sp[i]!, term, st[termIndex]!) && !again(`${path}\t${termIndex}`, text, wrap) && !allowed[i]) out.push({ path, line, kind: 'term', termIndex });
       });
-      if (text.includes('@') && (text.match(EMAIL) ?? []).some((m) => !ALLOWED_EMAIL.test(m))) {
+      if (text.includes('@') && (text.match(EMAIL) ?? []).some((m) => !ALLOWED_EMAIL.test(m)) && !again(`${path}\temail`, text, wrap) && !allowed[i]) {
         out.push({ path, line, kind: 'email' });
       }
     });
-    // a wrapped line's \r, indent and (after the first line) comment or quote marker are not part of the text
-    const strip = (l: string, j: number) => (j ? l.replace(/^\s*(?:#+|\*+|>+|\||\/\/+)?\s*/, '') : l).trim();
+    // a wrapped line's \r and indent are not part of the text; its comment or quote marker (after the first line) is tried both
+    // ways, since a term's own word can start with one (CHECK #1234)
+    const strips = [(l: string) => l.trim(), (l: string, j: number) => (j ? l.replace(/^\s*(?:#+|\*+|>+|\||\/\/+)?\s*/, '') : l).trim()];
     terms.forEach((term, termIndex) => {
       const t = st[termIndex]!;
       const words = t.toLowerCase().split(' ').filter(Boolean);
       // joined raw text against the term, and joined split text against the term and its spaced form
-      const n = (a: number, b: number) => {
+      const n = (a: number, b: number) => strips.flatMap((strip) => {
         const raw = lines.slice(a, b).map(strip).join(' ');
         const s = sp.slice(a, b).map(strip).join(' ').replace(/ +/g, ' ');
         return [countTerm(raw, term), countTerm(s, term), countTerm(s, t)];
-      };
+      });
       for (let k = 2; wrap && term && k <= t.split(' ').length; k++) {
         for (let i = 0; i + k <= lines.length; i++) {
           // a wrap falls between words, so the first line holds the first word and the last line the last (a cheap skip)
           if (!low[i]!.includes(words[0]!) || !low[i + k - 1]!.includes(words.at(-1)!) || allowed.slice(i, i + k).every(Boolean)) continue;
-          if (added && !lines.slice(i, i + k).some((_, j) => added.has(i + j + 1))) continue;
+          if (added && !lines.slice(i, i + k).some((_, j) => added.has(i + j + 1) || (j && joins?.has(i + j + 1)))) continue;
           const all = n(i, i + k);
           if (!all.some(Boolean)) continue;
           const [a, b, c] = [n(i + 1, i + k), n(i, i + k - 1), n(i + 1, i + k - 1)];
@@ -116,7 +141,8 @@ export function findPersonalData(
       }
     });
   }
-  return out;
+  // a file can come as several entries (NULs dropped and as spaces, text and runs)
+  return [...new Map(out.map((f) => [JSON.stringify(f), f])).values()];
 }
 
 export const findMessagePersonalData = (message: string, terms: string[], allow: Set<string> = new Set(), path = 'commit message'): Finding[] =>
@@ -141,15 +167,19 @@ export function loadLists(): { terms: string[]; allow: Set<string> } {
   return { terms, allow: existsSync(allowlist) ? parseAllowlist(readFileSync(allowlist, 'utf8')) : new Set() };
 }
 
+// git's own verdict, as pre-push reads it from the diff: numstat counts are "-" for a file it diffs as binary
 function stagedFiles(): ScanFile[] {
-  const names = execFileSync('git', ['diff', '--cached', '--name-only', '--diff-filter=ACMRT', '-z'], {
-    encoding: 'utf8',
+  const stat = execFileSync('git', ['diff', '--cached', '--numstat', '--no-renames', '--no-textconv', '--diff-filter=ACMRT', '-z'], {
+    encoding: 'utf8', maxBuffer: 256 * 1024 * 1024,
   })
     .split('\0')
     .filter(Boolean);
   const files: ScanFile[] = [];
-  for (const path of names) {
-    files.push({ path, ...fileText(execFileSync('git', ['show', `:${path}`], { maxBuffer: 256 * 1024 * 1024 })) });
+  for (const entry of stat) {
+    const [add, , ...name] = entry.split('\t');
+    const path = name.join('\t');
+    const buf = execFileSync('git', ['show', `:${path}`], { maxBuffer: 256 * 1024 * 1024 });
+    for (const text of fileText(buf, add !== '-')) files.push({ path, ...text });
   }
   return files;
 }

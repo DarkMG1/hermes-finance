@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { decodeText, findMessagePersonalData, findPersonalData, parseAllowlist, parseDenylist, spaced, splitCamel } from '../check-personal-data.ts';
+import { decodeText, fileText, findMessagePersonalData, findPersonalData, parseAllowlist, parseDenylist, spaced, splitCamel } from '../check-personal-data.ts';
 
 const terms = ['Zorblax Bank', 'Quentin Example', 'cafe'];
 const AT = '@';
@@ -204,4 +204,64 @@ test('BOM-less UTF-16 with a few off-parity NULs (U+3000, an emoji) still decode
   assert.equal(decodeText(Buffer.from([0x41, 0, 0x42])), '');
   assert.equal(decodeText(Buffer.from('ok\0\nZorblax Bank\n')), '');
   assert.equal(decodeText(Buffer.from('ok\0\nZorblax Bank\n\n')), '');
+});
+
+const hits = (buf: Buffer, t = terms) => findPersonalData(fileText(buf).map((e) => ({ path: 'a.txt', ...e })), t).length;
+
+test('V02: BOM-less UTF-16 that is mostly Cyrillic or CJK, or short with an emoji, is decoded', () => {
+  for (const s of ['Оплата через Zorblax Bank сегодня', '支付给银行今天 Zorblax Bank 银行今天支付', 'Zorblax Bank \u{1F600}']) {
+    assert.equal(hits(Buffer.from(s, 'utf16le')), 1, s);
+    assert.equal(hits(Buffer.from(s, 'utf16le').swap16()), 1, s);
+  }
+  assert.equal(decodeText(Buffer.from('Moss Bank \u{1F600}', 'utf16le')), 'Moss Bank \u{1F600}');
+  assert.equal(decodeText(Buffer.from('Moss Bank \u{1F600}', 'utf16le').swap16()), 'Moss Bank \u{1F600}');
+});
+
+test('V03: a binary that decodes as UTF-16 still has its ASCII and UTF-16 runs scanned; real UTF-16 text is reported once', () => {
+  const table = Buffer.alloc(600);
+  for (let i = 0; i < 300; i++) table.writeUInt16LE((i % 200) + 1, i * 2);
+  assert.equal(hits(Buffer.concat([table, Buffer.from('paid Zorblax Bank today!'), table])), 1);
+  assert.equal(hits(Buffer.concat([Buffer.from('prefix '.repeat(6), 'utf16le'), Buffer.from('Zorblax Bank')])), 1);
+  // a UTF-16 string inside a binary, right after 8-bit text
+  assert.equal(hits(Buffer.concat([Buffer.from([0, 0, 1, 2, 0, 0, 0]), Buffer.from('xyz'), Buffer.from('Zorblax Bank', 'utf16le'), Buffer.from([0, 0, 9])])), 1);
+  assert.equal(hits(Buffer.from('paid Zorblax Bank today', 'utf16le')), 1);
+  assert.deepEqual(fileText(Buffer.from('plain')), [{ content: 'plain' }]);
+});
+
+test('V04: a term whose second word starts with a comment marker is found over a wrap', () => {
+  assert.deepEqual(findPersonalData(f('a.md', 'paid CHECK\n#1234 ok'), ['CHECK #1234']), [{ path: 'a.md', line: 2, kind: 'term', termIndex: 0 }]);
+  assert.equal(findPersonalData(f('a.md', 'paid CHECK #1234 ok'), ['CHECK #1234']).length, 1);
+});
+
+test('W2: real UTF-16 text reports a term once; a UTF-16 run one character longer than the text is still found', () => {
+  for (const s of ['paid Zorblax Bank today', `mail x${AT}corp.io now`, 'Оплата через Zorblax Bank сегодня']) {
+    assert.equal(hits(Buffer.from(s, 'utf16le')), 1, s);
+    assert.equal(hits(Buffer.from(s, 'utf16le').swap16()), 1, s);
+  }
+  const text = Buffer.from('this page only says orblax Bank and then goes on for a while longer ', 'utf16le');
+  assert.equal(hits(Buffer.concat([text, Buffer.from([1]), Buffer.from('Zorblax Bank', 'utf16le'), Buffer.from([1])])), 1);
+  // two entries for one path (a NUL file scanned in both forms) report a line once
+  assert.equal(findPersonalData([...f('a.dat', 'Zorblax Bank'), ...f('a.dat', 'Zorblax Bank')], terms).length, 1);
+});
+
+const timed = (run: () => number) => { const t0 = Date.now(); return [run(), Date.now() - t0] as const; };
+
+test('R1: 230k lines that each hold the term are scanned in under 5 s', () => {
+  const content = Array.from({ length: 230_000 }, (_, i) => `row ${i} Zorblax Bank`).join('\n');
+  const [n, ms] = timed(() => findPersonalData(f('a.txt', content), terms).length);
+  assert.equal(n, 230_000);
+  assert.ok(ms < 5000, `${ms} ms`);
+});
+
+test('R2: 65k distinct BOM-less UTF-16 lines that each hold the term are scanned in under 5 s, each reported once', () => {
+  const buf = Buffer.from(Array.from({ length: 65_000 }, (_, i) => `row ${i} Zorblax Bank`).join('\n'), 'utf16le');
+  const [n, ms] = timed(() => hits(buf));
+  assert.equal(n, 65_000);
+  assert.ok(ms < 5000, `${ms} ms`);
+});
+
+test('R3: an allowlisted BOM-less UTF-16 line also clears its own runs', () => {
+  const scan = (allow?: Set<string>) => findPersonalData(fileText(Buffer.from('café Zorblax Bank', 'utf16le')).map((e) => ({ path: 'u.txt', ...e })), terms, allow);
+  assert.deepEqual(scan(new Set(['u.txt\tcafé Zorblax Bank'])), []);
+  assert.equal(scan().length, 1);
 });

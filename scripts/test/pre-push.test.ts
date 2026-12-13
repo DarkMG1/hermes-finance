@@ -430,3 +430,87 @@ test('a binary file is scanned as its printable runs at pre-commit and pre-push;
   assert.deepEqual(scanCommit(head, git, terms), [`${S(head)} b.bin:1: personal data (term #0)`]);
   assert.deepEqual(scanCommit(head, git, terms, new Set(['b.bin\tZorblax Bank'])), []);
 });
+
+test('V05: a term wrapped inside one file name is found; two names are still never joined', (t) => {
+  const { git, commit } = repo(t);
+  const head = commit('Synthetic\nMoss.md', 'clean\n');
+  assert.deepEqual(scanCommit(head, git, ['Synthetic Moss']), [`${S(head)} file name:2: personal data (term #0)`]);
+  assert.deepEqual(scanCommit(head, git, ['Synthetic Moss'], new Set(['file name\tSynthetic', 'file name\tMoss.md'])), []);
+});
+
+test('V06: the diff context is as long as the longest term, so a five-line wrap completed by one added line is found', (t) => {
+  const { git, commit } = repo(t);
+  commit('r.md', 'Alpha\nBeta\nGamma\nDelta\nend\n');
+  const b = commit('r.md', 'Alpha\nBeta\nGamma\nDelta\nEpsilon\nend\n');
+  assert.deepEqual(scanCommit(b, git, ['Alpha Beta Gamma Delta Epsilon']), [`${S(b)} r.md:5: personal data (term #0)`]);
+});
+
+test('V07: a deletion that joins two unchanged lines into a term is found; unchanged wraps elsewhere are not', (t) => {
+  const { git, commit } = repo(t);
+  commit('r.md', 'a\npaid Zorblax\ntemp\nBank today\nmore Zorblax\nBank here\n');
+  const b = commit('r.md', 'a\npaid Zorblax\nBank today\nmore Zorblax\nBank here\n');
+  assert.deepEqual(scanCommit(b, git, terms), [`${S(b)} r.md:3: personal data (term #0)`]);
+});
+
+test('V08: with diff.suppressBlankEmpty set, a blank context line still keeps its place', (t) => {
+  const { git, commit } = repo(t);
+  git(['config', 'diff.suppressBlankEmpty', 'true']);
+  commit('r.md', 'Synthetic\n\nend\n');
+  assert.deepEqual(scanCommit(commit('r.md', 'Synthetic\n\nMoss\nend\n'), git, ['Synthetic Moss']), []);
+});
+
+test('V09: a NUL file with a diff attribute is scanned as lines at pre-commit and pre-push, so one allowlist key clears both', (t) => {
+  const { git, dir, root } = repo(t);
+  writeFileSync(join(dir, '.gitattributes'), '*.dat diff\n');
+  writeFileSync(join(dir, 'f.dat'), 'field\0Zorblax Bank\0paid\nnext\0zorblax\nbank\0end\n');
+  writeFileSync(join(dir, 'b.bin'), 'field\0Zorblax Bank\0paid\n');
+  git(['add', '-A']);
+  const deny = join(root, 'deny.txt');
+  const allowFile = join(root, 'allow.txt');
+  writeFileSync(deny, 'Zorblax Bank\n');
+  const preCommit = () => spawnSync(process.execPath, [join(import.meta.dirname, '../check-personal-data.ts')], {
+    cwd: dir, encoding: 'utf8', env: { ...process.env, HERMES_DENYLIST: deny, HERMES_ALLOWLIST: allowFile },
+  }).stdout;
+  const found = ['b.bin:2: personal data (term #0)', 'f.dat:1: personal data (term #0)', 'f.dat:3: personal data (term #0)'];
+  assert.equal(preCommit(), found.join('\n') + '\n');
+  const allow = ['b.bin\tZorblax Bank', 'f.dat\tfield Zorblax Bank paid', 'f.dat\tnext zorblax', 'f.dat\tbank end'];
+  writeFileSync(allowFile, allow.join('\n') + '\n');
+  assert.equal(preCommit(), 'personal-data check: clean\n');
+  git(['commit', '-q', '-m', 'fields']);
+  const head = git(['rev-parse', 'HEAD']).trim();
+  assert.deepEqual(scanCommit(head, git, terms), found.map((l) => `${S(head)} ${l}`));
+  assert.deepEqual(scanCommit(head, git, terms, new Set(allow)), []);
+});
+
+test('W1: a diff driver marked binary makes pre-commit and pre-push both scan runs, with the same allowlist key', (t) => {
+  const { git, dir, root } = repo(t);
+  git(['config', 'diff.bin.binary', 'true']);
+  writeFileSync(join(dir, '.gitattributes'), '*.dat diff=bin\n');
+  writeFileSync(join(dir, 'f.dat'), 'field\0Zorblax Bank\0paid\n');
+  git(['add', '-A']);
+  const deny = join(root, 'deny.txt');
+  const allowFile = join(root, 'allow.txt');
+  writeFileSync(deny, 'Zorblax Bank\n');
+  const preCommit = () => spawnSync(process.execPath, [join(import.meta.dirname, '../check-personal-data.ts')], {
+    cwd: dir, encoding: 'utf8', env: { ...process.env, HERMES_DENYLIST: deny, HERMES_ALLOWLIST: allowFile },
+  }).stdout;
+  assert.equal(preCommit(), 'f.dat:2: personal data (term #0)\n');
+  writeFileSync(allowFile, 'f.dat\tZorblax Bank\n');
+  assert.equal(preCommit(), 'personal-data check: clean\n');
+  git(['commit', '-q', '-m', 'fields']);
+  const head = git(['rev-parse', 'HEAD']).trim();
+  assert.deepEqual(scanCommit(head, git, terms), [`${S(head)} f.dat:2: personal data (term #0)`]);
+  assert.deepEqual(scanCommit(head, git, terms, new Set(['f.dat\tZorblax Bank'])), []);
+});
+
+test('R4: two file names holding a term are reported separately, by their place in the commit', (t) => {
+  const { git, dir } = repo(t);
+  mkdirSync(join(dir, 'x'));
+  writeFileSync(join(dir, 'x', 'Zorblax Bank.txt'), 'clean\n');
+  writeFileSync(join(dir, 'Zorblax Bank.md'), 'clean\n');
+  git(['add', '-A']);
+  git(['commit', '-q', '-m', 'two names']);
+  const head = git(['rev-parse', 'HEAD']).trim();
+  assert.deepEqual(scanCommit(head, git, terms), [`${S(head)} file name:1: personal data (term #0)`, `${S(head)} file name:2: personal data (term #0)`]);
+  assert.deepEqual(scanCommit(head, git, terms, new Set(['file name\tZorblax Bank.md'])), [`${S(head)} file name:2: personal data (term #0)`]);
+});

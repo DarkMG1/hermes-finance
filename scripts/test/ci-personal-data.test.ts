@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { eventTexts, scanEvent } from '../ci-personal-data.ts';
@@ -129,4 +129,18 @@ test('U19: a binary is scanned as printable runs at pre-push but skipped in CI',
   const head = git(['rev-parse', 'HEAD']).trim();
   assert.deepEqual(scanCommit(head, git, terms), [`${head.slice(0, 12)} b.bin:1: personal data (term #0)`]);
   assert.deepEqual(scanEvent(pr({ head: { ref: 'feat/x', sha: head }, base: { sha: base } }), git, terms), []);
+});
+
+test('V01: CI applies the path rules to binaries', (t) => {
+  const { git, commit } = repo(t);
+  const base = commit('clean\n');
+  const dir = git(['rev-parse', '--show-toplevel']).trim();
+  mkdirSync(join(dir, 'docs'));
+  for (const f of ['hermes.db', 'stmt.pdf', 'docs/p.png']) writeFileSync(join(dir, f), Buffer.from('\x89PNG\0\0xx\0yy'));
+  git(['add', '-A', '-f']);
+  git(['commit', '-q', '-m', 'synthetic binary']);
+  const head = git(['rev-parse', 'HEAD']).trim();
+  const out = scanEvent(pr({ head: { ref: 'feat/x', sha: head }, base: { sha: base } }), git, terms);
+  assert.equal(out.length, 3);
+  assert.ok(out.every((l) => /^\w{12} file#\d: /.test(l)), out.join('\n'));
 });
