@@ -1,5 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { agyUsage, claudeUsage, codexUsage, price, table } from '../review-tokens.ts';
 
 const ev = (o: object) => JSON.stringify(o);
@@ -43,4 +48,46 @@ test('table totals', () => {
   assert.match(lines[0], /seat/);
   assert.match(lines[3], /astra.*\?/);
   assert.match(lines[4], /total \| 11 \| 22 \| 33 \| 4 \| 1\.25/);
+});
+
+test('table has no +? suffix when every seat is priced', () => {
+  const out = table([{ seat: 'a', input: 1, output: 1, cacheRead: 0, cacheWrite: 0, usd: 1 }, { seat: 'b', input: 1, output: 1, cacheRead: 0, cacheWrite: 0, usd: 2 }]);
+  assert.match(out.split('\n').at(-1) ?? '', /\| 3\.00 \|$/);
+});
+
+test('codex input floors at 0', () => {
+  const jsonl = ev({ type: 'turn.completed', usage: { input_tokens: 5, cached_input_tokens: 9, cache_write_input_tokens: 3, output_tokens: 1 } });
+  assert.equal(codexUsage('astra', jsonl).input, 0);
+});
+
+const cli = (setup: (d: string) => void, prices?: string) => {
+  const d = mkdtempSync(join(tmpdir(), 'rt-'));
+  setup(d);
+  const args = [fileURLToPath(new URL('../review-tokens.ts', import.meta.url)), d];
+  if (prices !== undefined) { writeFileSync(join(d, 'prices.json'), prices); args.push(join(d, 'prices.json')); }
+  const r = spawnSync(process.execPath, args, { encoding: 'utf8' });
+  return { ...r, d };
+};
+const opus = (d: string) => writeFileSync(join(d, 'opus.json'), ev({ total_cost_usd: 2, usage: { input_tokens: 7 } }));
+const astra = (d: string) => writeFileSync(join(d, 'astra.jsonl'), ev({ type: 'turn.completed', usage: { input_tokens: 1000000, output_tokens: 0 } }));
+
+test('cli prints the table with prices and exits 0', () => {
+  const r = cli((d) => { opus(d); astra(d); }, JSON.stringify({ _note: 'x', astra: { input: 3, output: 0, cacheRead: 0, cacheWrite: 0 } }));
+  assert.equal(r.status, 0);
+  assert.match(r.stdout, /\| opus \| 7 \| 0 \| 0 \| 0 \| 2\.00 \|/);
+  assert.match(r.stdout, /\| total \| 1000007 .* \| 5\.00 \|/);
+});
+
+test('cli rejects bad prices json and incomplete seat prices', () => {
+  for (const p of ['{bad', JSON.stringify({ astra: { input: 1, output: 1, cacheRead: 1 } }), JSON.stringify({ astra: { input: 1, output: 1, cacheRead: 1, cacheWrite: '1' } })]) {
+    const r = cli(opus, p);
+    assert.equal(r.status, 1);
+    assert.match(r.stdout, /^pipeline: .*prices\.json: unreadable/);
+  }
+});
+
+test('cli fails when a seat has both .json and .jsonl', () => {
+  const r = cli((d) => { astra(d); writeFileSync(join(d, 'astra.json'), '{}'); });
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /^pipeline: .*: astra has both \.json and \.jsonl/);
 });

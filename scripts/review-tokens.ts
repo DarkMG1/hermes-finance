@@ -73,10 +73,29 @@ function main() {
     process.exit(1);
   }
   const pricesFile = process.argv[3] ?? 'docs/agents/prices.json';
-  const prices: Record<string, Rates> = existsSync(pricesFile) ? JSON.parse(readFileSync(pricesFile, 'utf8')) : {};
+  const prices: Record<string, Rates> = {};
+  if (existsSync(pricesFile)) {
+    try {
+      const all = obj(JSON.parse(readFileSync(pricesFile, 'utf8')));
+      for (const seat of SEATS) {
+        if (!(seat in all)) continue;
+        const r = obj(all[seat]);
+        if (![r.input, r.output, r.cacheRead, r.cacheWrite].every((x) => typeof x === 'number' && Number.isFinite(x))) throw new Error('rates');
+        prices[seat] = r as Rates;
+      }
+    } catch {
+      console.log(`pipeline: ${pricesFile}: unreadable`);
+      process.exit(1);
+    }
+  }
   const rows: SeatUsage[] = [];
   for (const seat of SEATS) {
-    const file = ['.json', '.jsonl'].map((x) => join(dir, seat + x)).find(existsSync);
+    const found = ['.json', '.jsonl'].map((x) => join(dir, seat + x)).filter(existsSync);
+    if (found.length > 1) {
+      console.log(`pipeline: ${dir}: ${seat} has both .json and .jsonl`);
+      process.exit(1);
+    }
+    const file = found[0];
     if (!file) continue;
     try {
       const text = readFileSync(file, 'utf8');
