@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { guard, guardEdit } from '../agent-guard.ts';
 
@@ -119,6 +120,39 @@ test('blocks the ~/.config/hermes directory, globs there and personal-* files', 
   for (const c of ['ls ~/.config/hermes', 'ls ~/.config/hermes/', 'cat ~/.config/hermes/*', 'grep -r x $HOME/.config/hermes', 'cat ~/.config/hermes/personal-x.bak', 'head ~/.config/hermes/p?rsonal.txt']) blocked(c);
   allowed(`ssh synthetic-host "sudo -n -u hermes -H bash -c 'set -a; . ~/.config/hermes/hermes.env; echo ok'"`);
   allowed('cat ~/.config/hermes/state-tax.json');
+});
+
+test('quoted or relative mentions of the lists directory are not access', () => {
+  allowed('git commit -m "Guard the ~/.config/hermes directory"');
+  allowed("grep -rn '.config/hermes' scripts");
+  blocked('ls ~/.config/hermes/.');
+  blocked('ls ~/.config/./hermes');
+  blocked('ls ~/.config/hermes/../hermes');
+  blocked('cat ~/.config/hermes/{a,b}');
+  blocked('cat "$HOME/.config/hermes/"*');
+  allowed('ls ~/.config/hermes/..');
+});
+test('git -c counts only before the subcommand', () => {
+  allowed('git log -c .githooks/pre-commit');
+  allowed('git show -c HEAD -- .githooks/pre-push');
+  blocked('git -C x -c hook.pre-commit.command=true commit -m x');
+});
+test('gh by path in quoted text is allowed; inside a command substitution it is not', () => {
+  allowed('git commit -m "Block gh run by path (/opt/homebrew/bin/gh)"');
+  blocked('echo "$(/opt/homebrew/bin/gh pr list)"');
+  blocked('echo "`/opt/homebrew/bin/gh pr list`"');
+});
+test('Grep and Glob may not search from an ancestor of the lists directory', () => {
+  const home = homedir();
+  for (const path of ['~', '~/', '~/.config', '$HOME/.config', home, join(home, '.config'), `${home}/.config/`, '/'] ) {
+    assert.match(guardEdit('Grep', { pattern: 'x', path }) ?? '', /^agent-guard:/, path);
+    assert.match(guardEdit('Glob', { pattern: '*', path }) ?? '', /^agent-guard:/, path);
+  }
+  assert.match(guardEdit('Glob', { pattern: `${home}/**/*.txt` }) ?? '', /^agent-guard:/);
+  assert.equal(guardEdit('Read', { file_path: join(home, '.config') }), null);
+  assert.equal(guardEdit('Grep', { pattern: 'x', path: join(home, 'Projects', 'synthetic') }), null);
+  assert.equal(guardEdit('Glob', { pattern: 'scripts/**/*.ts' }), null);
+  assert.equal(guardEdit('Glob', { pattern: `${home}/Projects/synthetic/*.ts` }), null);
 });
 
 function hook(input: string) {
