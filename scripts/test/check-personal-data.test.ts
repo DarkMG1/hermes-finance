@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { findMessagePersonalData, findPersonalData, parseAllowlist, parseDenylist } from '../check-personal-data.ts';
+import { findMessagePersonalData, findPersonalData, parseAllowlist, parseDenylist, splitCamel } from '../check-personal-data.ts';
 
 const terms = ['Zorblax Bank', 'Quentin Example', 'cafe'];
 const AT = '@';
@@ -93,4 +93,14 @@ test('CRLF line matches its allow entry', () => {
 test('trailing space must match exactly', () => {
   const allow = parseAllowlist('a.ts\tsee Zorblax Bank\n');
   assert.equal(findPersonalData(f('a.ts', 'see Zorblax Bank '), terms, allow).length, 1);
+});
+
+test('terms inside camelCase identifiers match once; plain substrings still do not', () => {
+  assert.deepEqual(findPersonalData(f('a.ts', 'const zorblaxRate = 1;'), ['Zorblax']), [{ path: 'a.ts', line: 1, kind: 'term', termIndex: 0 }]);
+  assert.deepEqual(findPersonalData(f('a.ts', 'const quentinExample = Quentin Example;'), terms), [{ path: 'a.ts', line: 1, kind: 'term', termIndex: 1 }]);
+  assert.deepEqual(findPersonalData(f('a.ts', 'the cafeteria'), terms), []);
+});
+
+test('splitCamel splits lower-to-upper and capital runs before a capitalized word', () => {
+  assert.equal(splitCamel('fixZORBLAXBank2x'), 'fix ZORBLAX Bank2x');
 });

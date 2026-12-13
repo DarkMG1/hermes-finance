@@ -221,3 +221,17 @@ test('camelCase names match multi-word terms', (t) => {
     `${S(head)} file name:1: personal data (term #1)`, 'ref name:1: personal data (term #0)',
   ]);
 });
+
+test('an annotated tag pushed outside refs/tags is still scanned, without the release check', (t) => {
+  const { git, commit } = repo(t);
+  commit('a.txt', 'clean\n');
+  git(['tag', '-a', 'v2.0.0', '-m', 'for Quentin Example']);
+  const ref: PushRef = { localRef: 'refs/tags/v2.0.0', localSha: git(['rev-parse', 'v2.0.0']).trim(), remoteRef: 'refs/custom/v2.0.0', remoteSha: ZERO };
+  assert.deepEqual(scanPush('origin', [ref], git, terms, new Set(), () => ['release ran']), ['tag message:1: personal data (term #1)']);
+});
+
+test('a capital run before a capitalized word is split', (t) => {
+  const { git, commit } = repo(t);
+  const head = commit('clean.txt', 'clean\n');
+  assert.deepEqual(scanPush('origin', [branchRef('ZORBLAXBank', head)], git, terms, new Set(), noRelease), ['ref name:1: personal data (term #0)']);
+});

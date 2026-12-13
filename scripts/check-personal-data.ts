@@ -18,6 +18,9 @@ function hasTerm(line: string, term: string): boolean {
   return false;
 }
 
+// Terms are written as words; code and names join them in camelCase (zorblaxRate, ZORBLAXBank).
+export const splitCamel = (s: string) => s.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z])([A-Z][a-z])/g, '$1 $2');
+
 export function parseDenylist(text: string): string[] {
   return text
     .split('\n')
@@ -41,9 +44,10 @@ export function findPersonalData(
     if (/\.(csv|pdf|age|db|sqlite\w*)$/i.test(path)) out.push({ path, line: 0, kind: 'file' });
     content.split('\n').forEach((text, i) => {
       const line = i + 1;
+      const split = splitCamel(text);
       if (allow.has(`${path}\t${text.replace(/\r$/, '')}`)) return;
       terms.forEach((term, termIndex) => {
-        if (term && hasTerm(text, term)) out.push({ path, line, kind: 'term', termIndex });
+        if (term && (hasTerm(text, term) || (split !== text && hasTerm(split, term)))) out.push({ path, line, kind: 'term', termIndex });
       });
       if (text.includes('@') && (text.match(EMAIL) ?? []).some((m) => !ALLOWED_EMAIL.test(m))) {
         out.push({ path, line, kind: 'email' });

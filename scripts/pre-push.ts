@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { findMessagePersonalData, findPersonalData, formatFinding, loadLists } from './check-personal-data.ts';
+import { findMessagePersonalData, findPersonalData, formatFinding, loadLists, splitCamel } from './check-personal-data.ts';
 import { ghEvidence, runCli } from './pipeline-check.ts';
 
 export type PushRef = { localRef: string; localSha: string; remoteRef: string; remoteSha: string };
@@ -52,7 +52,7 @@ export function commitFiles(sha: string, git: Git): { path: string; content: str
 
 // Multi-word terms are written with spaces; names use - _ . / or camelCase instead. Each line holds the name and its spaced form.
 const names = (list: string[]) =>
-  list.map((n) => `${n} ${n.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[-_./]+/g, ' ')}`).join('\n');
+  list.map((n) => `${n} ${splitCamel(n).replace(/[-_./]+/g, ' ')}`).join('\n');
 
 export function scanPush(remote: string, refs: PushRef[], git: Git, terms: string[], allow: Set<string>, checkRelease: (v: string) => string[]): string[] {
   const out: string[] = [];
@@ -70,7 +70,6 @@ export function scanPush(remote: string, refs: PushRef[], git: Git, terms: strin
     }
     const name = r.remoteRef.replace(/^refs\/(heads|tags)\//, '');
     out.push(...scan('ref name', names([name])));
-    if (!r.remoteRef.startsWith('refs/tags/')) continue;
     // The tag object's own name can differ from the pushed ref name, and a tag can point at another tag.
     for (let obj = r.localSha; git(['cat-file', '-t', obj]).trim() === 'tag';) {
       const tag = git(['cat-file', 'tag', obj]);
@@ -80,7 +79,7 @@ export function scanPush(remote: string, refs: PushRef[], git: Git, terms: strin
       out.push(...scan('tag message', stripSignature(at < 0 ? '' : tag.slice(at + 2))));
       obj = header.find((l) => l.startsWith('object '))!.slice(7);
     }
-    const v = name.match(/^v(\d+\.\d+\.\d+)$/);
+    const v = r.remoteRef.match(/^refs\/tags\/v(\d+\.\d+\.\d+)$/);
     if (v) out.push(...checkRelease(v[1]!));
   }
   return out;
