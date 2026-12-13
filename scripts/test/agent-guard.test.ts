@@ -9,7 +9,30 @@ const g = (c: string, ghPath: string | null = W) => guard(c, ghPath, W);
 const blocked = (c: string, ghPath?: string | null) => assert.match(g(c, ghPath) ?? 'allowed', /^agent-guard:/, c);
 const allowed = (c: string) => assert.equal(g(c), null, c);
 
-test('blocks --no-verify', () => blocked('git commit --no-verify -m x'));
+test('blocks --no-verify', () => { blocked('git commit --no-verify -m x'); blocked('git push --no-veri'); blocked('git commit --no-verif -m x'); });
+test('flags inside quoted text do not block; real flags still do', () => {
+  allowed('git commit -m "fix -n case"');
+  allowed("git commit -m 'docs: --no-verify is blocked'");
+  allowed('git commit -m "config hook docs"');
+  blocked('git commit -n -m "x"');
+  blocked('git commit -m "x" -n');
+  blocked('git commit "--no-verify" -m x');
+  blocked("git commit -'n' -m x");
+});
+test('blocks PATH overrides that run gh', () => {
+  blocked('PATH=/opt/homebrew/bin:$PATH gh pr create');
+  blocked('env PATH=/usr/bin gh pr list');
+  blocked('export PATH=/x; gh pr view');
+  allowed('PATH=/x:$PATH npm test');
+});
+test('blocks gh alias set and import', () => { blocked("gh alias set pc 'pr create'"); blocked('gh alias import a.yml'); allowed('gh alias list'); });
+test('a path to a gh directory is not gh by path', () => {
+  allowed('ls ~/.config/gh');
+  allowed('cat ~/.config/gh/hosts.yml | head -1');
+  blocked('exec /opt/homebrew/bin/gh pr list');
+  blocked('x && ./gh pr list');
+  blocked('env FOO=1 /usr/local/bin/gh pr list');
+});
 test('blocks git commit -anm', () => { blocked('git commit -anm "x"'); blocked('cd a && git -C b commit -n -m x'); });
 test('allows git log -n 5', () => { allowed('git log -n 5'); allowed('git commit --amend -m "x"'); allowed('git commit -am x'); });
 test('blocks -c core.hooksPath=', () => { blocked('git -c core.hooksPath=/dev/null commit -m x'); blocked('git config hooks.x 1'); blocked('git config --unset core.HOOKSPATH'); });
@@ -51,6 +74,17 @@ test('guardEdit blocks owner stamps in pipeline ledgers and any edit of the list
   assert.equal(guardEdit('Write', { file_path: '/r/docs/a.md', content: stamp }), null);
 });
 
+test('guardEdit blocks Read, Grep and Glob of the list files', () => {
+  for (const [tool, input] of [
+    ['Read', { file_path: '/u/.config/hermes/personal-denylist.txt' }],
+    ['Grep', { pattern: 'x', path: '/u/.config/hermes/personal-allowlist.txt' }],
+    ['Grep', { pattern: 'x', glob: 'personal-denylist.txt' }],
+    ['Glob', { pattern: '**/personal-denylist.txt' }],
+  ] as const) assert.match(guardEdit(tool, input) ?? '', /^agent-guard:/, tool);
+  assert.equal(guardEdit('Read', { file_path: '/r/scripts/check-personal-data.ts' }), null);
+  assert.equal(guardEdit('Grep', { pattern: 'personal-denylist', path: 'scripts' }), null);
+});
+
 function hook(input: string) {
   return spawnSync(process.execPath, [join(import.meta.dirname, '..', 'agent-guard.ts')], { input, encoding: 'utf8' });
 }
@@ -62,6 +96,8 @@ test('hook exits 2 with the reason on a block, 0 otherwise, and fails closed on 
   assert.equal(hook(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git status' } })).status, 0);
   assert.equal(hook(JSON.stringify({ tool_name: 'Write', tool_input: { file_path: 'x/personal-denylist.txt', content: '' } })).status, 2);
   assert.equal(hook(JSON.stringify({ tool_name: 'Read', tool_input: { file_path: 'x' } })).status, 0);
+  assert.equal(hook(JSON.stringify({ tool_name: 'Read', tool_input: { file_path: 'x/personal-denylist.txt' } })).status, 2);
+  assert.equal(hook(JSON.stringify({ tool_name: 'TodoWrite', tool_input: {} })).status, 0);
   const bad = hook('not json');
   assert.equal(bad.status, 2);
   assert.match(bad.stderr, /agent-guard: unreadable hook input/);
