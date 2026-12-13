@@ -10,9 +10,9 @@ const FOLDER = /(?:~|\$\{?HOME\}?|(?:^|[\s=:(])\/[^\s'";&|)]*?)\/\.config\/+herm
 const CMD = String.raw`(?:^|[;&|(])\s*(?:(?:if|then|do|else|elif|while|until|\{|!)\s+|(?:env|exec|command|nohup|time|sudo|xargs|timeout|nice)\s+(?:-u\s+\S+\s+|-\S+\s+)*(?:\d+\s+)?|\w+=\S*\s+)*`;
 // git and its own options before the subcommand
 const GIT = String.raw`(?:\S*\/)?git(?:\s+(?:-C\s+\S+|-c\s*\S+|--config-env[=\s]+\S+|--[\w-]+(?:=\S*)?))*?`;
-// git config [scope/display/file flags] [--get|get] core.hooksPath, with nothing after but a redirect or the end of a $(…)
-const OPT = String.raw`(?:(?:-f|--file|--blob|--type)\s+\S+|--?[\w-]+(?:=\S+)?)`;
-const HOOKS_READ = new RegExp(String.raw`^(?:\s+(?!--(?:unset|replace|add|remove|rename|edit))${OPT})*\s+(?:(?:--get(?:-all|-regexp)?|get)(?:\s+${OPT})*\s+)?core\.hookspath(?=\s*(?:$|\)|\d?>))`, 'i');
+// git config [scope/display/file flags] [--get|get] core.hooksPath (or a --get-regexp pattern for it), with nothing after but a redirect or the end of a $(…)
+const OPT = String.raw`(?:(?:-f|--file|--blob|--type|--default|--url|--value)\s+\S+|--?[\w-]+(?:=\S+)?)`;
+const HOOKS_READ = new RegExp(String.raw`^(?:\s+(?!--(?:unset|replace|add|remove|rename|edit))${OPT})*\s+(?:--get-regexp(?:\s+${OPT})*\s+\S*core\.?hookspath\S*|(?:(?:--get(?:-all|-regexp)?|get)(?:\s+${OPT})*\s+)?core\.hookspath)(?=\s*(?:$|\)|\d?>))`, 'i');
 
 export function guard(raw: string, ghPath: () => string | null, wrapper: string): string | null {
   const text = raw.replace(/\\\r?\n/g, ' ');
@@ -28,8 +28,8 @@ export function guard(raw: string, ghPath: () => string | null, wrapper: string)
     return !!c && /core\.hookspath/i.test(c[1]!) && !HOOKS_READ.test(c[1]!);
   });
   if (hooks || run(String.raw`(?:export\s+)?GIT_CONFIG_\w*=`)) return 'agent-guard: changing git hook settings is not allowed';
-  // (3) owner-ok.ts as a command word or a runtime's script; at the start of sh -c '…' or after ; & | in it too
-  if (run(String.raw`(?:(?:\S*\/)?(?:node|tsx|bun|deno|npx\s+tsx)\b[^;&|\n]*?\s)?\S*owner-ok\.ts\b`) || /\b(?:ba|z|da)?sh\s+-c\s+['"]\s*(?:[^'"]*?[;&|]\s*)?(?:(?:\S*\/)?(?:node|tsx|bun|deno|npx\s+tsx)\s+(?:[^'";&|]|[<>]&)*?)?\S*owner-ok\.ts/.test(text)) return 'agent-guard: owner-ok stamps are the owner\'s alone';
+  // (3) owner-ok.ts as a command word or a runtime's script; at the start of sh -c '…' or after ; & | in it too (a quoted -m/--message without $ or ` is blanked first)
+  if (run(String.raw`(?:(?:\S*\/)?(?:node|tsx|bun|deno|npx\s+tsx)\b[^;&|\n]*?\s)?\S*owner-ok\.ts\b`) || /\b(?:ba|z|da)?sh\s+-c\s+['"]\s*(?:[^'"]*?[;&|]\s*)?(?:(?:\S*\/)?(?:node|tsx|bun|deno|npx\s+tsx)\s+(?:[^'";&|]|[<>]&)*?)?\S*owner-ok\.ts/.test(text.replace(/(\s-[A-Za-z]*m\s*|--message[=\s]+)('[^']*'|"(?:[^"\\$`]|\\.)*")/g, "$1''"))) return 'agent-guard: owner-ok stamps are the owner\'s alone';
   // (4) the list names anywhere; their folder by path; a list override at a command word
   if (NAMES.test(text) || FOLDER.test(bare) || run(String.raw`(?:export\s+)?HERMES_(?:DENY|ALLOW)LIST=`)) return 'agent-guard: the personal-data lists are the owner\'s alone';
   // (5) gh by path, or a gh run that does not resolve to the wrapper, or with PATH changed

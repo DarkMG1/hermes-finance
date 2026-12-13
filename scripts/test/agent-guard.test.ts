@@ -126,3 +126,27 @@ test('V17 rule (3): owner-ok.ts as a runtime arg after && || ; | inside sh -c is
     'sh -c "node -e 1 & node scripts/owner-ok.ts l device x"', 'sh -c "node -e 1 |& node scripts/owner-ok.ts l device x"', "sh -c 'node 2>&1 scripts/owner-ok.ts l device x'", "bash -c 'tsx >&2 scripts/owner-ok.ts l'"]) blocked(c);
   for (const c of ['bash -c "node --test scripts/test/x.test.ts && cat scripts/owner-ok.ts"', 'sh -c "node -e 1 && git add scripts/owner-ok.ts"']) allowed(c);
 });
+
+test('W14: git config reads past --default/--url/--value with a value, and --get-regexp, pass; a write past --default is blocked', () => {
+  for (const c of ['git config get --default .githooks core.hooksPath', 'git config --get --default x core.hooksPath', 'git config --default x --get core.hooksPath',
+    'git config get --url https://x core.hooksPath', 'git config get --value x core.hooksPath', "git config --get-regexp '^core.hooksPath$'"]) allowed(c);
+  blocked('git config --default x core.hooksPath /dev/null');
+});
+
+test('W15: a quoted -m may mention sh -c with owner-ok.ts after && or ;', () => {
+  for (const c of ['git commit -m \'Cover bash -c "true && ./scripts/owner-ok.ts"\'', 'git commit -m \'guard: sh -c "x; node scripts/owner-ok.ts" is blocked\'']) allowed(c);
+  for (const c of ['bash -c "true && ./scripts/owner-ok.ts"', 'sh -c "x; node scripts/owner-ok.ts"']) blocked(c);
+});
+
+test('R2: sh -c running owner-ok.ts is blocked wherever it runs; only a quoted -m/--message may mention it', () => {
+  const inner = "bash -c 'node scripts/owner-ok.ts l device x'";
+  for (const c of [`echo "$(${inner})"`, `echo \`${inner}\``, `eval "${inner}"`, `watch ${inner}`, `flock /tmp/l ${inner}`, `find . -exec ${inner} \;`, `parallel ${inner} ::: 1`]) blocked(c);
+  for (const c of ['git commit -m \'Cover bash -c "true && ./scripts/owner-ok.ts"\'', 'git commit --message="guard: sh -c \'x; node scripts/owner-ok.ts\' is blocked"', 'git commit -am \'sh -c "x; node scripts/owner-ok.ts"\'']) allowed(c);
+  for (const c of ['sh -c "node -e 1 & node scripts/owner-ok.ts l device x"', 'sh -c "node -e 1 |& node scripts/owner-ok.ts l device x"', "bash -c 'tsx >&2 scripts/owner-ok.ts l'"]) blocked(c);
+});
+
+test('R5: a -m/--message holding $(…) or backticks runs locally, so sh -c owner-ok.ts in it is blocked', () => {
+  const sub = "sh -c 'node scripts/owner-ok.ts'";
+  for (const c of [`git commit -m "$(${sub})"`, `git commit -am "$(${sub})"`, `git commit --message="$(${sub})"`, `git commit -m "\`${sub}\`"`, `make -m "$(${sub})"`]) blocked(c);
+  for (const c of ['git commit -m \'Cover bash -c "true && ./scripts/owner-ok.ts"\'', 'git commit -m \'guard: sh -c "x; node scripts/owner-ok.ts" is blocked\'']) allowed(c);
+});

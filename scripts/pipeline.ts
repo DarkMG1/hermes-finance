@@ -96,8 +96,8 @@ export function checkLedger(l: Ledger, ev: Evidence, through?: string, releasePr
     if (id === 'review') checkReview(l, s, p, ev);
     if (s.mark !== 'x') continue;
     if (bound && id === 'fixes' && !HEAD.test(s.text)) p('fixes needs head=<sha>');
-    const open = [...s.text.matchAll(/\bopen\s*=\s*(\d+)\b/g)];
-    if (id === 'fixes' && !(open.length && open.every((m) => Number(m[1]) === 0)) && !ok('fixes')) p('fixes needs open=0 or owner-ok fixes');
+    const open = [...s.text.matchAll(/\bopen\s*=\s*(\S*?)[,.;)]*(?=\s|$)/gi)];
+    if (id === 'fixes' && !(open.length && open.every((m) => /^0+$/.test(m[1]!))) && !ok('fixes')) p('fixes needs open=0 or owner-ok fixes');
     if (id === 'ci') {
       if (l.pr === null) p('ci needs pr');
       else if (!ev.prChecksGreen(l.pr)) p('ci checks not green');
@@ -117,8 +117,9 @@ function checkReview(l: Ledger, s: Stage, p: (m: string) => void, ev: Evidence) 
   let required: readonly string[] = SEATS;
   if (s.mark === '-') {
     const note = stamps(l).findLast((o) => o.stage === 'waive-review')?.note ?? '';
-    required = (note.match(/\bseats=(\w+(?:\s*,\s*\w+)*)/)?.[1] ?? '').split(/\s*,\s*/).filter(Boolean);
-    if (required.length === 0 || required.some((x) => !(SEATS as readonly string[]).includes(x))) {
+    const m = note.match(/\bseats=(\w+(?:\s*,\s*\w+)*)/);
+    required = (m?.[1] ?? '').split(/\s*,\s*/).filter(Boolean);
+    if (required.length === 0 || /^\s*(?:,|and\b|&)/.test(note.slice(m!.index! + m![0].length)) || required.some((x) => !(SEATS as readonly string[]).includes(x))) {
       p('review waiver must name seats from the seat list (seats=a,b)');
       return;
     }
@@ -144,7 +145,8 @@ export function checkRelease(version: string, ledgers: Ledger[], ev: Evidence, p
     out.push(...checkLedger(rel[0]!, ev, 'tag', () => prs));
     // prs is newest first; the release device check covers only what merged up to the release PR
     const r = rel[0]!.pr;
-    if (r !== null && prs.includes(r) && prs[0] !== r) out.push(`pipeline: PR #${prs[0]} merged after the release PR; bump and device-check again`);
+    if (r === null) out.push('pipeline: release ledger needs pr: (the release-closing PR)');
+    else if (prs.includes(r) && prs[0] !== r) out.push(`pipeline: PR #${prs[0]} merged after the release PR; bump and device-check again`);
   }
   // an empty range would prove every n/a; a tag on a stale main leaves the release's own PRs out
   if (!prs.length) out.push(`pipeline: release ${version} has no PRs since the previous release tag`);

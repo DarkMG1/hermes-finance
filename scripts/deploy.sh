@@ -41,13 +41,14 @@ else
 fi
 
 # bash reads a piped script a byte at a time, so tar gets the archive that follows the first line
+tok="$(date +%s).$$"
 {
-  # the remote step's lock: a second deploy of the same sha must not wipe this one's unpacked tree
-  echo "set -e; mkdir -p \"\$HOME/hermes/releases\"; exec 9>\"\$HOME/hermes/.deploy.lock\"; flock -n 9 || { echo 'deploy: another deploy is running' >&2; exit 1; }; d=\"\$HOME/hermes/releases/$SHA.tmp\"; rm -rf \"\$d\"; mkdir -p \"\$d\"; exec tar -x -C \"\$d\""
+  # the lock and a per-deploy staging dir: a second deploy of the same sha must not wipe or cut this one's tree
+  echo "set -e; mkdir -p \"\$HOME/hermes/releases\"; exec 9>\"\$HOME/hermes/.deploy.lock\"; flock -n 9 || { echo 'deploy: another deploy is running' >&2; exit 1; }; d=\"\$HOME/hermes/releases/$SHA.tmp.$tok\"; rm -rf \"\$d\"; mkdir -p \"\$d\"; exec tar -x -C \"\$d\""
   git archive --format=tar "$SHA" package.json package-lock.json .nvmrc shared server ops
 } | "${SSH[@]}"
 
-"${SSH[@]}" "$SHA" "$live" <<'REMOTE'
+"${SSH[@]}" "$SHA" "$tok" "$live" <<'REMOTE'
 set -euo pipefail
 sha="$1"
 root="$HOME/hermes"
@@ -55,18 +56,20 @@ rel="$root/releases/$sha"
 # held to the end: a second deploy gated against the same live release must not switch current back
 exec 9>"$root/.deploy.lock"
 flock -n 9 || { echo "deploy: another deploy is running" >&2; exit 1; }
-[ "$(readlink "$root/current" 2>/dev/null || true)" = "${2:-}" ] || { echo "deploy: current changed since the pipeline check; rerun" >&2; exit 1; }
+[ "$(readlink "$root/current" 2>/dev/null || true)" = "${3:-}" ] || { echo "deploy: current changed since the pipeline check; rerun" >&2; exit 1; }
 envfile="$HOME/.config/hermes/hermes.env"
 test -f "$envfile" || { echo "deploy: missing $envfile" >&2; exit 1; }
 # before anything changes: the service is installed and this user may restart it, so a failure later lands in the rollback
 test -f /etc/systemd/system/hermes.service || { echo "deploy: hermes.service is not installed in /etc/systemd/system (see README)" >&2; exit 1; }
 sudo -n -l /usr/bin/systemctl restart hermes.service >/dev/null || { echo "deploy: no sudo rule to restart hermes.service (see README)" >&2; exit 1; }
 
-cd "$rel.tmp"
+cd "$rel.tmp.$2"
 /usr/bin/npm ci --omit=dev --no-audit --no-fund --loglevel=error
 cd "$root"
 rm -rf "$rel"
-mv "$rel.tmp" "$rel"
+mv "$rel.tmp.$2" "$rel"
+# still under the lock: failed uploads' staging dirs
+rm -rf "$root"/releases/*.tmp.*
 
 mkdir -p "$root/data" "$root/backups"
 chmod 700 "$root/data" "$root/backups"
@@ -104,7 +107,7 @@ for _ in $(seq 1 30); do
   [ "$restarted" = 1 ] || break
   if curl -fsS -H @- "http://127.0.0.1:${port:-5010}/v1/health" 2>/dev/null <<<"authorization: Bearer $HERMES_API_TOKEN" | grep -q "\"gitSha\":\"$sha\""; then
     echo "deploy: healthy at $sha (previous: ${prev:-none})"
-    find "$root/releases" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | sort -rn | tail -n +6 | cut -d' ' -f2- | xargs -r rm -rf
+    find "$root/releases" -mindepth 1 -maxdepth 1 -type d ! -name '*.tmp.*' -printf '%T@ %p\n' | sort -rn | tail -n +6 | cut -d' ' -f2- | xargs -r rm -rf
     exit 0
   fi
   sleep 1

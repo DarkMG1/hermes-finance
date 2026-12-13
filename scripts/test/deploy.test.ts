@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -304,7 +304,7 @@ test('the remote step refuses when another deploy holds the lock or current move
     const run = (current: string, held = false) => {
       rmSync(link, { force: true });
       execFileSync('ln', ['-s', current, link]);
-      return spawnSync('bash', ['-s', 'b'.repeat(40), live], { encoding: 'utf8', input: remote, env: { PATH: `${bin}:/usr/bin:/bin`, HOME: dir, FLOCK_RC: held ? '1' : '0' } });
+      return spawnSync('bash', ['-s', 'b'.repeat(40), '1.1', live], { encoding: 'utf8', input: remote, env: { PATH: `${bin}:/usr/bin:/bin`, HOME: dir, FLOCK_RC: held ? '1' : '0' } });
     };
     const moved = run(join(dir, 'hermes', 'releases', 'c'.repeat(40)));
     assert.notEqual(moved.status, 0);
@@ -323,5 +323,79 @@ test('the remote step refuses when another deploy holds the lock or current move
     const up = spawnSync('bash', ['-s'], { encoding: 'utf8', input: upload, env: { PATH: `${bin}:/usr/bin:/bin`, HOME: dir, FLOCK_RC: '1' } });
     assert.notEqual(up.status, 0);
     assert.ok(existsSync(join(tmp, 'marker')));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a second upload of the same sha, cut off midway, leaves the first upload\'s tree for its remote step', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hermes-upload-'));
+  try {
+    const sha = 'b'.repeat(40);
+    const bin = join(dir, 'bin');
+    const src = join(dir, 'src');
+    mkdirSync(join(dir, 'hermes', 'releases'), { recursive: true });
+    mkdirSync(bin);
+    mkdirSync(src);
+    writeFileSync(join(bin, 'flock'), '#!/bin/sh\nexit 0\n');
+    writeFileSync(join(bin, 'npm'), '#!/bin/sh\n');
+    chmodSync(join(bin, 'flock'), 0o755);
+    chmodSync(join(bin, 'npm'), 0o755);
+    writeFileSync(join(src, 'marker'), 'first');
+    writeFileSync(join(src, 'big'), 'x'.repeat(100_000));
+    const env = { PATH: `${bin}:/usr/bin:/bin`, HOME: dir };
+    const upload = (tok: string, tar: Buffer) => {
+      const head = spawnSync('bash', ['-c', `SHA=${sha}; tok=${tok}; ${deploy.match(/^ {2}(echo "set -e;.*)$/m)![1]}`], { encoding: 'utf8' }).stdout;
+      return spawnSync('bash', ['-s'], { input: Buffer.concat([Buffer.from(head), tar]), env });
+    };
+    assert.equal(upload('1.1', execFileSync('tar', ['-c', '-C', src, 'marker'])).status, 0);
+    const cut = execFileSync('tar', ['-c', '-C', src, 'big']);
+    assert.notEqual(upload('1.2', cut.subarray(0, cut.length / 2)).status, 0);
+    // the first deploy's remote step, from its unpack to its rename, with npm stubbed
+    const remote = deploy.slice(deploy.indexOf("<<'REMOTE'\n") + 10, deploy.lastIndexOf('\nREMOTE'));
+    const step = remote.slice(remote.indexOf('cd "$rel.tmp'), remote.indexOf('\n', remote.indexOf('mv "$rel.tmp'))).replace('/usr/bin/npm', 'npm');
+    const r = spawnSync('bash', ['-c', `set -e; root="$HOME/hermes"; rel="$root/releases/$1"; ${step}`, 'x', sha, '1.1', ''], { encoding: 'utf8', env });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(readFileSync(join(dir, 'hermes', 'releases', sha, 'marker'), 'utf8'), 'first');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('first deploy: ssh joins the args, so an empty live release must not shift the token into its place', () => {
+  const remote = deploy.slice(deploy.indexOf("<<'REMOTE'\n") + 10, deploy.lastIndexOf('\nREMOTE'));
+  const dir = mkdtempSync(join(tmpdir(), 'hermes-first-'));
+  try {
+    const bin = join(dir, 'bin');
+    mkdirSync(join(dir, 'hermes', 'releases'), { recursive: true });
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'flock'), '#!/bin/sh\nexit 0\n');
+    chmodSync(join(bin, 'flock'), 0o755);
+    // the remote shell re-splits what ssh joined with spaces, as for "${SSH[@]}" "$SHA" "$tok" "$live" with live empty
+    const args = deploy.match(/^"\$\{SSH\[@\]\}" (.*) <<'REMOTE'$/m)![1]!;
+    const joined = spawnSync('bash', ['-c', `SHA=${'b'.repeat(40)}; tok=1.1; live=; echo ${args}`], { encoding: 'utf8' }).stdout.trim();
+    const r = spawnSync('bash', ['-c', `bash -s ${joined}`], { encoding: 'utf8', input: remote, env: { PATH: `${bin}:/usr/bin:/bin`, HOME: dir } });
+    assert.doesNotMatch(r.stderr, /current changed/);
+    assert.match(r.stderr, /missing .*hermes\.env/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('leftover staging dirs are removed under the lock and never count toward the keep-5 cleanup', () => {
+  const remote = deploy.slice(deploy.indexOf("<<'REMOTE'\n") + 10, deploy.lastIndexOf('\nREMOTE'));
+  const dir = mkdtempSync(join(tmpdir(), 'hermes-keep-'));
+  try {
+    const rels = join(dir, 'hermes', 'releases');
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'npm'), '#!/bin/sh\n');
+    // macOS find has no -printf: pass every other arg to it and print '%T@ %p' with stat
+    writeFileSync(join(bin, 'find'), '#!/bin/bash\na=(); while [ $# -gt 0 ]; do if [ "$1" = -printf ]; then shift 2; else a+=("$1"); shift; fi; done\nexec /usr/bin/find "${a[@]}" -exec stat -f "%m %N" {} +\n');
+    chmodSync(join(bin, 'npm'), 0o755);
+    chmodSync(join(bin, 'find'), 0o755);
+    const sha = 'f'.repeat(40);
+    // r1..r5 older releases (r5 is the rollback target), then five failed uploads' leftovers, then this deploy's staging dir
+    const names = ['r1', 'r2', 'r3', 'r4', 'r5', ...[1, 2, 3, 4, 5].map((n) => `${'e'.repeat(40)}.tmp.${n}`), `${sha}.tmp.9`];
+    names.forEach((n, i) => { mkdirSync(join(rels, n), { recursive: true }); utimesSync(join(rels, n), 1000 + i, 1000 + i); });
+    const step = remote.slice(remote.indexOf('cd "$rel.tmp'), remote.indexOf('\nmkdir -p "$root/data"')).replace('/usr/bin/npm', 'npm');
+    const clean = remote.match(/^\s*(find "\$root\/releases".*)$/m)![1]!;
+    const r = spawnSync('bash', ['-c', `set -e; root="$HOME/hermes"; rel="$root/releases/$1"; ${step}\n${clean}`, 'x', sha, '9', ''], { encoding: 'utf8', env: { PATH: `${bin}:/usr/bin:/bin`, HOME: dir } });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(readdirSync(rels).sort(), ['r2', 'r3', 'r4', 'r5', sha].sort());
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

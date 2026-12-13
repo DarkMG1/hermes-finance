@@ -345,3 +345,30 @@ test('checkRelease: a PR merged after the release PR is refused', () => {
 test('fixes: a spaced open= count still counts', () => {
   assert.ok(check(build('feature', { fixes: `- [x] fixes: open=0 later open= 3 head=${HEAD}` })).includes('pipeline: x.md: fixes needs open=0 or owner-ok fixes'));
 });
+
+test('checkRelease: a release ledger needs pr: (the release-closing PR)', () => {
+  const a = parseLedger('a/x.md', build('feature', {}, [], ['release: 2.6.0', 'pr: 120']));
+  const f = parseLedger('f/x.md', build('feature', {}, [], ['release: 2.6.0', 'pr: 121']));
+  for (const header of [['release: 2.6.0', 'pr: '], ['release: 2.6.0']]) {
+    const r = parseLedger('r/x.md', build('release', {}, [], header));
+    assert.deepEqual(checkRelease('2.6.0', [r, a, f], ev(), [121, 120]), ['pipeline: release ledger needs pr: (the release-closing PR)']);
+  }
+});
+
+test('fixes: a decorated or capitalised later open= still counts', () => {
+  for (const t of ['open=0 later open=**3**', 'open=0 later Open=3']) {
+    assert.deepEqual(check(build('feature', { fixes: `- [x] fixes: ${t} head=${HEAD}` })), ['pipeline: x.md: fixes needs open=0 or owner-ok fixes'], t);
+  }
+});
+
+test('review waiver: a seat list that runs on with and/& is refused', () => {
+  const review = `- [-] review: astra=${hashes.astra} opus=${hashes.opus}`;
+  for (const note of ['seats=astra, opus and hydrogen', 'seats=astra,opus & hydrogen']) {
+    assert.deepEqual(check(build('feature', { review }, [own('waive-review', note)])), ['pipeline: x.md: review waiver must name seats from the seat list (seats=a,b)'], note);
+  }
+});
+
+test('fixes: open=0 followed by punctuation, or 00, counts as 0; 0.5 does not', () => {
+  for (const t of [`open=0, head=${HEAD}`, `(open=0) head=${HEAD}`, `open=0; head=${HEAD}`, `head=${HEAD} open=0.`, `open=00 head=${HEAD}`]) assert.deepEqual(check(build('feature', { fixes: `- [x] fixes: ${t}` })), [], t);
+  for (const t of ['open=**3**', 'Open=3', 'open=0.5']) assert.deepEqual(check(build('feature', { fixes: `- [x] fixes: ${t} head=${HEAD}` })), ['pipeline: x.md: fixes needs open=0 or owner-ok fixes'], t);
+});
