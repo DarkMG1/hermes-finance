@@ -15,17 +15,26 @@ export function parsePushLines(stdin: string): PushRef[] {
   });
 }
 
-// Commits already on any remote are public, so only the rest are scanned.
-export function outgoingCommits(r: PushRef, git: Git): string[] {
+// Commits already on the remote being pushed to are public, so only the rest are scanned.
+export function outgoingCommits(r: PushRef, remote: string, git: Git): string[] {
   if (isZero(r.localSha)) return [];
-  const not = isZero(r.remoteSha) ? ['--remotes'] : [r.remoteSha, '--remotes'];
-  return git(['rev-list', r.localSha, '--not', ...not]).split('\n').filter(Boolean);
+  if (!isZero(r.remoteSha)) {
+    try { git(['cat-file', '-e', `${r.remoteSha}^{commit}`]); } catch {
+      throw new Error(`personal-data check: ${r.remoteSha} is not in local history; git fetch first`);
+    }
+  }
+  const not = isZero(r.remoteSha) ? [] : [r.remoteSha];
+  return git(['rev-list', r.localSha, '--not', ...not, `--remotes=${remote}`]).split('\n').filter(Boolean);
 }
 
 // Added lines only, at their new-file line numbers. A merge shows only what differs from git's own
 // re-merge of its parents (conflict resolutions and evil-merge content), so the merged branch's lines are not re-flagged.
 export function commitFiles(sha: string, git: Git): { path: string; content: string }[] {
-  const args = ['show', '--format=', '--diff-merges=remerge', '--diff-filter=d', sha];
+  // git skips remerge-diff for octopus merges and exits 0, so they would pass unscanned
+  if (git(['rev-list', '--parents', '-n1', sha]).trim().split(' ').length > 3) {
+    throw new Error(`personal-data check: ${sha} is an octopus merge, which cannot be scanned; merge one branch at a time`);
+  }
+  const args = ['show', '--format=', '--no-color', '--no-textconv', '--diff-merges=remerge', '--diff-filter=d', sha];
   const names = git([...args, '--name-only', '-z']).split('\0').filter(Boolean);
   const sections = git([...args, '--unified=0']).split(/^diff --git .*$/m).slice(1);
   if (sections.length !== names.length) throw new Error(`personal-data check: cannot map the diff of ${sha} to file names`);
@@ -41,31 +50,43 @@ export function commitFiles(sha: string, git: Git): { path: string; content: str
   });
 }
 
-export function scanPush(refs: PushRef[], git: Git, terms: string[], allow: Set<string>, checkRelease: (v: string) => string[]): string[] {
+// Multi-word terms are written with spaces; names use - _ . / instead. Each line holds the name and its spaced form.
+const names = (list: string[]) => list.map((n) => `${n} ${n.replace(/[-_./]+/g, ' ')}`).join('\n');
+
+export function scanPush(remote: string, refs: PushRef[], git: Git, terms: string[], allow: Set<string>, checkRelease: (v: string) => string[]): string[] {
   const out: string[] = [];
+  const scan = (path: string, content: string) => findPersonalData([{ path, content }], terms, allow).map(formatFinding);
   for (const r of refs) {
     if (isZero(r.localSha)) continue;
-    for (const sha of outgoingCommits(r, git)) {
+    for (const sha of outgoingCommits(r, remote, git)) {
       const files = commitFiles(sha, git);
       const findings = [
-        ...findPersonalData([...files, { path: 'file name', content: files.map((f) => f.path).join('\n') }], terms, allow),
-        ...findMessagePersonalData(git(['log', '-1', '--format=%B', sha]), terms, allow),
+        ...findPersonalData([...files, { path: 'file name', content: names(files.map((f) => f.path)) }], terms, allow).map(formatFinding),
+        ...findMessagePersonalData(git(['log', '-1', '--format=%B', sha]), terms, allow).map(formatFinding),
+        ...scan('identity', git(['log', '-1', '--format=%an%n%ae%n%cn%n%ce', sha])),
       ];
-      out.push(...findings.map((f) => `${sha.slice(0, 12)} ${formatFinding(f)}`));
+      out.push(...findings.map((f) => `${sha.slice(0, 12)} ${f}`));
     }
     const name = r.remoteRef.replace(/^refs\/(heads|tags)\//, '');
-    out.push(...findPersonalData([{ path: 'ref name', content: name }], terms, allow).map(formatFinding));
+    out.push(...scan('ref name', names([name])));
     if (!r.remoteRef.startsWith('refs/tags/')) continue;
     if (git(['cat-file', '-t', r.localSha]).trim() === 'tag') {
-      // message only: the header holds the tagger's email, the signature is base64 noise
-      const body = git(['cat-file', 'tag', r.localSha]).split('\n\n').slice(1).join('\n\n');
-      const message = body.split(/^-----BEGIN [A-Z ]*SIGNATURE-----$/m)[0]!;
-      out.push(...findPersonalData([{ path: 'tag message', content: message }], terms, allow).map(formatFinding));
+      const tag = git(['cat-file', 'tag', r.localSha]);
+      const at = tag.indexOf('\n\n');
+      const header = at < 0 ? tag : tag.slice(0, at);
+      out.push(...scan('tagger', header.split('\n').filter((l) => l.startsWith('tagger ')).join('\n')));
+      out.push(...scan('tag message', stripSignature(at < 0 ? '' : tag.slice(at + 2))));
     }
     const v = name.match(/^v(\d+\.\d+\.\d+)$/);
     if (v) out.push(...checkRelease(v[1]!));
   }
   return out;
+}
+
+// A signed tag ends with a base64 signature block, which can spell short terms by chance; only that trailing block is dropped.
+function stripSignature(message: string): string {
+  const m = message.match(/\n-----BEGIN ([A-Z ]+ )?SIGNATURE-----\n[A-Za-z0-9+/=\n]*-----END \1?SIGNATURE-----\n?$/);
+  return m ? message.slice(0, m.index! + 1) : message;
 }
 
 function main(): void {
@@ -78,7 +99,9 @@ function main(): void {
         throw new Error(`personal-data check: push refused, git ${a.join(' ')} failed`);
       }
     };
-    const out = scanPush(parsePushLines(readFileSync(0, 'utf8')), git, terms, allow, (v) => runCli(['release', v], { ev: ghEvidence() }));
+    const remote = process.argv[2];
+    if (!remote) throw new Error('personal-data check: push refused, no remote name given');
+    const out = scanPush(remote, parsePushLines(readFileSync(0, 'utf8')), git, terms, allow, (v) => runCli(['release', v], { ev: ghEvidence() }));
     for (const line of out) console.log(line);
     if (out.length) process.exit(1);
     console.log('personal-data check: clean');
