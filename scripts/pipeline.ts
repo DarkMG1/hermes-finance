@@ -24,20 +24,24 @@ const OWNER_LINE = /^owner-ok (\S+) (\S+) "(.*)"\s*$/;
 const NEEDS_RELEASE = new Set<Kind>(['feature', 'bugfix', 'release']);
 
 export function parseLedger(path: string, text: string): Ledger {
-  let kind: string | null = null;
-  let release: string | null = null;
-  let pr: number | null = null;
+  const head: Record<string, string> = {};
   const stages: Stage[] = [];
   const owner: OwnerOk[] = [];
-  for (const line of text.split('\n')) {
+  for (const line of text.split(/\r?\n/)) {
     let m: RegExpMatchArray | null;
     if ((m = line.match(STAGE_LINE))) stages.push({ id: m[2]!, mark: m[1] as Stage['mark'], text: m[3]!.trim() });
     else if ((m = line.match(OWNER_LINE))) owner.push({ stage: m[1]!, at: m[2]!, note: m[3]! });
-    else if ((m = line.match(/^kind:\s*(\S+)\s*$/))) kind = m[1]!;
-    else if ((m = line.match(/^release:\s*(\S+)\s*$/))) release = m[1]!;
-    else if ((m = line.match(/^pr:\s*(\d+)\s*$/))) pr = Number(m[1]);
+    else if ((m = line.match(/^(kind|release|pr):(.*)$/))) {
+      const key = m[1]!;
+      if (key in head) throw new Error(`pipeline: ${path}: duplicate ${key}: line`);
+      head[key] = m[2]!.trim();
+    }
   }
-  if (!kind || !(kind in STAGES)) throw new Error(`pipeline: ${path}: missing or unknown kind`);
+  if (head.pr !== undefined && !/^\d+$/.test(head.pr)) throw new Error(`pipeline: ${path}: malformed pr: line`);
+  const kind = head.kind ?? null;
+  const release = head.release || null;
+  const pr = head.pr === undefined ? null : Number(head.pr);
+  if (!kind || !Object.hasOwn(STAGES, kind)) throw new Error(`pipeline: ${path}: missing or unknown kind`);
   if (NEEDS_RELEASE.has(kind as Kind) && !release) throw new Error(`pipeline: ${path}: ${kind} ledger needs a release: line`);
   return { path, kind: kind as Kind, release, pr, stages, owner };
 }
@@ -57,7 +61,7 @@ export function checkLedger(l: Ledger, ev: Evidence, through?: string): string[]
     const s = found[0]!;
     if (s.mark === ' ') { p(`${id} not done`); continue; }
     if (s.mark === '-') {
-      const appFree = id === 'device' && l.pr !== null && !ev.prTouchesApp(l.pr);
+      const appFree = id === 'device' && s.text === 'n/a' && l.pr !== null && !ev.prTouchesApp(l.pr);
       if (!appFree && !ok(`waive-${id}`)) { p(`${id} waived without owner-ok waive-${id}`); continue; }
     } else if (OWNER_STAGES.has(id) && !ok(id)) p(`${id} needs owner-ok`);
     if (id === 'review') checkReview(l, s, p, ev);
@@ -78,6 +82,10 @@ function checkReview(l: Ledger, s: Stage, p: (m: string) => void, ev: Evidence) 
   if (s.mark === '-') {
     const note = l.owner.find((o) => o.stage === 'waive-review')?.note ?? '';
     required = (note.match(/\bseats=([\w,]+)/)?.[1] ?? '').split(',').filter(Boolean);
+    if (required.length === 0 || required.some((x) => !(SEATS as readonly string[]).includes(x))) {
+      p('review waiver must name seats from the seat list (seats=a,b)');
+      return;
+    }
   }
   const recorded = new Map([...s.text.matchAll(/\b(\w+)=([0-9a-f]{64})\b/g)].map((m) => [m[1]!, m[2]!]));
   for (const seat of required) {
@@ -100,7 +108,7 @@ export function checkRelease(version: string, ledgers: Ledger[], ev: Evidence): 
 
 export function checkDeploy(prs: number[], ledgers: Ledger[], ev: Evidence): string[] {
   return prs.filter((n) => n > 117).flatMap((n) => {
-    const l = ledgers.find((x) => x.pr === n);
-    return l ? checkLedger(l, ev, throughMerge(l)) : [`pipeline: PR #${n} has no ledger`];
+    const ls = ledgers.filter((x) => x.pr === n);
+    return ls.length ? ls.flatMap((l) => checkLedger(l, ev, throughMerge(l))) : [`pipeline: PR #${n} has no ledger`];
   });
 }
