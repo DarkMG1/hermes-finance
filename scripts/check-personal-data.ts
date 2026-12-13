@@ -30,11 +30,15 @@ export const spaced = (s: string) => splitCamel(s).replace(/[-_./\s]+/g, ' ');
 // sp against the term itself: a one-word term (MossBank) inside glued camelCase (mossbankRate) shows only in the split text
 const matches = (text: string, sp: string, term: string, st: string) => hasTerm(text, term) || hasTerm(sp, term) || hasTerm(sp, st);
 
-// UTF-16 text (with its BOM) is decoded; any other file with a NUL byte is binary and gives no text, so only its name is checked.
+// UTF-16 text is decoded: by its BOM, or without one when every NUL sits at odd (LE) or even (BE) offsets; any other file
+// with a NUL byte is binary and gives no text, so only its name is checked.
 export function decodeText(buf: Buffer): string {
   if (buf[0] === 0xff && buf[1] === 0xfe) return new TextDecoder('utf-16le').decode(buf);
   if (buf[0] === 0xfe && buf[1] === 0xff) return new TextDecoder('utf-16be').decode(buf);
-  return buf.includes(0) ? '' : buf.toString('utf8');
+  if (!buf.includes(0)) return buf.toString('utf8');
+  let odd = 0, even = 0;
+  for (let i = 0; i < buf.length; i++) if (buf[i] === 0) { if (i % 2) odd++; else even++; }
+  return buf.length % 2 || (odd && even) ? '' : new TextDecoder(odd ? 'utf-16le' : 'utf-16be').decode(buf);
 }
 
 export function parseDenylist(text: string): string[] {
@@ -49,6 +53,9 @@ export function parseAllowlist(text: string): Set<string> {
   return new Set(text.split('\n').map((l) => l.replace(/\r$/, '')).filter((l) => l && !l.startsWith('#')));
 }
 
+// A multi-word term can also wrap over as many lines as it has words: an occurrence that spans a window of 2..w lines from
+// its first line to its last (counted by inclusion-exclusion, for each way a line can match) is reported at the last line.
+// An allowlisted line, or a window of allowlisted lines, is skipped.
 export function findPersonalData(
   files: { path: string; content: string }[],
   terms: string[],
@@ -59,38 +66,46 @@ export function findPersonalData(
   for (const { path, content } of files) {
     if (path.startsWith('docs/')) out.push({ path, line: 0, kind: 'docs' });
     if (/\.(csv|pdf|age|db|sqlite\w*)$/i.test(path)) out.push({ path, line: 0, kind: 'file' });
-    content.split('\n').forEach((text, i) => {
+    const lines = content.split('\n');
+    const allowed = lines.map((text) => allow.has(`${path}\t${text.replace(/\r$/, '')}`));
+    const sp = lines.map(spaced);
+    const low = lines.map((l, i) => `${l} ${sp[i]}`.toLowerCase());
+    lines.forEach((text, i) => {
       const line = i + 1;
-      const split = spaced(text);
-      if (allow.has(`${path}\t${text.replace(/\r$/, '')}`)) return;
+      if (allowed[i]) return;
       terms.forEach((term, termIndex) => {
-        if (term && matches(text, split, term, st[termIndex]!)) out.push({ path, line, kind: 'term', termIndex });
+        if (term && matches(text, sp[i]!, term, st[termIndex]!)) out.push({ path, line, kind: 'term', termIndex });
       });
       if (text.includes('@') && (text.match(EMAIL) ?? []).some((m) => !ALLOWED_EMAIL.test(m))) {
         out.push({ path, line, kind: 'email' });
+      }
+    });
+    terms.forEach((term, termIndex) => {
+      const t = st[termIndex]!;
+      const words = t.toLowerCase().split(' ').filter(Boolean);
+      // joined raw text against the term, and joined split text against the term and its spaced form
+      const n = (a: number, b: number) => {
+        const raw = lines.slice(a, b).join(' ');
+        const s = sp.slice(a, b).join(' ').replace(/ +/g, ' ');
+        return [countTerm(raw, term), countTerm(s, term), countTerm(s, t)];
+      };
+      for (let k = 2; term && k <= t.split(' ').length; k++) {
+        for (let i = 0; i + k <= lines.length; i++) {
+          // a wrap falls between words, so the first line holds the first word and the last line the last (a cheap skip)
+          if (!low[i]!.includes(words[0]!) || !low[i + k - 1]!.includes(words.at(-1)!) || allowed.slice(i, i + k).every(Boolean)) continue;
+          const all = n(i, i + k);
+          if (!all.some(Boolean)) continue;
+          const [a, b, c] = [n(i + 1, i + k), n(i, i + k - 1), n(i + 1, i + k - 1)];
+          if (all.some((x, j) => x - a[j]! - b[j]! + c[j]! > 0)) out.push({ path, line: i + k, kind: 'term', termIndex });
+        }
       }
     });
   }
   return out;
 }
 
-// A multi-word term can wrap over as many lines as it has words: an occurrence that spans a window of 2..w lines from
-// its first line to its last (counted by inclusion-exclusion) is reported at the last line. A window of allowlisted lines is skipped.
-export function findMessagePersonalData(message: string, terms: string[], allow: Set<string> = new Set(), path = 'commit message'): Finding[] {
-  const out = findPersonalData([{ path, content: message }], terms, allow);
-  const lines = message.split('\n');
-  terms.forEach((term, termIndex) => {
-    const st = spaced(term);
-    const n = (a: number, b: number) => countTerm(spaced(lines.slice(a, b).join(' ')), st);
-    for (let k = 2; term && k <= st.split(' ').length; k++) {
-      for (let i = 0; i + k <= lines.length; i++) {
-        if (lines.slice(i, i + k).every((l) => allow.has(`${path}\t${l.replace(/\r$/, '')}`))) continue;
-        if (n(i, i + k) - n(i + 1, i + k) - n(i, i + k - 1) + n(i + 1, i + k - 1) > 0) out.push({ path, line: i + k, kind: 'term', termIndex });
-      }
-    }
-  });
-  return out;
-}
+export const findMessagePersonalData = (message: string, terms: string[], allow: Set<string> = new Set(), path = 'commit message'): Finding[] =>
+  findPersonalData([{ path, content: message }], terms, allow);
 
 export function formatFinding(f: Finding): string {
   if (f.kind === 'docs') return `${f.path}: docs/ must never be committed`;

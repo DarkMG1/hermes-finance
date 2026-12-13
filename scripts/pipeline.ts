@@ -103,6 +103,9 @@ export function checkLedger(l: Ledger, ev: Evidence, through?: string, releasePr
     } else if (id === 'merge') {
       if (l.pr === null) { if (l.kind !== 'release') p('merge needs pr'); }
       else if (!ev.prMerged(l.pr)) p('merge PR not merged');
+      // a PR merged outside the wrapper on a newer head than the owner stamped
+      const stamped = own.findLast((o) => o.stage === 'merge')?.head;
+      if (bound && l.pr !== null && stamped && stamped !== ev.prHead(l.pr)) p('merge stamp head is not the PR head');
     }
     if (bound && (id === 'ci' || id === 'merge') && l.pr !== null && reviewed && ev.prHead(l.pr) !== reviewed) p(`${id} PR head is not the reviewed head (device stamp, else fixes)`);
   }
@@ -137,8 +140,9 @@ export function checkRelease(version: string, ledgers: Ledger[], ev: Evidence, p
   const out = mine.filter(coded).flatMap((l) => checkLedger(l, ev, 'merge'));
   if (rel.length !== 1) out.push(`pipeline: release ${version} has ${rel.length === 0 ? 'no release ledger' : `${rel.length} release ledgers`}`);
   else out.push(...checkLedger(rel[0]!, ev, 'tag', () => prs));
-  // an empty range would prove every n/a
+  // an empty range would prove every n/a; a tag on a stale main leaves the release's own PRs out
   if (!prs.length) out.push(`pipeline: release ${version} has no PRs since the previous release tag`);
+  for (const l of mine) if (l.pr !== null && !prs.includes(l.pr)) out.push(`pipeline: PR #${l.pr} of release ${version} is not in the tagged range`);
   return [...new Set([...out, ...checkDeploy(prs, ledgers, ev)])];
 }
 

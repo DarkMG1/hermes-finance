@@ -196,7 +196,7 @@ test('the pipeline gate requires the pipeline: ok line, not just exit 0', () => 
 });
 
 // Run deploy.sh itself up to the upload, with stub ssh and node on PATH in a throwaway repo.
-function runGate(live: string, node: { out: string; rc?: number }, env: Record<string, string> = {}, onMain: 'first-parent' | 'no' | 'second-parent' = 'first-parent') {
+function runGate(live: string, node: { out: string; rc?: number }, env: Record<string, string> = {}, onMain: 'first-parent' | 'no' | 'second-parent' = 'first-parent', history = 0) {
   const dir = mkdtempSync(join(tmpdir(), 'hermes-gate-'));
   try {
     const bin = join(dir, 'bin');
@@ -209,6 +209,12 @@ function runGate(live: string, node: { out: string; rc?: number }, env: Record<s
     execFileSync('git', [...cfg, 'add', '-A']);
     execFileSync('git', [...cfg, 'commit', '-q', '-m', 'x']);
     const g = (a: string[]) => execFileSync('git', [...cfg, ...a], { encoding: 'utf8' }).trim();
+    // a long first-parent line (fast-import, one process); HEAD stays its tip
+    if (history) {
+      const stream = Array.from({ length: history }, (_, i) => `commit refs/heads/main\ncommitter Synthetic Quill <synthetic@example.com> ${i} +0000\ndata 1\nx\n${i ? '' : `from ${g(['rev-parse', 'HEAD'])}\n`}\n`).join('');
+      execFileSync('git', ['-C', repo, 'fast-import', '--quiet'], { input: stream });
+      g(['reset', '-q', '--hard', 'main']);
+    }
     if (onMain === 'first-parent') g(['update-ref', 'refs/remotes/origin/main', 'HEAD']);
     if (onMain === 'second-parent') {
       // HEAD is a merged branch's own commit: main's merge has it as its second parent
@@ -275,4 +281,10 @@ test('deploy gate: HEAD must be on origin/main\'s first-parent line after a fetc
     assert.match(off.stderr, /is not on origin\/main's first-parent line/);
     assert.equal(off.nodeArgs, '');
   }
+});
+
+test('deploy gate: a long first-parent line does not break the pipe (grep reads to the end)', () => {
+  const r = runGate(`/home/synthetic/hermes/releases/${LIVE_SHA}`, { out: 'pipeline: ok' }, {}, 'first-parent', 3000);
+  assert.match(r.stderr, /upload-reached/, r.stderr);
+  assert.equal(r.nodeArgs, `scripts/pipeline-check.ts deploy ${LIVE_SHA} ${r.sha}`);
 });

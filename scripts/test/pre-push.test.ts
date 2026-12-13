@@ -11,6 +11,8 @@ const ZERO = '0'.repeat(40);
 const noRelease = () => [];
 const AT = '@';
 const S = (sha: string) => sha.slice(0, 12);
+// every tag is a release tag; these tests look only at what the scan finds in non-release tags
+const scanTags = (...a: Parameters<typeof scanPush>) => scanPush(...a).filter((l) => !l.endsWith('release tags are vX.Y.Z'));
 
 function repo(t: { after: (f: () => void) => void }) {
   const root = mkdtempSync(join(tmpdir(), 'pre-push-'));
@@ -102,7 +104,7 @@ test('release-like tags: only annotated vX.Y.Z on the remote main pass to the re
   commit('a.txt', 'clean\n');
   git(['push', '-q', 'origin', 'main']);
   const ran = () => ['release ran'];
-  for (const n of ['v2.6.0-rc1', 'V2.6.0', 'v2.6']) {
+  for (const n of ['v2.6.0-rc1', 'V2.6.0', 'v2.6', '2.6.0']) {
     git(['tag', '-a', n, '-m', 'x']);
     assert.deepEqual(scanPush('origin', [tagRef(git, n)], git, terms, new Set(), ran), [`refs/tags/${n}: push refused, release tags are vX.Y.Z`]);
   }
@@ -256,13 +258,13 @@ test('tag message: a fake signature marker hides nothing; a real trailing block 
     return { localRef: `refs/tags/${name}`, localSha: git(['rev-parse', name]).trim(), remoteRef: `refs/tags/${name}`, remoteSha: ZERO };
   };
   const fake = tag('t1', 'notes\n-----BEGIN SSH SIGNATURE-----\nZorblax Bank');
-  assert.deepEqual(scanPush('origin', [fake], git, terms, new Set(), noRelease), ['tag message:3: personal data (term #0)']);
+  assert.deepEqual(scanTags('origin', [fake], git, terms, new Set(), noRelease), ['tag message:3: personal data (term #0)']);
   const block = tag('t2', 'notes\n-----BEGIN SSH SIGNATURE-----\nU1NIU0lH+/Cafe\n-----END SSH SIGNATURE-----');
-  assert.deepEqual(scanPush('origin', [block], git, [...terms, 'Cafe'], new Set(), noRelease), []);
+  assert.deepEqual(scanTags('origin', [block], git, [...terms, 'Cafe'], new Set(), noRelease), []);
   const only = tag('t3', '-----BEGIN SSH SIGNATURE-----\nU1NIU0lH+/Cafe\n-----END SSH SIGNATURE-----');
-  assert.deepEqual(scanPush('origin', [only], git, [...terms, 'Cafe'], new Set(), noRelease), []);
+  assert.deepEqual(scanTags('origin', [only], git, [...terms, 'Cafe'], new Set(), noRelease), []);
   const wrong = tag('t4', 'notes\n-----BEGIN SSH SIGNATURE-----\nab+/Cafe\n-----END SSH SIGNATURE-----');
-  assert.deepEqual(scanPush('origin', [wrong], git, [...terms, 'Cafe'], new Set(), noRelease), ['tag message:3: personal data (term #2)']);
+  assert.deepEqual(scanTags('origin', [wrong], git, [...terms, 'Cafe'], new Set(), noRelease), ['tag message:3: personal data (term #2)']);
 });
 
 test('author, committer and tagger identities are scanned', (t) => {
@@ -270,12 +272,12 @@ test('author, committer and tagger identities are scanned', (t) => {
   commit('a.txt', 'clean\n');
   git(['commit', '-q', '--allow-empty', '-m', 'x', `--author=Quentin Example <qe${AT}corp.io>`]);
   const head = git(['rev-parse', 'HEAD']).trim();
-  assert.deepEqual(scanPush('origin', [branchRef('feat', head)], git, terms, new Set(), noRelease), [
+  assert.deepEqual(scanTags('origin', [branchRef('feat', head)], git, terms, new Set(), noRelease), [
     `${S(head)} identity:1: personal data (term #1)`, `${S(head)} identity:2: email address`,
   ]);
   git(['-c', `user.email=tagger${AT}corp.io`, 'tag', '-a', 'id-tag', '-m', 'ok', 'HEAD~1']);
   const ref = tagRef(git, 'id-tag');
-  assert.deepEqual(scanPush('origin', [ref], git, terms, new Set(), noRelease), ['tag header:2: email address']);
+  assert.deepEqual(scanTags('origin', [ref], git, terms, new Set(), noRelease), ['tag header:2: email address']);
 });
 
 test('pre-push main exits 1 with a personal-data message when git fails', (t) => {
@@ -295,11 +297,11 @@ test('the tag object\'s own name and nested tags are scanned', (t) => {
   commit('a.txt', 'clean\n');
   git(['tag', '-a', 'quentin-example', '-m', 'ok']);
   const renamed: PushRef = { localRef: 'refs/tags/quentin-example', localSha: git(['rev-parse', 'quentin-example']).trim(), remoteRef: 'refs/tags/x1.0.0', remoteSha: ZERO };
-  assert.deepEqual(scanPush('origin', [renamed], git, terms, new Set(), noRelease), ['tag header:1: personal data (term #1)']);
+  assert.deepEqual(scanTags('origin', [renamed], git, terms, new Set(), noRelease), ['tag header:1: personal data (term #1)']);
   git(['tag', '-a', 'zorblaxBank', '-m', 'Quentin Example inside']);
   git(['tag', '-a', 'outer', '-m', 'ok', 'zorblaxBank']);
   const outer: PushRef = { localRef: 'refs/tags/outer', localSha: git(['rev-parse', 'outer']).trim(), remoteRef: 'refs/tags/outer', remoteSha: ZERO };
-  assert.deepEqual(scanPush('origin', [outer], git, terms, new Set(), noRelease), [
+  assert.deepEqual(scanTags('origin', [outer], git, terms, new Set(), noRelease), [
     'tag header:1: personal data (term #0)', 'tag message:1: personal data (term #1)',
   ]);
 });
@@ -347,4 +349,23 @@ test('pre-push finds a one-word CamelCase term in glued code', (t) => {
   const { git, commit } = repo(t);
   const head = commit('a.ts', 'const zorblaxbankRate = 1\n');
   assert.equal(scanPush('origin', [branchRef('feat', head)], git, ['ZorblaxBank'], new Set(), noRelease).length, 1);
+});
+
+test('NUL-separated fields keep their word boundaries', (t) => {
+  const { git, dir } = repo(t);
+  writeFileSync(join(dir, '.gitattributes'), '*.txt diff\n');
+  writeFileSync(join(dir, 'f.txt'), 'field\0zorblax bank\0paid\n');
+  git(['add', '-A']);
+  git(['commit', '-q', '-m', 'f']);
+  const head = git(['rev-parse', 'HEAD']).trim();
+  assert.deepEqual(scanPush('origin', [branchRef('feat', head)], git, terms, new Set(), noRelease), [`${S(head)} f.txt:1: personal data (term #0)`]);
+});
+
+test('a second push URL other than the fetch URL is refused', (t) => {
+  const { git, commit, root } = repo(t);
+  const head = commit('a.txt', 'clean\n');
+  const url = git(['remote', 'get-url', 'origin']).trim();
+  git(['remote', 'set-url', '--add', '--push', 'origin', url]);
+  git(['remote', 'set-url', '--add', '--push', 'origin', join(root, 'elsewhere.git')]);
+  assert.throws(() => scanPush('origin', [branchRef('feat', head)], git, terms, new Set(), noRelease), /pushes somewhere other than it fetches from/);
 });

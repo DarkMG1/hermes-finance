@@ -121,10 +121,10 @@ test('decision kind needs decide owner-ok', () => {
 test('checkRelease needs exactly one release ledger and checks the rest through merge', () => {
   const f = parseLedger('f/x.md', build('feature', { records: '- [ ] records: ' }));
   const r = parseLedger('r/x.md', build('release'));
-  assert.deepEqual(checkRelease('2.6.0', [f, r], ev(), [100]), []);
-  assert.deepEqual(checkRelease('2.6.0', [f], ev(), [100]), ['pipeline: release 2.6.0 has no release ledger']);
-  assert.deepEqual(checkRelease('2.6.0', [f, r, r], ev(), [100]), ['pipeline: release 2.6.0 has 2 release ledgers']);
-  assert.deepEqual(checkRelease('2.7.0', [f, r], ev(), [100]), ['pipeline: release 2.7.0 has no release ledger']);
+  assert.deepEqual(checkRelease('2.6.0', [f, r], ev(), [123]), []);
+  assert.deepEqual(checkRelease('2.6.0', [f], ev(), [123]), ['pipeline: release 2.6.0 has no release ledger']);
+  assert.deepEqual(checkRelease('2.6.0', [f, r, r], ev(), [123]), ['pipeline: release 2.6.0 has 2 release ledgers']);
+  assert.deepEqual(checkRelease('2.7.0', [f, r], ev(), [123]), ['pipeline: release 2.7.0 has no release ledger']);
 });
 
 test('checkDeploy needs a ledger for each PR above 117', () => {
@@ -223,11 +223,12 @@ test('fixes carries head=; ci and merge need the PR head to equal the device sta
   assert.deepEqual(check(build('feature', { fixes: '- [x] fixes: open=0' }), ev(), 'ci'), ['pipeline: x.md: fixes needs head=<sha>']);
   const moved = ev({ prHead: () => '2'.repeat(40) });
   const msg = (id: string) => `pipeline: x.md: ${id} PR head is not the reviewed head (device stamp, else fixes)`;
-  assert.deepEqual(check(build('feature'), moved), [msg('ci'), msg('merge')]);
+  const stale = 'pipeline: x.md: merge stamp head is not the PR head';
+  assert.deepEqual(check(build('feature'), moved), [msg('ci'), stale, msg('merge')]);
   // the owner's device stamp records a later commit: that one counts; an agent-written head= on the device line does not
-  const stamped = build('feature', {}, [own('device', 'ok', 'x.md', '2'.repeat(40))]);
+  const stamped = build('feature', {}, [own('device', 'ok', 'x.md', '2'.repeat(40)), own('merge', 'ok', 'x.md', '2'.repeat(40))]);
   assert.deepEqual(check(stamped, moved), []);
-  assert.deepEqual(check(build('feature', { device: `- [x] device: head=${'2'.repeat(40)}` }), moved), [msg('ci'), msg('merge')]);
+  assert.deepEqual(check(build('feature', { device: `- [x] device: head=${'2'.repeat(40)}` }), moved), [msg('ci'), stale, msg('merge')]);
   assert.deepEqual(check(build('feature', { device: '- [-] device: n/a' }), ev(noApp())), []);
 });
 
@@ -246,7 +247,7 @@ test('checkMerge checks the PR head itself, even with ci waived, and against a m
 
 test('a release with no PRs since the previous tag is refused', () => {
   const r = parseLedger('x.md', build('release'));
-  assert.deepEqual(checkRelease('2.6.0', [r], ev(), []), ['pipeline: release 2.6.0 has no PRs since the previous release tag']);
+  assert.deepEqual(checkRelease('2.6.0', [r], ev(), []), ['pipeline: release 2.6.0 has no PRs since the previous release tag', 'pipeline: PR #123 of release 2.6.0 is not in the tagged range']);
 });
 
 test('release n/a: package files count as server changes; the version bump in project.yml is no app change', () => {
@@ -303,4 +304,17 @@ test('shipped files match exactly, folders by prefix', () => {
   const na = parseLedger('x.md', build('release', { deploy: '- [-] deploy: n/a', health: '- [-] health: n/a' }));
   assert.deepEqual(checkLedger(na, ev({ prFiles: () => ['.nvmrc.example', 'package.json.md', 'docs-server/x'] }), 'tag', () => [120]), []);
   assert.equal(checkLedger(na, ev({ prFiles: () => ['server/x.ts'] }), 'tag', () => [120]).length, 2);
+});
+
+test('a release tagged on a stale main: the release\'s own PRs must be in the tagged range', () => {
+  const f = parseLedger('f.md', build('feature', {}, [], ['release: 2.6.0', 'pr: 119']));
+  const r = parseLedger('r.md', build('release', {}, [], ['release: 2.6.0', 'pr: 120']));
+  assert.deepEqual(checkRelease('2.6.0', [f, r], ev(), [118]).filter((x) => /tagged range/.test(x)),
+    ['pipeline: PR #119 of release 2.6.0 is not in the tagged range', 'pipeline: PR #120 of release 2.6.0 is not in the tagged range']);
+});
+
+test('checkLedger at merge: the owner merge stamp head must be the PR head', () => {
+  const l = build('feature', {}, [own('merge', 'go', 'x.md', '3'.repeat(40))]);
+  assert.ok(check(l).includes('pipeline: x.md: merge stamp head is not the PR head'));
+  assert.deepEqual(check(build('feature')), []);
 });

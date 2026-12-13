@@ -59,13 +59,15 @@ function finished(file: string, text: string): boolean {
 export function prsBetween(fromSha: string, git: (args: string[]) => string = sh('git'), to = 'HEAD'): number[] {
   let out: string;
   try {
-    out = git(['log', '--first-parent', '--format=%h %s', `${fromSha}..${to}`]);
+    out = git(['log', '--first-parent', '--format=%h%x00%p%x00%s', `${fromSha}..${to}`]);
   } catch {
     throw new Error(`pipeline: ${fromSha} is not in local history; git fetch first`);
   }
   return out.split('\n').filter(Boolean).map((l) => {
-    const m = l.match(/^\S+ Merge pull request #(\d+)/) ?? l.match(/\(#(\d+)\)$/);
-    if (!m) throw new Error(`pipeline: commit ${l.split(' ')[0]} is not a PR merge`);
+    const [h, parents, subject] = l.split('\0') as [string, string, string];
+    // a merge commit (two parents) names its PR first; a squash (one parent) only in its trailing (#N)
+    const m = parents.split(' ').length === 2 ? subject.match(/^Merge pull request #(\d+)/) : subject.match(/\(#(\d+)\)$/);
+    if (!m) throw new Error(`pipeline: commit ${h} is not a PR merge`);
     return Number(m[1]);
   });
 }
@@ -101,8 +103,10 @@ export function releasePrs(version: string, to: string, git: (args: string[]) =>
   const num = (t: string) => t.slice(1).split('.').map(Number);
   const cmp = (a: string, b: string) => { const [x, y] = [num(a), num(b)]; return x[0]! - y[0]! || x[1]! - y[1]! || x[2]! - y[2]!; };
   // annotated tags only (a local lightweight tag is no release), below this version
-  const tags = git(['for-each-ref', '--merged', to, '--format=%(objecttype) %(refname:short)', 'refs/tags/v*']).split('\n')
-    .flatMap((l) => { const [type, t] = l.trim().split(' '); return type === 'tag' && /^v\d+\.\d+\.\d+$/.test(t ?? '') && cmp(t!, `v${version}`) < 0 ? [t!] : []; });
+  // and published: a local tag whose push failed is no release
+  const remote = new Set(git(['ls-remote', '--tags', 'origin']).split('\n').map((l) => l.trim().replace(/\s+refs\/tags\//, ' ')));
+  const tags = git(['for-each-ref', '--merged', to, '--format=%(objecttype) %(objectname) %(refname:short)', 'refs/tags/v*']).split('\n')
+    .flatMap((l) => { const [type, sha, t] = l.trim().split(' '); return type === 'tag' && /^v\d+\.\d+\.\d+$/.test(t ?? '') && cmp(t!, `v${version}`) < 0 && remote.has(`${sha} ${t}`) ? [t!] : []; });
   const prev = tags.sort(cmp).at(-1);
   if (!prev) throw new Error(`pipeline: no release tag before v${version} reachable from ${to}`);
   return prsBetween(prev, git, to);

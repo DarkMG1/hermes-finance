@@ -29,7 +29,7 @@ const SPECS: Record<string, Map<string, Kind>> = {
 };
 
 // flags before the command words that take no value
-const BOOL = new Set(['-h', '--help', '--paginate', '--include', '--silent', '--slurp', '--verbose', '--draft', '--web', '--fill']);
+const BOOL = new Set(['-h', '-i', '--help', '--paginate', '--include', '--silent', '--slurp', '--verbose', '--draft', '--web', '--fill']);
 // Indexes of the two command words. Like cobra: a two-letter or --long flag without '=' takes the next arg, unless it is a known bool.
 function commandAt(args: string[]): number[] {
   const at: number[] = [];
@@ -58,15 +58,18 @@ const READ = new RegExp(`^(api|browse|search|version|help|status)( |$)|^((${GROU
 const DENY = 'gh-checked: not allowed in this checkout; the owner runs it with /opt/homebrew/bin/gh';
 
 // Every gh api call that sends fields or a method other than a standalone GET is a write; the one exception is
-// api graphql with only -f/-F query=… that holds no mutation, @file or --input.
+// api graphql (fields are its query and variables) with no mutation, @file or --input.
 function apiWrite(cmd: string, args: string[]): boolean {
+  const query = cmd === 'api graphql' && !args.some((a) => /mutation|=@|^--input\b/i.test(a));
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     const next = args[i + 1] ?? '';
-    if (/^(-X|--method)$/.test(a)) { if (!/^GET$/i.test(next)) return true; i++; }
+    // a header's value (-HX-GitHub-Api-Version: …) is no method
+    if (/^(-H|--header)$/.test(a)) i++;
+    else if (/^-H.|^--header=/.test(a)) continue;
+    else if (/^(-X|--method)$/.test(a)) { if (!/^GET$/i.test(next)) return true; i++; }
     else if (/^-[A-Za-z]*X|^--method=/.test(a)) { if (!/^(-X=?|--method=)GET$/i.test(a)) return true; }
-    else if (cmd === 'api graphql' && /^-[fF]$/.test(a) && /^query=/.test(next) && !/mutation|=@|--input/i.test(next)) i++;
-    else if (/^-[A-Za-z]*[fF]|^--(raw-)?field\b|^--input\b/.test(a)) return true;
+    else if (/^-[A-Za-z]*[fF]|^--(raw-)?field\b|^--input\b/.test(a) && !query) return true;
   }
   return false;
 }
@@ -81,7 +84,10 @@ export function refusal(args: string[]): string | null {
   if (/^release (create|edit)$/.test(cmd) && args.some((a) => a.startsWith('--verify-tag='))) return 'gh-checked: --verify-tag cannot be turned off';
   // after --, gh reads flags as positionals and a value flag before it can take -- as its value; neither is checked
   if (SPECS[cmd] && args.includes('--')) return 'gh-checked: -- is not allowed with checked text';
-  if (/^((pr|issue) (create|edit|comment)|pr review)$/.test(cmd) && args.some((a) => /^--(attach|recover|editor)(=|$)|^-[acdfprw]*e/.test(a))) return DENY;
+  // an editor flag, alone or after the command's bool letters; text flag values are skipped
+  const editor = cmd === 'pr review' ? /^-[acr]*e/ : /^(pr|issue) (create|edit|comment)$/.test(cmd) ? /^-[dfw]*e/ : null;
+  const values = new Set(editor ? hits(args).map((h) => h.at) : []);
+  if (editor && args.some((a, i) => !values.has(i) && (/^--(attach|recover|editor)(=|$)/.test(a) || editor.test(a)))) return DENY;
   if (cmd === 'release edit' && args.some((a) => /^--tag(=|$)/.test(a))) return DENY;
   if (cmd === 'release create' && positionals(args).length > 1) return DENY;
   if (!SPECS[cmd] && !READ.test(cmd) && !help) return DENY;

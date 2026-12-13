@@ -13,13 +13,13 @@ const tmp = () => mkdtempSync(join(tmpdir(), 'pipeline-'));
 
 test('prsBetween reads merge and squash subjects on the first-parent line', () => {
   let args: string[] = [];
-  const git = (a: string[]) => { args = a; return 'a1 Merge pull request #118 from x/y\nb2 Fix a thing (#120)\n'; };
+  const git = (a: string[]) => { args = a; return 'a1\0p q\0Merge pull request #118 from x/y\nb2\0p\0Fix a thing (#120)\n'; };
   assert.deepEqual(prsBetween('abc', git), [118, 120]);
-  assert.deepEqual(args, ['log', '--first-parent', '--format=%h %s', 'abc..HEAD']);
+  assert.deepEqual(args, ['log', '--first-parent', '--format=%h%x00%p%x00%s', 'abc..HEAD']);
 });
 
 test('prsBetween refuses a first-parent commit that is not a PR merge', () => {
-  assert.throws(() => prsBetween('abc', () => 'a1 Merge pull request #118 from x/y\nc3 Unreviewed direct commit\n'), /pipeline: commit c3 is not a PR merge/);
+  assert.throws(() => prsBetween('abc', () => 'a1\0p q\0Merge pull request #118 from x/y\nc3\0p\0Unreviewed direct commit\n'), /pipeline: commit c3 is not a PR merge/);
 });
 
 test('prsBetween throws on unknown sha', () => {
@@ -29,14 +29,19 @@ test('prsBetween throws on unknown sha', () => {
 test('deploy mode: PR without ledger refused, PR <=117 exempt', () => {
   const dir = tmp();
   try {
-    const git = () => 'a Merge pull request #117 from a/b\nb Merge pull request #118 from a/b\n';
+    const git = () => 'a\0p q\0Merge pull request #117 from a/b\nb\0p q\0Merge pull request #118 from a/b\n';
     assert.deepEqual(runCli(['deploy', 'abc'], { ev, git, dir }), ['pipeline: PR #118 has no ledger']);
-    const gitOld = () => 'a Merge pull request #117 from a/b\n';
+    const gitOld = () => 'a\0p q\0Merge pull request #117 from a/b\n';
     assert.deepEqual(runCli(['deploy', 'abc'], { ev, git: gitOld, dir }), []);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-const noPrs = (a: string[]) => (a[0] === 'for-each-ref' ? 'tag v9.9.8\n' : 'a Merge pull request #100 from x/y\n');
+// for-each-ref lines for annotated tags, all published (ls-remote lists them)
+const SHA7 = '7'.repeat(40);
+const refs = (...t: string[]) => t.map((x) => (x.includes(' ') ? x : `tag ${SHA7} ${x}`)).join('\n');
+const published = (...t: string[]) => t.map((x) => `${SHA7}\trefs/tags/${x}`).join('\n');
+const tagGit = (tags: string[], log: string, pub = tags) => (a: string[]) => (a[0] === 'for-each-ref' ? refs(...tags) : a[0] === 'ls-remote' ? published(...pub) : log);
+const noPrs = (a: string[]) => (a[0] === 'for-each-ref' ? refs('v9.9.8') : a[0] === 'ls-remote' ? published('v9.9.8') : 'a\0p q\0Merge pull request #100 from x/y\n');
 
 test('release mode needs exactly one release ledger', () => {
   const dir = tmp();
@@ -116,11 +121,12 @@ test('release mode also holds every PR since the previous tag to the deploy rule
   const dir = tmp();
   try {
     const calls: string[][] = [];
-    const git = (a: string[]) => { calls.push(a); return a[0] === 'for-each-ref' ? 'tag v9.9.8\n' : 'a Merge pull request #130 from x/y\n'; };
+    const g = tagGit(['v9.9.8'], 'a\0p q\0Merge pull request #130 from x/y\n');
+    const git = (a: string[]) => { calls.push(a); return g(a); };
     const out = runCli(['release', '9.9.9', 'c0ffee'], { ev, git, dir });
     assert.ok(out.includes('pipeline: PR #130 has no ledger'), out.join('\n'));
-    assert.deepEqual(calls[0], ['for-each-ref', '--merged', 'c0ffee', '--format=%(objecttype) %(refname:short)', 'refs/tags/v*']);
-    assert.deepEqual(calls[1], ['log', '--first-parent', '--format=%h %s', 'v9.9.8..c0ffee']);
+    assert.deepEqual(calls[1], ['for-each-ref', '--merged', 'c0ffee', '--format=%(objecttype) %(objectname) %(refname:short)', 'refs/tags/v*']);
+    assert.deepEqual(calls[2], ['log', '--first-parent', '--format=%h%x00%p%x00%s', 'v9.9.8..c0ffee']);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -136,7 +142,7 @@ test('an evidence failure becomes a problem and the other PRs are still checked'
   try {
     const rel = ['kind: release', 'release: 9.9.9', 'pr: 118', '- [x] bump: v', '- [x] merge: v', `owner-ok merge ${at} r.md "ok"`].join('\n');
     writeFileSync(join(dir, 'r.md'), rel);
-    const git = () => 'a Merge pull request #118 from a/b\nb Merge pull request #119 from a/b\n';
+    const git = () => 'a\0p q\0Merge pull request #118 from a/b\nb\0p q\0Merge pull request #119 from a/b\n';
     const boom: Evidence = { ...ev, prMerged: () => { throw new Error('gh exploded'); } };
     const out = runCli(['deploy', 'abc'], { ev: boom, git, dir });
     assert.ok(out.some((p) => p.includes('gh exploded')));
@@ -160,13 +166,15 @@ test('owner-ok refuses unknown stage', () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('releasePrs starts at the highest annotated vX.Y.Z tag below the release, by version', () => {
+test('releasePrs starts at the highest published annotated vX.Y.Z tag below the release, by version', () => {
   const calls: string[][] = [];
-  const tags = 'tag v2.10.0\ntag v2.9.0\ntag v2.6.0-rc1\ncommit v2.10.5\ntag v2.12.0\ntag vnext\n';
-  const git = (a: string[]) => { calls.push(a); return a[0] === 'for-each-ref' ? tags : ''; };
+  const tags = ['v2.10.0', 'v2.9.0', 'v2.6.0-rc1', `commit ${SHA7} v2.10.5`, 'v2.12.0', 'vnext', 'v2.10.9'];
+  const g = tagGit(tags, '', ['v2.10.0', 'v2.9.0', 'v2.12.0']);
+  const git = (a: string[]) => { calls.push(a); return g(a); };
   releasePrs('2.11.0', 'HEAD', git);
-  assert.deepEqual(calls[1], ['log', '--first-parent', '--format=%h %s', 'v2.10.0..HEAD']);
-  assert.throws(() => releasePrs('1.0.0', 'HEAD', () => 'tag v1.0.0\ntag v1.2.0\n'), /no release tag before v1\.0\.0/);
+  // v2.10.9 is local only (its push failed)
+  assert.deepEqual(calls[2], ['log', '--first-parent', '--format=%h%x00%p%x00%s', 'v2.10.0..HEAD']);
+  assert.throws(() => releasePrs('1.0.0', 'HEAD', tagGit(['v1.0.0', 'v1.2.0'], '')), /no release tag before v1\.0\.0/);
 });
 
 test('ledger mode at bump on a release PR branch needs no release PRs; an unproven n/a needs a waiver', () => {
@@ -178,7 +186,7 @@ test('ledger mode at bump on a release PR branch needs no release PRs; an unprov
     assert.deepEqual(runCli(['ledger', p, '--through', 'bump'], { ev, git: unmerged }), []);
     writeFileSync(p, ['kind: release', 'release: 9.9.9', '- [x] bump: v', '- [x] merge: v', '- [-] deploy: n/a', `owner-ok merge ${at} r.md "ok"`].join('\n'));
     assert.deepEqual(runCli(['ledger', p, '--through', 'deploy'], { ev, git: unmerged }), [`pipeline: ${p}: deploy waived without owner-ok waive-deploy`]);
-    assert.deepEqual(runCli(['ledger', p, '--through', 'deploy'], { ev, git: (a) => (a[0] === 'for-each-ref' ? 'tag v9.9.8\n' : '') }), [`pipeline: ${p}: deploy waived without owner-ok waive-deploy`]);
+    assert.deepEqual(runCli(['ledger', p, '--through', 'deploy'], { ev, git: tagGit(['v9.9.8'], '') }), [`pipeline: ${p}: deploy waived without owner-ok waive-deploy`]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -201,4 +209,9 @@ test('owner-ok records the checked commit on device and merge stamps', () => {
     assert.equal(appendOwnerOk(p, 'device', 'x', new Date(at), () => head), `owner-ok device ${at} l.md head=${head} "x"`);
     assert.equal(appendOwnerOk(p, 'design', 'x', new Date(at), () => { throw new Error('not read'); }), `owner-ok design ${at} l.md "x"`);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('prsBetween: a squash is read only by its trailing (#N), a merge commit only by its subject', () => {
+  assert.deepEqual(prsBetween('abc', () => 'a1\0p\0Merge pull request #116 from x/y (#123)\n'), [123]);
+  assert.throws(() => prsBetween('abc', () => 'a1\0p q\0Fix a thing (#120)\n'), /commit a1 is not a PR merge/);
 });

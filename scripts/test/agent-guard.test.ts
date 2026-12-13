@@ -85,3 +85,18 @@ test('hook exits 2 with the reason on a block, 0 otherwise, and fails closed on 
   assert.equal(crash.status, 2);
   assert.match(crash.stderr, /^agent-guard: failed/);
 });
+
+test('rules match command words only: quoted, grepped or prose mentions pass (round 3 false blocks)', () => {
+  for (const c of ['grep -rn "owner-ok.ts" scripts', 'git add "scripts/owner-ok.ts"', 'git commit -m "owner-ok.ts now records head="', "rg 'scripts/owner-ok.ts'", 'git commit -m "Fix (scripts/owner-ok.ts)"',
+    'git ls-files | xargs grep -l owner-ok.ts', 'git config core.hooksPath', 'git config --get core.hooksPath 2>/dev/null', 'x=$(git config --get core.hooksPath)', 'git config --global core.hooksPath',
+    'git grep core.hooksPath', 'git log -S core.hooksPath', 'git grep -e --no-verify', 'git log -S --no-verify', 'ssh synthetic-host "sudo -n -u hermes -H bash -c \'ls ~/.config/hermes\'"',
+    'git commit -m "Keep ~/.config/hermes out of the repo"', "grep -rn '.config/hermes' docs", 'grep -rn "HERMES_DENYLIST=" scripts']) allowed(c);
+  for (const c of ["bash -c 'node scripts/owner-ok.ts a b c'", 'git config --global --unset core.hooksPath', 'git config set core.hooksPath x', 'x=$(git config core.hooksPath /dev/null)',
+    'git -C . -c core.hooksPath=x commit -m y', 'git --no-pager commit --no-verify -m x', 'cat /Users/synthetic/.config/hermes/', 'FOO=1 HERMES_ALLOWLIST=/tmp/a git push']) blocked(c);
+});
+
+test('a stamp line is refused only in a ledger (a top-level .md), not in a seat report under it', () => {
+  const stamp = 'owner-ok device 2026-12-12T00:00:00.000Z a.md "ok"\n';
+  assert.equal(edit('Write', { file_path: '/r/.superpowers/pipeline/a/fix-report.md', content: stamp }), null);
+  assert.match(edit('Write', { file_path: '/r/.superpowers/pipeline/a.md', content: stamp }) ?? '', /^agent-guard:/);
+});

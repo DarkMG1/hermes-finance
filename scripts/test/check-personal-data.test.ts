@@ -168,3 +168,20 @@ test('a wrapped occurrence next to an allowlisted line that holds the term is st
   assert.deepEqual(findMessagePersonalData('paid Zorblax Bank and Zorblax\nBank today', terms, allow), [{ path: 'commit message', line: 2, kind: 'term', termIndex: 0 }]);
   assert.deepEqual(findMessagePersonalData('paid Zorblax Bank\nBank today', terms, allow), []);
 });
+
+test('a wrapped term is found whatever its case or a trailing punctuation mark', () => {
+  assert.equal(findMessagePersonalData('paid synthetic\nquill today', ['Synthetic Quill']).length, 1);
+  assert.equal(findMessagePersonalData('to synthquill\nwren', ['SynthQuill Wren']).length, 1);
+  assert.deepEqual(findMessagePersonalData('from Zorblax\nInc. today', ['Zorblax Inc.']), [{ path: 'commit message', line: 2, kind: 'term', termIndex: 0 }]);
+});
+
+test('a term wrapped across two lines of a file is found at its last line', () => {
+  assert.deepEqual(findPersonalData(f('README.md', 'we bank at\nZorblax\nBank since\n'), terms), [{ path: 'README.md', line: 3, kind: 'term', termIndex: 0 }]);
+  assert.deepEqual(findPersonalData(f('README.md', 'Zorblax\nmoss\nBank\n'), terms), []);
+});
+
+test('BOM-less UTF-16 decodes when its NULs sit at alternating offsets; other NUL files stay binary', () => {
+  assert.equal(decodeText(Buffer.from('Zorblax Bank', 'utf16le')), 'Zorblax Bank');
+  assert.equal(decodeText(Buffer.from('Zorblax Bank', 'utf16le').swap16()), 'Zorblax Bank');
+  assert.equal(decodeText(Buffer.from([0, 0, 1, 2])), '');
+});

@@ -34,7 +34,7 @@ export function remoteName(remote: string, git: Git): string {
   if (!name) throw new Error('personal-data check: push refused, push to a named remote');
   // the fetch side's refs count as public, so they must be the push side's
   const url = (a: string[]) => git(['remote', 'get-url', ...a, name]).trim();
-  if (url([]) !== url(['--push'])) throw new Error(`personal-data check: push refused, ${name} pushes somewhere other than it fetches from`);
+  if (url([]) !== url(['--push', '--all'])) throw new Error(`personal-data check: push refused, ${name} pushes somewhere other than it fetches from`);
   return name;
 }
 
@@ -69,7 +69,8 @@ export function commitFiles(sha: string, git: Git): { path: string; content: str
     for (const l of sec.split('\n')) {
       const hunk = l.match(/^@@+ (?:-\S+ )+\+(\d+)/);
       if (hunk) at = Number(hunk[1]);
-      else if (at && l.startsWith('+')) lines[at++ - 1] = l.slice(1).replace(/\0/g, '');
+      // NULs dropped (UTF-16 ASCII) and as spaces (NUL-separated fields), so either form keeps its word boundaries
+      else if (at && l.startsWith('+')) lines[at++ - 1] = `${l.slice(1).replace(/\0/g, '')}\t${l.slice(1).replace(/\0/g, ' ')}`;
     }
     return { path, content: Array.from(lines, (l) => l ?? '').join('\n') };
   });
@@ -116,7 +117,8 @@ export function scanPush(remote: string, refs: PushRef[], git: Git, terms: strin
     }
     for (const sha of outgoingCommits(r, name, git)) out.push(...scanCommit(sha, git, terms, allow));
     out.push(...scan('ref name', r.remoteRef.replace(/^refs\/(heads|tags)\//, '')), ...tagOut);
-    if (!/^refs\/tags\/[vV]/.test(r.remoteRef)) continue;
+    // every tag is a release tag: one without the v (2.6.0) would skip the release check
+    if (!r.remoteRef.startsWith('refs/tags/')) continue;
     const v = r.remoteRef.match(/^refs\/tags\/v(\d+\.\d+\.\d+)$/);
     if (!v) out.push(`${r.remoteRef}: push refused, release tags are vX.Y.Z`);
     else if (obj === r.localSha) out.push(`${r.remoteRef}: push refused, a release tag must be annotated (git tag -s)`);

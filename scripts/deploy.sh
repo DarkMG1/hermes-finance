@@ -17,7 +17,8 @@ SHA="$(git rev-parse HEAD)"
 # only what is on GitHub's main ships: a local commit with a PR-like subject cannot pass the gate
 git fetch -q origin main
 # first-parent: a merged branch's inner commit (main^2) is on main but never went through a merge on its own
-git rev-list --first-parent refs/remotes/origin/main | grep -qx "$SHA" || { echo "deploy: $SHA is not on origin/main's first-parent line" >&2; exit 1; }
+# grep reads to the end (no -q): an early exit would SIGPIPE rev-list and fail the pipeline under pipefail
+git rev-list --first-parent refs/remotes/origin/main | grep -Fx "$SHA" >/dev/null || { echo "deploy: $SHA is not on origin/main's first-parent line" >&2; exit 1; }
 echo "deploy: $SHA -> $HOST"
 
 # shellcheck disable=SC2016 # $HOME must expand on the host, not here

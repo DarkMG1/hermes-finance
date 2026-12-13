@@ -269,7 +269,7 @@ test('refusal: every gh api write is refused; only a standalone GET or a graphql
   for (const a of [['api', '-X=PUT', 'repos/o/r/pulls/1/merge'], ['api', '-X=DELETE', 'repos/o/r/git/refs/tags/v1'], ['api', '-X', 'GET', 'search/issues', '-f', 'q=x'],
     ['api', 'repos/o/r/issues', '-f', 'title=x', '-tXGET'], ['api', 'repos/o/r/labels', '-f', '-X=GET'], ['api', 'repos/o/r/labels', '-fX=GET'], ['api', 'x', '--template', '-XGET', '-f', 'a=b'],
     ['api', 'x', '-q', '--method=GET', '--raw-field', 'a=b'], ['api', 'x', '--input', 'f.json'], ['api', 'x', '-iX', 'POST'], ['api', 'x', '--field', 'a=b'],
-    ['api', 'graphql', '-f', 'query=mutation{a}'], ['api', 'graphql', '-F', 'query=@q.graphql'], ['api', 'graphql', '-f', 'query={a}', '-f', 'owner=x'], ['api', 'graphql', '-fquery={a}']]) assert.ok(refusal(a), a.join(' '));
+    ['api', 'graphql', '-f', 'query=mutation{a}'], ['api', 'graphql', '-F', 'query=@q.graphql'], ['api', 'graphql', '-f', 'query={a}', '--input', 'q.json']]) assert.ok(refusal(a), a.join(' '));
   for (const a of [['api', 'repos/o/r/pulls/3'], ['api', '-X', 'GET', 'search/issues'], ['api', '--method=GET', 'x'], ['api', '--paginate', 'graphql', '-f', 'query={a}'],
     ['api', '-H', 'Accept: x', 'graphql', '-F', 'query={viewer{login}}'], ['api', 'x', '-q', '.[] | .name']]) assert.equal(refusal(a), null, a.join(' '));
   assert.equal(command(['pr', '--draft', 'create']), 'pr create');
@@ -348,4 +348,10 @@ test('CLI refuses a one-word CamelCase term glued into a PR title', (t) => {
   const r = cli(t, ['pr', 'create', '--title', 'fix zorblaxbankRate'], '', { HERMES_DENYLIST: join(d, 'deny.txt') });
   assert.equal(r.status, 1);
   assert.match(r.stderr, /personal data/);
+});
+
+test('graphql queries with variables, header flags with X and -i read; editor flags skip text values', () => {
+  for (const a of [['api', 'graphql', '-f', 'query=query($n:Int!){a(n:$n)}', '-F', 'n=3'], ['api', 'graphql', '--raw-field', 'query={a}'], ['api', '-HX-GitHub-Api-Version:2022-11-28', 'repos/o/r'],
+    ['api', '-H', 'X-Y: 1', 'repos/o/r'], ['api', '-i', 'graphql', '-f', 'query={a}'], ['pr', 'create', '--body', '-performance fix'], ['pr', 'create', '-rdevops'], ['pr', 'create', '-pengineering']]) assert.equal(refusal(a), null, a.join(' '));
+  for (const a of [['api', 'graphql', '-f', 'query=mutation{a}', '-F', 'n=3'], ['api', '-HX-Y:1', '-X', 'POST', 'x'], ['pr', 'create', '-de'], ['pr', 'review', '3', '-re']]) assert.ok(refusal(a), a.join(' '));
 });
