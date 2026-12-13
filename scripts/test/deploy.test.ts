@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -287,4 +287,41 @@ test('deploy gate: a long first-parent line does not break the pipe (grep reads 
   const r = runGate(`/home/synthetic/hermes/releases/${LIVE_SHA}`, { out: 'pipeline: ok' }, {}, 'first-parent', 3000);
   assert.match(r.stderr, /upload-reached/, r.stderr);
   assert.equal(r.nodeArgs, `scripts/pipeline-check.ts deploy ${LIVE_SHA} ${r.sha}`);
+});
+
+test('the remote step refuses when another deploy holds the lock or current moved since the gate', () => {
+  const remote = deploy.slice(deploy.indexOf("<<'REMOTE'\n") + 10, deploy.lastIndexOf('\nREMOTE'));
+  const dir = mkdtempSync(join(tmpdir(), 'hermes-race-'));
+  try {
+    const bin = join(dir, 'bin');
+    mkdirSync(join(dir, 'hermes', 'releases'), { recursive: true });
+    mkdirSync(bin);
+    // macOS has no flock; stand in for the host's util-linux one, free or held
+    writeFileSync(join(bin, 'flock'), '#!/bin/sh\nexit "$FLOCK_RC"\n');
+    chmodSync(join(bin, 'flock'), 0o755);
+    const link = join(dir, 'hermes', 'current');
+    const live = join(dir, 'hermes', 'releases', 'a'.repeat(40));
+    const run = (current: string, held = false) => {
+      rmSync(link, { force: true });
+      execFileSync('ln', ['-s', current, link]);
+      return spawnSync('bash', ['-s', 'b'.repeat(40), live], { encoding: 'utf8', input: remote, env: { PATH: `${bin}:/usr/bin:/bin`, HOME: dir, FLOCK_RC: held ? '1' : '0' } });
+    };
+    const moved = run(join(dir, 'hermes', 'releases', 'c'.repeat(40)));
+    assert.notEqual(moved.status, 0);
+    assert.match(moved.stderr, /current changed since the pipeline check/);
+    const busy = run(live, true);
+    assert.notEqual(busy.status, 0);
+    assert.match(busy.stderr, /another deploy is running/);
+    assert.equal(readlinkSync(link), live);
+    const same = run(live);
+    assert.match(same.stderr, /missing .*hermes\.env/);
+    // the upload takes the same lock, so a second deploy of the same sha cannot wipe the first one's unpacked tree
+    const upload = spawnSync('bash', ['-c', `SHA=${'b'.repeat(40)}; ${deploy.match(/^ {2}(echo "set -e;.*)$/m)![1]}`], { encoding: 'utf8' }).stdout;
+    const tmp = join(dir, 'hermes', 'releases', `${'b'.repeat(40)}.tmp`);
+    mkdirSync(tmp);
+    writeFileSync(join(tmp, 'marker'), '');
+    const up = spawnSync('bash', ['-s'], { encoding: 'utf8', input: upload, env: { PATH: `${bin}:/usr/bin:/bin`, HOME: dir, FLOCK_RC: '1' } });
+    assert.notEqual(up.status, 0);
+    assert.ok(existsSync(join(tmp, 'marker')));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

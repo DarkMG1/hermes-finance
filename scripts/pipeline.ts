@@ -96,7 +96,7 @@ export function checkLedger(l: Ledger, ev: Evidence, through?: string, releasePr
     if (id === 'review') checkReview(l, s, p, ev);
     if (s.mark !== 'x') continue;
     if (bound && id === 'fixes' && !HEAD.test(s.text)) p('fixes needs head=<sha>');
-    const open = [...s.text.matchAll(/\bopen=(\d+)\b/g)];
+    const open = [...s.text.matchAll(/\bopen\s*=\s*(\d+)\b/g)];
     if (id === 'fixes' && !(open.length && open.every((m) => Number(m[1]) === 0)) && !ok('fixes')) p('fixes needs open=0 or owner-ok fixes');
     if (id === 'ci') {
       if (l.pr === null) p('ci needs pr');
@@ -140,7 +140,12 @@ export function checkRelease(version: string, ledgers: Ledger[], ev: Evidence, p
   const rel = mine.filter((l) => l.kind === 'release');
   const out = mine.filter(coded).flatMap((l) => checkLedger(l, ev, 'merge'));
   if (rel.length !== 1) out.push(`pipeline: release ${version} has ${rel.length === 0 ? 'no release ledger' : `${rel.length} release ledgers`}`);
-  else out.push(...checkLedger(rel[0]!, ev, 'tag', () => prs));
+  else {
+    out.push(...checkLedger(rel[0]!, ev, 'tag', () => prs));
+    // prs is newest first; the release device check covers only what merged up to the release PR
+    const r = rel[0]!.pr;
+    if (r !== null && prs.includes(r) && prs[0] !== r) out.push(`pipeline: PR #${prs[0]} merged after the release PR; bump and device-check again`);
+  }
   // an empty range would prove every n/a; a tag on a stale main leaves the release's own PRs out
   if (!prs.length) out.push(`pipeline: release ${version} has no PRs since the previous release tag`);
   for (const l of mine) if (l.pr !== null && !prs.includes(l.pr)) out.push(`pipeline: PR #${l.pr} of release ${version} is not in the tagged range`);

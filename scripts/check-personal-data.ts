@@ -5,8 +5,8 @@ import { join } from 'node:path';
 
 export type Finding = { path: string; line: number; kind: 'term' | 'email' | 'docs' | 'file'; termIndex?: number };
 
-// the last label starts with a letter, so node@24.18.0 and checkout@v7.0.1 are not addresses
-const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z][A-Za-z0-9-]*(?![A-Za-z0-9-]|\.[A-Za-z0-9])/g;
+// the last label starts with a letter and has 2+ characters, so node@24.18.0, checkout@v7.0.1 and binary noise like x@Y.h are not addresses
+const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z][A-Za-z0-9-]+(?![A-Za-z0-9-]|\.[A-Za-z0-9]{2})/g;
 const ALLOWED_EMAIL = /(@users\.noreply\.github\.com|@example\.com|@example\.org|\.test)$|^noreply@github\.com$/i;
 const alnum = (c: string | undefined) => c !== undefined && /[A-Za-z0-9]/.test(c);
 

@@ -333,3 +333,15 @@ test('release device n/a: project.yml is exempt only in the release\'s own PR', 
   const e = ev({ prFiles: (n) => (n === 129 ? ['app-ios/project.yml'] : []) });
   assert.deepEqual(checkLedger(r, e, 'tag', () => [129, 130]), ['pipeline: x.md: device waived without owner-ok waive-device']);
 });
+
+test('checkRelease: a PR merged after the release PR is refused', () => {
+  const r = parseLedger('r/x.md', build('release', {}, [], ['release: 2.6.0', 'pr: 120']));
+  const a = parseLedger('a/x.md', build('feature', {}, [], ['release: 2.6.0', 'pr: 120']));
+  const f = parseLedger('f/x.md', build('feature', {}, [], ['release: 2.6.0', 'pr: 121']));
+  assert.deepEqual(checkRelease('2.6.0', [r, a], ev(), [120]), []);
+  assert.deepEqual(checkRelease('2.6.0', [r, a, f], ev(), [121, 120]), ['pipeline: PR #121 merged after the release PR; bump and device-check again']);
+});
+
+test('fixes: a spaced open= count still counts', () => {
+  assert.ok(check(build('feature', { fixes: `- [x] fixes: open=0 later open= 3 head=${HEAD}` })).includes('pipeline: x.md: fixes needs open=0 or owner-ok fixes'));
+});

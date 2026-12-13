@@ -265,3 +265,9 @@ test('R3: an allowlisted BOM-less UTF-16 line also clears its own runs', () => {
   assert.deepEqual(scan(new Set(['u.txt\tcafé Zorblax Bank'])), []);
   assert.equal(scan().length, 1);
 });
+
+test('a one-letter top-level domain is no address (binary noise); two letters still are', () => {
+  for (const t of [`&d${AT}Y.h`, `a${AT}b.c`, `quill${AT}example.com`]) assert.deepEqual(findPersonalData(f('a.ts', t), []), [], t);
+  for (const t of ['node@24.18.0', 'actions/checkout@v7.0.1']) assert.deepEqual(findPersonalData(f('a.ts', t), []), [], t);
+  for (const t of [`someone${AT}corp.io`, `bob${AT}corp.com.I think`, `a.b${AT}mail.example.co.uk`, `x${AT}y.museum`]) assert.equal(findPersonalData(f('a.ts', t), []).length, 1, t);
+});

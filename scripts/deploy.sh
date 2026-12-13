@@ -42,15 +42,20 @@ fi
 
 # bash reads a piped script a byte at a time, so tar gets the archive that follows the first line
 {
-  echo "set -e; d=\"\$HOME/hermes/releases/$SHA.tmp\"; rm -rf \"\$d\"; mkdir -p \"\$d\"; exec tar -x -C \"\$d\""
+  # the remote step's lock: a second deploy of the same sha must not wipe this one's unpacked tree
+  echo "set -e; mkdir -p \"\$HOME/hermes/releases\"; exec 9>\"\$HOME/hermes/.deploy.lock\"; flock -n 9 || { echo 'deploy: another deploy is running' >&2; exit 1; }; d=\"\$HOME/hermes/releases/$SHA.tmp\"; rm -rf \"\$d\"; mkdir -p \"\$d\"; exec tar -x -C \"\$d\""
   git archive --format=tar "$SHA" package.json package-lock.json .nvmrc shared server ops
 } | "${SSH[@]}"
 
-"${SSH[@]}" "$SHA" <<'REMOTE'
+"${SSH[@]}" "$SHA" "$live" <<'REMOTE'
 set -euo pipefail
 sha="$1"
 root="$HOME/hermes"
 rel="$root/releases/$sha"
+# held to the end: a second deploy gated against the same live release must not switch current back
+exec 9>"$root/.deploy.lock"
+flock -n 9 || { echo "deploy: another deploy is running" >&2; exit 1; }
+[ "$(readlink "$root/current" 2>/dev/null || true)" = "${2:-}" ] || { echo "deploy: current changed since the pipeline check; rerun" >&2; exit 1; }
 envfile="$HOME/.config/hermes/hermes.env"
 test -f "$envfile" || { echo "deploy: missing $envfile" >&2; exit 1; }
 # before anything changes: the service is installed and this user may restart it, so a failure later lands in the rollback
