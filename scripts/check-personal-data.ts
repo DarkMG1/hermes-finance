@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-type Finding = { path: string; line: number; kind: 'term' | 'email' | 'docs' | 'file'; termIndex?: number };
+export type Finding = { path: string; line: number; kind: 'term' | 'email' | 'docs' | 'file'; termIndex?: number };
 
 const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
 const ALLOWED_EMAIL = /(@users\.noreply\.github\.com|@example\.com|@example\.org|\.test)$/i;
@@ -25,9 +25,15 @@ export function parseDenylist(text: string): string[] {
     .filter((l) => l && !l.startsWith('#'));
 }
 
+// '<path>\t<exact line text>' per entry; one trailing \r is dropped, as on scanned lines
+export function parseAllowlist(text: string): Set<string> {
+  return new Set(text.split('\n').map((l) => l.replace(/\r$/, '')).filter((l) => l && !l.startsWith('#')));
+}
+
 export function findPersonalData(
   files: { path: string; content: string }[],
   terms: string[],
+  allow: Set<string> = new Set(),
 ): Finding[] {
   const out: Finding[] = [];
   for (const { path, content } of files) {
@@ -35,6 +41,7 @@ export function findPersonalData(
     if (/\.(csv|pdf|age|db|sqlite\w*)$/i.test(path)) out.push({ path, line: 0, kind: 'file' });
     content.split('\n').forEach((text, i) => {
       const line = i + 1;
+      if (allow.has(`${path}\t${text.replace(/\r$/, '')}`)) return;
       terms.forEach((term, termIndex) => {
         if (term && hasTerm(text, term)) out.push({ path, line, kind: 'term', termIndex });
       });
@@ -46,8 +53,27 @@ export function findPersonalData(
   return out;
 }
 
-export function findMessagePersonalData(message: string, terms: string[]): Finding[] {
-  return findPersonalData([{ path: 'commit message', content: message }], terms);
+export function findMessagePersonalData(message: string, terms: string[], allow?: Set<string>): Finding[] {
+  return findPersonalData([{ path: 'commit message', content: message }], terms, allow);
+}
+
+export function formatFinding(f: Finding): string {
+  if (f.kind === 'docs') return `${f.path}: docs/ must never be committed`;
+  if (f.kind === 'file') return `${f.path}: statements, exports, backups and databases must never be committed`;
+  if (f.kind === 'email') return `${f.path}:${f.line}: email address`;
+  return `${f.path}:${f.line}: personal data (term #${f.termIndex})`;
+}
+
+// Throws on a missing or empty denylist; a missing allowlist is an empty one.
+export function loadLists(): { terms: string[]; allow: Set<string> } {
+  const denylist =
+    process.env['HERMES_DENYLIST'] ?? join(homedir(), '.config', 'hermes', 'personal-denylist.txt');
+  if (!existsSync(denylist)) throw new Error(`personal-data check: denylist not found at ${denylist}`);
+  const terms = parseDenylist(readFileSync(denylist, 'utf8'));
+  if (!terms.length) throw new Error(`personal-data check: denylist at ${denylist} has no terms`);
+  const allowlist =
+    process.env['HERMES_ALLOWLIST'] ?? join(homedir(), '.config', 'hermes', 'personal-allowlist.txt');
+  return { terms, allow: existsSync(allowlist) ? parseAllowlist(readFileSync(allowlist, 'utf8')) : new Set() };
 }
 
 function stagedFiles(): { path: string; content: string }[] {
@@ -66,31 +92,23 @@ function stagedFiles(): { path: string; content: string }[] {
 }
 
 function main(): void {
-  const denylist =
-    process.env['HERMES_DENYLIST'] ?? join(homedir(), '.config', 'hermes', 'personal-denylist.txt');
-  if (!existsSync(denylist)) {
-    console.log(`personal-data check: denylist not found at ${denylist}`);
+  let lists: ReturnType<typeof loadLists>;
+  try {
+    lists = loadLists();
+  } catch (e) {
+    console.log((e as Error).message);
     process.exit(1);
   }
-  const terms = parseDenylist(readFileSync(denylist, 'utf8'));
-  if (!terms.length) {
-    console.log(`personal-data check: denylist at ${denylist} has no terms`);
-    process.exit(1);
-  }
+  const { terms, allow } = lists;
   const messageFile = process.argv[2] === '--message' ? process.argv[3] : undefined;
   if (process.argv[2] === '--message' && !messageFile) {
     console.log('personal-data check: --message needs a file');
     process.exit(1);
   }
   const findings = messageFile
-    ? findMessagePersonalData(readFileSync(messageFile, 'utf8'), terms)
-    : findPersonalData(stagedFiles(), terms);
-  for (const f of findings) {
-    if (f.kind === 'docs') console.log(`${f.path}: docs/ must never be committed`);
-    else if (f.kind === 'file') console.log(`${f.path}: statements, exports, backups and databases must never be committed`);
-    else if (f.kind === 'email') console.log(`${f.path}:${f.line}: email address`);
-    else console.log(`${f.path}:${f.line}: personal data (term #${f.termIndex})`);
-  }
+    ? findMessagePersonalData(readFileSync(messageFile, 'utf8'), terms, allow)
+    : findPersonalData(stagedFiles(), terms, allow);
+  for (const f of findings) console.log(formatFinding(f));
   if (findings.length) process.exit(1);
   console.log('personal-data check: clean');
 }

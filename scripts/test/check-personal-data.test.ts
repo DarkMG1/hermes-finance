@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { findMessagePersonalData, findPersonalData, parseDenylist } from '../check-personal-data.ts';
+import { findMessagePersonalData, findPersonalData, parseAllowlist, parseDenylist } from '../check-personal-data.ts';
 
 const terms = ['Zorblax Bank', 'Quentin Example', 'cafe'];
 const AT = '@';
@@ -75,4 +75,22 @@ test('commit message is checked for terms and emails, reported by line without t
     { path: 'commit message', line: 4, kind: 'email' },
   ]);
   assert.deepEqual(findMessagePersonalData('feat: synthetic only', terms), []);
+});
+
+test('allowlisted exact line is dropped, same term on another line is not', () => {
+  const allow = parseAllowlist('# owner ok\n\na.ts\tsee Zorblax Bank docs\n');
+  const res = findPersonalData(f('a.ts', 'see Zorblax Bank docs\nZorblax Bank again'), terms, allow);
+  assert.deepEqual(res, [{ path: 'a.ts', line: 2, kind: 'term', termIndex: 0 }]);
+  assert.equal(findPersonalData(f('b.ts', 'see Zorblax Bank docs'), terms, allow).length, 1);
+  assert.deepEqual(findMessagePersonalData('see Zorblax Bank docs', terms, parseAllowlist('commit message\tsee Zorblax Bank docs')), []);
+});
+
+test('CRLF line matches its allow entry', () => {
+  const allow = parseAllowlist('a.ts\tsee Zorblax Bank\r\n');
+  assert.deepEqual(findPersonalData(f('a.ts', 'see Zorblax Bank\r\nx\r\n'), terms, allow), []);
+});
+
+test('trailing space must match exactly', () => {
+  const allow = parseAllowlist('a.ts\tsee Zorblax Bank\n');
+  assert.equal(findPersonalData(f('a.ts', 'see Zorblax Bank '), terms, allow).length, 1);
 });
