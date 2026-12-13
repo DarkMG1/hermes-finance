@@ -185,3 +185,23 @@ test('BOM-less UTF-16 decodes when its NULs sit at alternating offsets; other NU
   assert.equal(decodeText(Buffer.from('Zorblax Bank', 'utf16le').swap16()), 'Zorblax Bank');
   assert.equal(decodeText(Buffer.from([0, 0, 1, 2])), '');
 });
+
+test('a term ending in punctuation is found over a CRLF wrap or an indented next line', () => {
+  for (const s of ['Zorblax\r\nInc. today', 'Zorblax\n  Inc. today']) assert.equal(findPersonalData(f('a.md', s), ['Zorblax Inc.']).length, 1, JSON.stringify(s));
+});
+
+test('a term wrapped inside a comment or quote block is found past the next line\'s marker', () => {
+  for (const s of ['# paid Zorblax\n# Bank today', ' * paid Zorblax\n * Bank today', '> paid Zorblax\n> Bank today', '| paid Zorblax\n| Bank today', '// paid Zorblax\n// Bank today']) {
+    assert.deepEqual(findPersonalData(f('a.md', s), terms), [{ path: 'a.md', line: 2, kind: 'term', termIndex: 0 }], s);
+  }
+});
+
+test('BOM-less UTF-16 with a few off-parity NULs (U+3000, an emoji) still decodes', () => {
+  for (const s of ['Zorblax Bank　ok', 'Zorblax Bank \u{1F600} ok']) {
+    assert.equal(decodeText(Buffer.from(s, 'utf16le')), s);
+    assert.equal(decodeText(Buffer.from(s, 'utf16le').swap16()), s);
+  }
+  assert.equal(decodeText(Buffer.from([0x41, 0, 0x42])), '');
+  assert.equal(decodeText(Buffer.from('ok\0\nZorblax Bank\n')), '');
+  assert.equal(decodeText(Buffer.from('ok\0\nZorblax Bank\n\n')), '');
+});

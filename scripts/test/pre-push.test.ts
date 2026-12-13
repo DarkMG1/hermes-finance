@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { commitFiles, outgoingCommits, parsePushLines, scanCommit, scanPush, type PushRef } from '../pre-push.ts';
+import { commitFiles, outgoingCommits, parsePushLines, scanCommit, scanPush, scanTag, type PushRef } from '../pre-push.ts';
 
 const terms = ['Zorblax Bank', 'Quentin Example'];
 const ZERO = '0'.repeat(40);
@@ -368,4 +368,65 @@ test('a second push URL other than the fetch URL is refused', (t) => {
   git(['remote', 'set-url', '--add', '--push', 'origin', url]);
   git(['remote', 'set-url', '--add', '--push', 'origin', join(root, 'elsewhere.git')]);
   assert.throws(() => scanPush('origin', [branchRef('feat', head)], git, terms, new Set(), noRelease), /pushes somewhere other than it fetches from/);
+});
+
+test('added lines are scanned as written: allowlist kept, no seam, wraps over three lines and over NUL fields found', (t) => {
+  const { git, commit, dir } = repo(t);
+  const a = commit('a.txt', 'see Zorblax Bank docs\n');
+  assert.deepEqual(scanCommit(a, git, terms, new Set(['a.txt\tsee Zorblax Bank docs'])), []);
+  assert.deepEqual(scanCommit(commit('b.txt', 'Bank fees went to Zorblax\n'), git, terms), []);
+  const c = commit('c.txt', 'x Synthetic\nWren\nMoss y\n');
+  assert.deepEqual(scanCommit(c, git, ['Synthetic Wren Moss']), [`${S(c)} c.txt:3: personal data (term #0)`]);
+  writeFileSync(join(dir, '.gitattributes'), '*.dat diff\n');
+  const f = commit('f.dat', 'field\0zorblax\nbank\0paid\n');
+  assert.deepEqual(scanCommit(f, git, terms), [`${S(f)} f.dat:2: personal data (term #0)`]);
+  writeFileSync(join(dir, 'u.dat'), Buffer.from('paid Zorblax\nBank today\n', 'utf16le'));
+  const u = commit('z.txt', 'clean\n');
+  assert.deepEqual(scanCommit(u, git, terms, undefined, true), [`${S(u)} file#1:2: personal data (term #0)`]);
+});
+
+test('file names, identity lines and tag header lines are not joined into a wrapped term', (t) => {
+  const { git, dir } = repo(t);
+  mkdirSync(join(dir, 'A'));
+  mkdirSync(join(dir, 'Wren'));
+  writeFileSync(join(dir, 'A', 'Synthetic'), 'clean\n');
+  writeFileSync(join(dir, 'Wren', 'index.md'), 'clean\n');
+  git(['add', '-A']);
+  git(['-c', 'user.name=Pat Synthetic', '-c', 'user.email=wren@example.com', 'commit', '-q', '-m', 'two files']);
+  const head = git(['rev-parse', 'HEAD']).trim();
+  assert.deepEqual(scanCommit(head, git, ['Synthetic Wren']), []);
+  git(['-c', 'user.name=Wren', 'tag', '-a', 'x-Synthetic', '-m', 'clean']);
+  assert.deepEqual(scanTag(git(['rev-parse', 'x-Synthetic']).trim(), git, ['Synthetic Wren']).out, []);
+});
+
+test('an added line that completes a term with an unchanged neighbour is found; unchanged lines alone are not', (t) => {
+  const { git, commit } = repo(t);
+  commit('r.md', 'intro Zorblax\n');
+  const b = commit('r.md', 'intro Zorblax\nBank end\n');
+  assert.deepEqual(scanCommit(b, git, terms), [`${S(b)} r.md:2: personal data (term #0)`]);
+  commit('s.md', `old Zorblax Bank and x${AT}corp.io\nwraps Zorblax\nBank here\nlast\n`);
+  assert.deepEqual(scanCommit(commit('s.md', `old Zorblax Bank and x${AT}corp.io\nwraps Zorblax\nBank here\nlast\nnew clean line\n`), git, terms), []);
+});
+
+test('a binary file is scanned as its printable runs at pre-commit and pre-push; a run can be allowlisted', (t) => {
+  const { git, dir, root } = repo(t);
+  let seed = 7;
+  const noise = Buffer.from(Array.from({ length: 4096 }, () => (seed = (seed * 1103515245 + 12345) % 2 ** 31) >> 16 & 0xff));
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d]), noise]);
+  writeFileSync(join(dir, 'b.bin'), Buffer.concat([png.subarray(0, 12), Buffer.from('xx\0Zorblax Bank\0yy\0Zorblax\0Bank\0')]));
+  writeFileSync(join(dir, 'p.png'), png);
+  git(['add', '-A']);
+  const deny = join(root, 'deny.txt');
+  const allowFile = join(root, 'allow.txt');
+  writeFileSync(deny, 'Zorblax Bank\n');
+  const preCommit = () => spawnSync(process.execPath, [join(import.meta.dirname, '../check-personal-data.ts')], {
+    cwd: dir, encoding: 'utf8', env: { ...process.env, HERMES_DENYLIST: deny, HERMES_ALLOWLIST: allowFile },
+  }).stdout;
+  assert.equal(preCommit(), 'b.bin:1: personal data (term #0)\n');
+  writeFileSync(allowFile, 'b.bin\tZorblax Bank\n');
+  assert.equal(preCommit(), 'personal-data check: clean\n');
+  git(['commit', '-q', '-m', 'binaries']);
+  const head = git(['rev-parse', 'HEAD']).trim();
+  assert.deepEqual(scanCommit(head, git, terms), [`${S(head)} b.bin:1: personal data (term #0)`]);
+  assert.deepEqual(scanCommit(head, git, terms, new Set(['b.bin\tZorblax Bank'])), []);
 });
