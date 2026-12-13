@@ -32,7 +32,7 @@ const SHIPPED = ['server/', 'shared/', 'ops/', 'package.json', 'package-lock.jso
 const NA: Record<string, string[]> = { device: ['app-ios/'], deploy: SHIPPED, health: SHIPPED };
 // folders (ending in /) by prefix, files exactly
 const under = (f: string, d: string) => (d.endsWith('/') ? f.startsWith(d) : f === d);
-const HEAD = /\bhead=([0-9a-f]{40})\b/;
+const HEAD = /\bhead=(`|\*\*)?([0-9a-f]{40})\1(?!\w)/;
 
 export function parseLedger(path: string, text: string): Ledger {
   const head: Record<string, string> = {};
@@ -65,7 +65,7 @@ const stamps = (l: Ledger) => l.owner.filter((o) => o.ledger === basename(l.path
 // The commit ci and merge must be on: the owner's device stamp records it (owner-ok.ts writes head=); before the
 // device check, the head= the agent recorded on fixes.
 const reviewedHead = (l: Ledger) =>
-  stamps(l).findLast((o) => o.stage === 'device')?.head ?? l.stages.find((s) => s.id === 'fixes' && s.mark === 'x')?.text.match(HEAD)?.[1];
+  stamps(l).findLast((o) => o.stage === 'device')?.head ?? l.stages.find((s) => s.id === 'fixes' && s.mark === 'x')?.text.match(HEAD)?.[2];
 
 // releasePrs: the PRs merged in a release ledger's release, which may prove its deploy/health/device n/a (none: no proof).
 export function checkLedger(l: Ledger, ev: Evidence, through?: string, releasePrs?: () => number[] | undefined): string[] {
@@ -96,7 +96,7 @@ export function checkLedger(l: Ledger, ev: Evidence, through?: string, releasePr
     if (id === 'review') checkReview(l, s, p, ev);
     if (s.mark !== 'x') continue;
     if (bound && id === 'fixes' && !HEAD.test(s.text)) p('fixes needs head=<sha>');
-    const open = [...s.text.matchAll(/\bopen\s*=\s*(\S*?)[,.;)]*(?=\s|$)/gi)];
+    const open = [...s.text.matchAll(/\bopen\s*=\s*(\S*?)[,.;:!)\]"'`*_]*(?=\s|$)/gi)];
     if (id === 'fixes' && !(open.length && open.every((m) => /^0+$/.test(m[1]!))) && !ok('fixes')) p('fixes needs open=0 or owner-ok fixes');
     if (id === 'ci') {
       if (l.pr === null) p('ci needs pr');
@@ -119,7 +119,7 @@ function checkReview(l: Ledger, s: Stage, p: (m: string) => void, ev: Evidence) 
     const note = stamps(l).findLast((o) => o.stage === 'waive-review')?.note ?? '';
     const m = note.match(/\bseats=(\w+(?:\s*,\s*\w+)*)/);
     required = (m?.[1] ?? '').split(/\s*,\s*/).filter(Boolean);
-    if (required.length === 0 || /^\s*(?:,|and\b|&)/.test(note.slice(m!.index! + m![0].length)) || required.some((x) => !(SEATS as readonly string[]).includes(x))) {
+    if (required.length === 0 || new RegExp(String.raw`^\s*(?:(?:[,&+/]\s*|and\s+)(?:${SEATS.join('|')})\b|(?:${SEATS.join('|')})\b(?=\s*(?:$|[,&+/]|and\b)))`, 'i').test(note.slice(m!.index! + m![0].length)) || required.some((x) => !(SEATS as readonly string[]).includes(x))) {
       p('review waiver must name seats from the seat list (seats=a,b)');
       return;
     }

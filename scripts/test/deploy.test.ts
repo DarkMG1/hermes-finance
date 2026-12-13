@@ -316,8 +316,8 @@ test('the remote step refuses when another deploy holds the lock or current move
     const same = run(live);
     assert.match(same.stderr, /missing .*hermes\.env/);
     // the upload takes the same lock, so a second deploy of the same sha cannot wipe the first one's unpacked tree
-    const upload = spawnSync('bash', ['-c', `SHA=${'b'.repeat(40)}; ${deploy.match(/^ {2}(echo "set -e;.*)$/m)![1]}`], { encoding: 'utf8' }).stdout;
-    const tmp = join(dir, 'hermes', 'releases', `${'b'.repeat(40)}.tmp`);
+    const upload = spawnSync('bash', ['-c', `SHA=${'b'.repeat(40)}; tok=1.1; ${deploy.match(/^ {2}(echo "set -e;.*)$/m)![1]}`], { encoding: 'utf8' }).stdout;
+    const tmp = join(dir, 'hermes', 'releases', `${'b'.repeat(40)}.tmp.1.1`);
     mkdirSync(tmp);
     writeFileSync(join(tmp, 'marker'), '');
     const up = spawnSync('bash', ['-s'], { encoding: 'utf8', input: upload, env: { PATH: `${bin}:/usr/bin:/bin`, HOME: dir, FLOCK_RC: '1' } });
@@ -384,10 +384,9 @@ test('leftover staging dirs are removed under the lock and never count toward th
     const bin = join(dir, 'bin');
     mkdirSync(bin);
     writeFileSync(join(bin, 'npm'), '#!/bin/sh\n');
-    // macOS find has no -printf: pass every other arg to it and print '%T@ %p' with stat
-    writeFileSync(join(bin, 'find'), '#!/bin/bash\na=(); while [ $# -gt 0 ]; do if [ "$1" = -printf ]; then shift 2; else a+=("$1"); shift; fi; done\nexec /usr/bin/find "${a[@]}" -exec stat -f "%m %N" {} +\n');
+    // macOS find has no -printf: pass every other arg to it and print '%T@ %p' with BSD stat (on Linux the real GNU find runs)
+    if (process.platform === 'darwin') writeFileSync(join(bin, 'find'), '#!/bin/bash\na=(); while [ $# -gt 0 ]; do if [ "$1" = -printf ]; then shift 2; else a+=("$1"); shift; fi; done\nexec /usr/bin/find "${a[@]}" -exec stat -f "%m %N" {} +\n', { mode: 0o755 });
     chmodSync(join(bin, 'npm'), 0o755);
-    chmodSync(join(bin, 'find'), 0o755);
     const sha = 'f'.repeat(40);
     // r1..r5 older releases (r5 is the rollback target), then five failed uploads' leftovers, then this deploy's staging dir
     const names = ['r1', 'r2', 'r3', 'r4', 'r5', ...[1, 2, 3, 4, 5].map((n) => `${'e'.repeat(40)}.tmp.${n}`), `${sha}.tmp.9`];

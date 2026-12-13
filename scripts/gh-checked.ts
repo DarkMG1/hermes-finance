@@ -105,6 +105,7 @@ export function refusal(args: string[]): string | null {
   if (/^release (create|edit)$/.test(cmd) && args.some((a) => a.startsWith('--verify-tag='))) return 'gh-checked: --verify-tag cannot be turned off';
   // after --, gh reads flags as positionals and a value flag before it can take -- as its value; neither is checked
   if (SPECS[cmd] && args.includes('--')) return 'gh-checked: -- is not allowed with checked text';
+  if (cmd === 'pr merge' && hits(args).some((h) => h.flag === '--subject' || h.flag === '-t')) return 'gh-checked: merge with gh\'s default subject; deploy and tag find PRs by it';
   // an editor flag, alone or after the command's bool letters; text flag values are skipped
   const editor = cmd === 'pr review' ? /^-[acr]*e/ : /^(pr|issue) (create|edit|comment)$/.test(cmd) ? /^-[dfw]*e/ : null;
   const values = new Set(editor ? hits(args).map((h) => h.at) : []);
@@ -122,7 +123,7 @@ export function mergePr(args: string[]): number | null {
   return m ? Number(m[1] ?? m[2]) : null;
 }
 
-type Hit = { kind: Kind; at: number; from: number };
+type Hit = { kind: Kind; at: number; from: number; flag?: string };
 
 // Each hit: the arg index holding the value and the value's offset in that arg ('-dtX', '--body-file=x').
 function hits(args: string[]): Hit[] {
@@ -134,12 +135,12 @@ function hits(args: string[]): Hit[] {
   // a label's name is positional: any non-flag arg past the command words that is not a value flag's value
   if (NAMED.has(name)) args.forEach((a, i) => { if (i > at[1]! && !a.startsWith('-') && !LABEL_VALUE.has(args[i - 1]!) && !takesNext(args[i - 1]!, name)) out.push({ kind: 'inline', at: i, from: 0 }); });
   // eq: a '=' value is the value even when empty ('--body=' does not take the next arg)
-  const take = (kind: Kind, i: number, from: number, eq: boolean) => {
-    if (eq || from < args[i]!.length) out.push({ kind, at: i, from });
+  const take = (kind: Kind, i: number, from: number, eq: boolean, flag: string) => {
+    if (eq || from < args[i]!.length) out.push({ kind, at: i, from, flag });
     else if (i + 1 < args.length) {
       // gh would read a flag-like next arg as the value, and our parse would shift; '-' (stdin) is fine
       if (/^--?[A-Za-z][\w-]*(=.*)?$/.test(args[i + 1]!)) throw new Error(`gh-checked: write ${args[i]} as ${args[i]}=value when the value starts with -`);
-      out.push({ kind, at: i + 1, from: 0 });
+      out.push({ kind, at: i + 1, from: 0, flag });
     }
   };
   for (let i = 0; i < args.length && args[i] !== '--'; i++) {
@@ -148,14 +149,14 @@ function hits(args: string[]): Hit[] {
     const long = a.match(/^(--[^=]+)(=?)/);
     if (long) {
       const kind = flags.get(long[1]!);
-      if (kind) take(kind, i, long[2] ? long[0].length : a.length, !!long[2]);
+      if (kind) take(kind, i, long[2] ? long[0].length : a.length, !!long[2], long[1]!);
     } else if (/^-[^-]/.test(a)) {
       const [bools, values] = SHORT[name]!.split(' ') as [string, string];
       const j = lead(a, values.includes('h') ? bools : `${bools}h`);
       if (a[j] === '=') continue;
       if (a[j] && !values.includes(a[j])) throw new Error(`gh-checked: unknown short flag -${a[j]} in ${a}; write flags separately`);
       const kind = flags.get(`-${a[j]}`);
-      if (kind) take(kind, i, j + (a[j + 1] === '=' ? 2 : 1), a[j + 1] === '=');
+      if (kind) take(kind, i, j + (a[j + 1] === '=' ? 2 : 1), a[j + 1] === '=', `-${a[j]}`);
     } else continue;
     if (out.length > before && out.at(-1)!.at === i + 1) i++;
   }

@@ -368,7 +368,35 @@ test('review waiver: a seat list that runs on with and/& is refused', () => {
   }
 });
 
+test('review waiver: a list that goes on to another seat name is refused; other trailing words are fine', () => {
+  for (const note of ['seats=opus fable', 'seats=opus/fable', 'seats=opus+fable', 'seats=astra, opus + hydrogen', 'seats=astra, opus AND hydrogen']) {
+    assert.deepEqual(check(build('feature', { review: `- [-] review: opus=${hashes.opus}` }, [own('waive-review', note)])), ['pipeline: x.md: review waiver must name seats from the seat list (seats=a,b)'], note);
+  }
+  for (const note of ['seats=opus,fable and docs only', 'seats=opus,fable & nothing else']) {
+    assert.deepEqual(check(build('feature', { review: `- [-] review: opus=${hashes.opus}` }, [own('waive-review', note)])), ['pipeline: x.md: review missing fable'], note);
+  }
+});
+
 test('fixes: open=0 followed by punctuation, or 00, counts as 0; 0.5 does not', () => {
   for (const t of [`open=0, head=${HEAD}`, `(open=0) head=${HEAD}`, `open=0; head=${HEAD}`, `head=${HEAD} open=0.`, `open=00 head=${HEAD}`]) assert.deepEqual(check(build('feature', { fixes: `- [x] fixes: ${t}` })), [], t);
   for (const t of ['open=**3**', 'Open=3', 'open=0.5']) assert.deepEqual(check(build('feature', { fixes: `- [x] fixes: ${t} head=${HEAD}` })), ['pipeline: x.md: fixes needs open=0 or owner-ok fixes'], t);
+});
+
+test('review waiver: a reason that starts with a skipped seat\'s name after a space is fine', () => {
+  for (const note of ['seats=opus,astra mythos access is down today', 'seats=opus,astra Mythos unavailable']) {
+    assert.deepEqual(check(build('feature', { review: `- [-] review: opus=${hashes.opus}` }, [own('waive-review', note)])), ['pipeline: x.md: review missing astra'], note);
+  }
+});
+
+test('fixes: head= in backticks or bold parses to the sha; a malformed sha is refused', () => {
+  for (const h of [`\`${HEAD}\``, `**${HEAD}**`]) {
+    assert.deepEqual(check(build('feature', { fixes: `- [x] fixes: open=0 head=${h}` }), ev(), 'ci'), [], h);
+    assert.deepEqual(check(build('feature', { fixes: `- [x] fixes: open=0 head=${h}` }), ev({ prHead: () => '2'.repeat(40) }), 'ci'), ['pipeline: x.md: ci PR head is not the reviewed head (device stamp, else fixes)'], h);
+  }
+  for (const h of [`\`${HEAD.slice(1)}\``, `**${HEAD}x**`]) assert.deepEqual(check(build('feature', { fixes: `- [x] fixes: open=0 head=${h}` }), ev(), 'ci'), ['pipeline: x.md: fixes needs head=<sha>'], h);
+});
+
+test('fixes: open=0 in Markdown or before trailing marks counts as 0', () => {
+  for (const t of ['`open=0`', '**open=0**', 'open=0: all fixed', 'open=0]', 'open=0"']) assert.deepEqual(check(build('feature', { fixes: `- [x] fixes: ${t} head=${HEAD}` })), [], t);
+  for (const t of ['open=**3**', '`open=3`', 'Open=3', 'open=0.5', 'open=']) assert.deepEqual(check(build('feature', { fixes: `- [x] fixes: ${t} head=${HEAD}` })), ['pipeline: x.md: fixes needs open=0 or owner-ok fixes'], t);
 });

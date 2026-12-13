@@ -8,7 +8,7 @@ export type Finding = { path: string; line: number; kind: 'term' | 'email' | 'do
 // the last label starts with 2+ letters and no .digit follows, so node@24.18.0, checkout@v7.0.1, eslint@9.rc.1 and binary noise like x@Y.h
 // are not addresses (known miss: an address glued to .digits, bob@corp.com.2026)
 const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2}[A-Za-z0-9-]*(?![A-Za-z0-9-]|\.[A-Za-z0-9]{2}|\.[0-9])/g;
-const ALLOWED_EMAIL = /(@users\.noreply\.github\.com|@example\.com|@example\.org|\.test)$|^noreply@github\.com$/i;
+const ALLOWED_EMAIL = /(@users\.noreply\.github\.com|@example\.com|@example\.org|\.test)$|^noreply@github\.com$|^git@[\w.-]+$|@[1-9]x\.(?:png|jpe?g|pdf|heic)$/i;
 const alnum = (c: string | undefined) => c !== undefined && /[A-Za-z0-9]/.test(c);
 
 function countTerm(line: string, term: string): number {

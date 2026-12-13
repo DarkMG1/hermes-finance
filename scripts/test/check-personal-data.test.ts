@@ -123,6 +123,11 @@ test('version pins are not email addresses; real ones still are', () => {
   assert.equal(findPersonalData(f('a.ts', `x${AT}mail.corp2.io`), []).length, 1);
 });
 
+test('Retina image names and SSH clone URLs are not email addresses', () => {
+  for (const t of [`"filename" : "icon${AT}2x.png"`, `x${AT}3x.jpg`, `git clone git${AT}github.com:o/r.git`]) assert.deepEqual(findPersonalData(f('a.ts', t), []), [], t);
+  assert.equal(findPersonalData(f('a.ts', `bob${AT}corp.io`), []).length, 1);
+});
+
 test('GitHub\'s noreply address is allowed', () => {
   assert.deepEqual(findPersonalData(f('a.ts', `noreply${AT}github.com`), []), []);
   assert.equal(findPersonalData(f('a.ts', `someone${AT}github.com`), []).length, 1);

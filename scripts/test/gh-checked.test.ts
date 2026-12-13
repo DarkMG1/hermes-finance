@@ -85,6 +85,11 @@ test('mergePr reads exactly one PR number or URL past text flag values', () => {
   assert.equal(mergePr(['pr', 'merge', 'feat/x']), null);
 });
 
+test('pr merge refuses a custom subject, also inside a short-flag cluster', () => {
+  for (const a of [['--subject', 'S'], ['--subject=S'], ['-t', 'S'], ['-dst=S'], ['-stS']]) assert.equal(refusal(['pr', 'merge', '3', ...a]), 'gh-checked: merge with gh\'s default subject; deploy and tag find PRs by it', a.join(' '));
+  for (const a of [['--squash', '--body', 'B'], ['-bt'], ['-sb', 't']]) assert.equal(refusal(['pr', 'merge', '3', ...a]), null, a.join(' '));
+});
+
 test('merge, close, reopen, repo edit and label text is checked', () => {
   assert.deepEqual(messageArgs(['pr', 'merge', '3', '-t', 'S', '--body=B', '-F', 'f']), { inline: ['S', 'B'], files: ['f'], stdin: false });
   for (const c of [['pr', 'close'], ['pr', 'reopen'], ['issue', 'close'], ['issue', 'reopen']]) {
