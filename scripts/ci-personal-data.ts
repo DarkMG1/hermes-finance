@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { findMessagePersonalData, formatFinding, loadLists } from './check-personal-data.ts';
-import { names, scanCommit } from './pre-push.ts';
+import { scanCommit } from './pre-push.ts';
 
 type Texts = { path: string; content: string }[];
 type Ev = {
@@ -9,6 +9,9 @@ type Ev = {
   issue?: { title?: unknown; body?: unknown };
   comment?: { body?: unknown };
   review?: { body?: unknown };
+  release?: { name?: unknown; body?: unknown; tag_name?: unknown };
+  ref?: unknown; before?: unknown; after?: unknown; deleted?: unknown;
+  repository?: { default_branch?: unknown };
 };
 const bad = (why: string) => new Error(`personal-data check: malformed event, ${why}`);
 
@@ -23,10 +26,18 @@ export function eventTexts(event: unknown): { texts: Texts; range: [string, stri
   else if (e.pull_request) {
     const { title, body, head, base } = e.pull_request;
     if (typeof head?.ref !== 'string' || typeof head.sha !== 'string' || typeof base?.sha !== 'string') throw bad('pull_request lacks head or base');
-    pairs = [['PR title', title], ['PR body', body], ['branch name', names([head.ref])]];
+    pairs = [['PR title', title], ['PR body', body], ['branch name', head.ref]];
     range = [base.sha, head.sha];
   } else if (e.issue) pairs = [['issue title', e.issue.title], ['issue body', e.issue.body]];
-  else throw bad('no scannable text');
+  else if (e.release) pairs = [['release name', e.release.name], ['release notes', e.release.body], ['tag name', e.release.tag_name]];
+  else if (typeof e.ref === 'string') {
+    // a push: the ref name, and the commits it adds (a new ref: those not on the default branch)
+    const { before, after, deleted } = e;
+    const main = e.repository?.default_branch;
+    if (typeof before !== 'string' || typeof after !== 'string' || typeof main !== 'string') throw bad('push lacks before, after or repository');
+    pairs = [['ref name', e.ref.replace(/^refs\/(heads|tags)\//, '')]];
+    if (deleted !== true) range = [/^0+$/.test(before) ? `refs/remotes/origin/${main}` : before, after];
+  } else throw bad('no scannable text');
   return { texts: pairs.flatMap(([path, content]) => (typeof content === 'string' ? [{ path, content }] : [])), range };
 }
 
@@ -34,7 +45,7 @@ export function scanEvent(event: unknown, git: (a: string[]) => string, terms: s
   if (!terms.length) throw new Error('personal-data check: denylist is empty');
   const { texts, range } = eventTexts(event); // no allowlist in CI
   const out = texts.flatMap((t) => findMessagePersonalData(t.content, terms).map((f) => formatFinding({ ...f, path: t.path })));
-  if (range) for (const sha of git(['rev-list', `${range[0]}..${range[1]}`]).split('\n').filter(Boolean)) out.push(...scanCommit(sha, git, terms));
+  if (range) for (const sha of git(['rev-list', `${range[0]}..${range[1]}`]).split('\n').filter(Boolean)) out.push(...scanCommit(sha, git, terms, undefined, true));
   return out;
 }
 

@@ -1,29 +1,34 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { OWNER_STAGES, STAGES, checkDeploy, checkLedger, checkRelease, parseLedger, SEATS, type Evidence, type Kind } from '../pipeline.ts';
+import { OWNER_STAGES, STAGES, checkDeploy, checkLedger, checkMerge, checkRelease, parseLedger, SEATS, type Evidence, type Kind } from '../pipeline.ts';
 
 const H = (c: string) => c.repeat(64);
 const hashes: Record<string, string> = { mythos: H('a'), opus: H('b'), fable: H('c'), astra: H('d'), hydrogen: H('e') };
+const HEAD = '1'.repeat(40);
 const ev = (o: Partial<Evidence> = {}): Evidence => ({
   seatHash: (_p, seat) => hashes[seat] ?? null,
   prMerged: () => true,
   prChecksGreen: () => true,
-  prTouchesApp: () => true,
+  prFiles: () => ['app-ios/a.swift', 'server/a.ts'],
+  prHead: () => HEAD,
   ...o,
 });
+const noApp = (): Partial<Evidence> => ({ prFiles: () => ['server/a.ts'] });
 const seatsText = SEATS.map((s) => `${s}=${hashes[s]}`).join(' ');
 const at = '2026-12-12T18:00:00.000Z';
 
 function build(kind: Kind, over: Record<string, string> = {}, extra: string[] = [], header = ['release: 2.6.0', 'pr: 123']) {
   const lines = [`kind: ${kind}`, ...header];
-  for (const id of STAGES[kind]) lines.push(over[id] ?? `- [x] ${id}: ${id === 'review' ? seatsText : 'done'}`);
-  for (const id of STAGES[kind]) if (OWNER_STAGES.has(id) && !(over[id] ?? '').includes('[ ]')) lines.push(`owner-ok ${id} ${at} "ok"`);
+  const text = (id: string) => (id === 'review' ? seatsText : id === 'fixes' ? `open=0 head=${HEAD}` : id === 'device' && kind !== 'release' ? `head=${HEAD}` : 'done');
+  for (const id of STAGES[kind]) lines.push(over[id] ?? `- [x] ${id}: ${text(id)}`);
+  for (const id of STAGES[kind]) if (OWNER_STAGES.has(id) && !(over[id] ?? '').includes('[ ]')) lines.push(own(id));
   return [...lines, ...extra].join('\n');
 }
+const own = (stage: string, note = 'ok', ledger = 'x.md') => `owner-ok ${stage} ${at} ${ledger} "${note}"`;
 const check = (text: string, e = ev(), through?: string) => checkLedger(parseLedger('x.md', text), e, through);
 
 test('parseLedger reads header, stages and owner lines', () => {
-  const l = parseLedger('x.md', ['kind: feature', 'release: 2.6.0', 'pr: 123', 'free text', '- [x] design: spec.md', '- [ ] plan: ', '- [-] device: n/a', `owner-ok design ${at} "approved"`].join('\n'));
+  const l = parseLedger('x.md', ['kind: feature', 'release: 2.6.0', 'pr: 123', 'free text', '- [x] design: spec.md', '- [ ] plan: ', '- [-] device: n/a', own('design', 'approved')].join('\n'));
   assert.equal(l.kind, 'feature');
   assert.equal(l.release, '2.6.0');
   assert.equal(l.pr, 123);
@@ -32,7 +37,7 @@ test('parseLedger reads header, stages and owner lines', () => {
     { id: 'plan', mark: ' ', text: '' },
     { id: 'device', mark: '-', text: 'n/a' },
   ]);
-  assert.deepEqual(l.owner, [{ stage: 'design', at, note: 'approved' }]);
+  assert.deepEqual(l.owner, [{ stage: 'design', at, ledger: 'x.md', note: 'approved' }]);
 });
 
 test('unknown kind throws', () => {
@@ -66,7 +71,7 @@ test('owner stage without owner-ok reported', () => {
 test('waived stage without owner waive reported', () => {
   const t = build('feature', { gates: '- [-] gates: skip' });
   assert.deepEqual(check(t), ['pipeline: x.md: gates waived without owner-ok waive-gates']);
-  assert.deepEqual(check(t + `\nowner-ok waive-gates ${at} "why"`), []);
+  assert.deepEqual(check(t + `\n${own('waive-gates', 'why')}`), []);
 });
 
 test('review hash mismatch reported', () => {
@@ -77,18 +82,18 @@ test('review hash mismatch reported', () => {
 });
 
 test('waived review checks only listed seats', () => {
-  const t = build('feature', { review: `- [-] review: astra=${hashes.astra}` }, [`owner-ok waive-review ${at} "seats=astra tiny app fix"`]);
+  const t = build('feature', { review: `- [-] review: astra=${hashes.astra}` }, [own('waive-review', 'seats=astra tiny app fix')]);
   assert.deepEqual(check(t), []);
   const e = ev({ seatHash: () => H('0') });
   assert.deepEqual(check(t, e), ['pipeline: x.md: review astra hash mismatch']);
-  const none = build('feature', { review: '- [-] review: n/a' }, [`owner-ok waive-review ${at} "seats=astra x"`]);
+  const none = build('feature', { review: '- [-] review: n/a' }, [own('waive-review', 'seats=astra x')]);
   assert.deepEqual(check(none), ['pipeline: x.md: review missing astra']);
 });
 
 test('device n/a allowed only when PR has no app-ios files', () => {
   const t = build('feature', { device: '- [-] device: n/a' });
-  assert.deepEqual(check(t, ev({ prTouchesApp: () => false })), []);
-  assert.deepEqual(check(t, ev({ prTouchesApp: () => true })), ['pipeline: x.md: device waived without owner-ok waive-device']);
+  assert.deepEqual(check(t, ev(noApp())), []);
+  assert.deepEqual(check(t, ev()), ['pipeline: x.md: device waived without owner-ok waive-device']);
 });
 
 test('ci needs green checks', () => {
@@ -113,8 +118,8 @@ test('decision kind needs decide owner-ok', () => {
 });
 
 test('checkRelease needs exactly one release ledger and checks the rest through merge', () => {
-  const f = parseLedger('f.md', build('feature', { records: '- [ ] records: ' }));
-  const r = parseLedger('r.md', build('release'));
+  const f = parseLedger('f/x.md', build('feature', { records: '- [ ] records: ' }));
+  const r = parseLedger('r/x.md', build('release'));
   assert.deepEqual(checkRelease('2.6.0', [f, r], ev()), []);
   assert.deepEqual(checkRelease('2.6.0', [f], ev()), ['pipeline: release 2.6.0 has no release ledger']);
   assert.deepEqual(checkRelease('2.6.0', [f, r, r], ev()), ['pipeline: release 2.6.0 has 2 release ledgers']);
@@ -122,16 +127,16 @@ test('checkRelease needs exactly one release ledger and checks the rest through 
 });
 
 test('checkDeploy needs a ledger for each PR above 117', () => {
-  const f = parseLedger('f.md', build('feature'));
+  const f = parseLedger('f/x.md', build('feature'));
   assert.deepEqual(checkDeploy([117, 123], [f], ev()), []);
   assert.deepEqual(checkDeploy([118], [f], ev()), ['pipeline: PR #118 has no ledger']);
-  assert.deepEqual(checkDeploy([123], [f], ev({ prMerged: () => false })), ['pipeline: f.md: merge PR not merged']);
+  assert.deepEqual(checkDeploy([123], [f], ev({ prMerged: () => false })), ['pipeline: f/x.md: merge PR not merged']);
 });
 
 test('checkDeploy checks every ledger sharing a PR', () => {
-  const f = parseLedger('f.md', build('feature', { plan: '- [ ] plan: ' }));
-  const r = parseLedger('r.md', build('release'));
-  assert.deepEqual(checkDeploy([123], [r, f], ev()), ['pipeline: f.md: plan not done']);
+  const f = parseLedger('f/x.md', build('feature', { plan: '- [ ] plan: ' }));
+  const r = parseLedger('r/x.md', build('release'));
+  assert.deepEqual(checkDeploy([123], [r, f], ev()), ['pipeline: f/x.md: plan not done']);
 });
 
 test('CRLF ledgers parse', () => {
@@ -139,7 +144,7 @@ test('CRLF ledgers parse', () => {
 });
 
 test('device exemption needs the text n/a exactly', () => {
-  const e = ev({ prTouchesApp: () => false });
+  const e = ev(noApp());
   assert.deepEqual(check(build('feature', { device: '- [-] device: skipped' }), e), ['pipeline: x.md: device waived without owner-ok waive-device']);
   assert.deepEqual(check(build('feature', { device: '- [-] device: n/a' }, [], ['release: 2.6.0']), e), ['pipeline: x.md: ci needs pr', 'pipeline: x.md: device waived without owner-ok waive-device', 'pipeline: x.md: merge needs pr']);
 });
@@ -147,13 +152,13 @@ test('device exemption needs the text n/a exactly', () => {
 test('review waiver must name valid seats', () => {
   const msg = ['pipeline: x.md: review waiver must name seats from the seat list (seats=a,b)'];
   for (const note of ['no seats', 'seats= nothing', 'seats=astra,gpt']) {
-    const t = build('feature', { review: `- [-] review: astra=${hashes.astra}` }, [`owner-ok waive-review ${at} "${note}"`]);
+    const t = build('feature', { review: `- [-] review: astra=${hashes.astra}` }, [own('waive-review', note)]);
     assert.deepEqual(check(t), msg);
   }
 });
 
 test('header lines: duplicates and malformed pr throw', () => {
-  for (const h of ['kind: feature\nkind: bugfix\nrelease: 1', 'kind: feature\nrelease: 1\nrelease: 2', 'kind: feature\nrelease: 1\npr: 1\npr: 2', 'kind: feature\nrelease: 1\npr: 12x', 'kind: feature\nrelease: 1\npr:']) {
+  for (const h of ['kind: feature\nkind: bugfix\nrelease: 1.0.0', 'kind: feature\nrelease: 1.0.0\nrelease: 2.0.0', 'kind: feature\nrelease: 1.0.0\npr: 1\npr: 2', 'kind: feature\nrelease: 1.0.0\npr: 12x']) {
     assert.throws(() => parseLedger('x.md', h), /^Error: pipeline: x\.md: /);
   }
 });
@@ -171,6 +176,74 @@ test('release ledger may merge without a pr but still needs owner-ok merge', () 
 });
 
 test('the last owner line for a stage wins', () => {
-  const text = build('feature', { review: '- [-] review: waived' }, [`owner-ok waive-review ${at} "seats=opus"`, `owner-ok waive-review ${at} "seats=opus,fable"`]);
+  const text = build('feature', { review: '- [-] review: waived' }, [own('waive-review', 'seats=opus'), own('waive-review', 'seats=opus,fable')]);
   assert.ok(check(text).some((p) => p.includes('review missing fable')));
+});
+
+test('release: must be x.y.z; a trailing comment is refused', () => {
+  for (const r of ['2.6.0   # c', 'v2.6.0', '2.6']) assert.throws(() => parseLedger('x.md', `kind: feature\nrelease: ${r}`), /malformed release/, r);
+});
+
+test('a blank pr: is no pr, and header keys after the first stage line are notes', () => {
+  assert.equal(parseLedger('x.md', 'kind: feature\nrelease: 2.6.0\npr:').pr, null);
+  const l = parseLedger('x.md', 'kind: feature\nrelease: 2.6.0\npr: 5\n- [x] design: d\npr: 9\nkind: nope');
+  assert.equal(l.pr, 5);
+  assert.equal(l.kind, 'feature');
+});
+
+test('checkDeploy: a PR whose only ledger is a release or decision ledger has no feature/bugfix ledger', () => {
+  const r = parseLedger('r/x.md', build('release'));
+  assert.deepEqual(checkDeploy([123], [r], ev()), ['pipeline: PR #123 has no feature/bugfix ledger']);
+});
+
+test('fixes [x] needs open=0 or owner-ok fixes', () => {
+  const t = build('feature', { fixes: `- [x] fixes: 3 open after round 2 head=${HEAD}` });
+  assert.deepEqual(check(t), ['pipeline: x.md: fixes needs open=0 or owner-ok fixes']);
+  assert.deepEqual(check(t + `\n${own('fixes', 'owner accepts the open items')}`), []);
+});
+
+test('a stamp counts only in the ledger it names (a copied ledger keeps none)', () => {
+  const copied = build('decision', {}, [], []).replace(/ x\.md "/g, ' old.md "');
+  assert.deepEqual(check(copied), ['pipeline: x.md: decide needs owner-ok']);
+  const waived = build('feature', { review: `- [-] review: astra=${hashes.astra}` }, [own('waive-review', 'seats=astra', 'old.md')]);
+  assert.deepEqual(check(waived), ['pipeline: x.md: review waived without owner-ok waive-review']);
+});
+
+test('seats= takes a comma list with spaces', () => {
+  const t = build('feature', { review: `- [-] review: astra=${hashes.astra}` }, [own('waive-review', 'seats=astra, opus small')]);
+  assert.deepEqual(check(t), ['pipeline: x.md: review missing opus']);
+});
+
+test('datafix has a records stage', () => {
+  assert.ok(STAGES.datafix.includes('records'));
+});
+
+test('fixes and device carry head=; ci and merge need the PR head to equal the latest one', () => {
+  assert.deepEqual(check(build('feature', { fixes: '- [x] fixes: open=0' }), ev(), 'ci'), ['pipeline: x.md: fixes needs head=<sha>']);
+  assert.deepEqual(check(build('feature', { device: '- [x] device: ok' })), ['pipeline: x.md: device needs head=<sha>']);
+  const moved = ev({ prHead: () => '2'.repeat(40) });
+  assert.deepEqual(check(build('feature'), moved), ['pipeline: x.md: ci PR head is not the head= recorded on fixes/device', 'pipeline: x.md: merge PR head is not the head= recorded on fixes/device']);
+  // device on a later commit than fixes: the device head is the one that counts
+  const later = build('feature', { device: `- [x] device: head=${'2'.repeat(40)}` });
+  assert.deepEqual(check(later, moved), []);
+  assert.deepEqual(check(build('feature', { device: '- [-] device: n/a' }), ev(noApp())), []);
+});
+
+test('checkMerge needs the ledger through device and the owner merge stamp', () => {
+  const pending = build('feature', { merge: '- [ ] merge: ', records: '- [ ] records: ' });
+  assert.deepEqual(checkMerge(123, [parseLedger('x.md', pending)], ev()), ['pipeline: x.md: merge needs owner-ok']);
+  assert.deepEqual(checkMerge(123, [parseLedger('x.md', pending + `\n${own('merge')}`)], ev()), []);
+  assert.deepEqual(checkMerge(123, [parseLedger('x.md', build('feature', { device: '- [ ] device: ' }) )], ev()), ['pipeline: x.md: device not done']);
+  assert.deepEqual(checkMerge(124, [parseLedger('x.md', pending)], ev()), ['pipeline: PR #124 has no feature/bugfix ledger']);
+});
+
+test('release deploy/health/device may be n/a only when the release PRs prove it', () => {
+  const na = build('release', { deploy: '- [-] deploy: n/a', health: '- [-] health: n/a', device: '- [-] device: n/a' });
+  const r = parseLedger('x.md', na);
+  const files: Record<number, string[]> = { 120: ['scripts/a.ts'], 121: ['server/a.ts'], 122: ['app-ios/a.swift'] };
+  const e = ev({ prFiles: (n) => files[n] ?? [] });
+  assert.deepEqual(checkLedger(r, e, 'tag', [120]), []);
+  assert.deepEqual(checkLedger(r, e, 'tag', [120, 121]), ['pipeline: x.md: deploy waived without owner-ok waive-deploy', 'pipeline: x.md: health waived without owner-ok waive-health']);
+  assert.deepEqual(checkLedger(r, e, 'tag', [122]), ['pipeline: x.md: device waived without owner-ok waive-device']);
+  assert.equal(checkLedger(r, e, 'tag').length, 3);
 });

@@ -28,7 +28,7 @@ test('blocks PATH overrides that run gh', () => {
 });
 test('blocks gh alias set and import', () => { blocked("gh alias set pc 'pr create'"); blocked('gh alias import a.yml'); allowed('gh alias list'); });
 test('a path to a gh directory is not gh by path', () => {
-  allowed('ls ~/.config/gh');
+  allowed('ls ~/.config/gh/');
   allowed('cat ~/.config/gh/hosts.yml | head -1');
   blocked('exec /opt/homebrew/bin/gh pr list');
   blocked('x && ./gh pr list');
@@ -171,4 +171,48 @@ test('hook exits 2 with the reason on a block, 0 otherwise, and fails closed on 
   const bad = hook('not json');
   assert.equal(bad.status, 2);
   assert.match(bad.stderr, /agent-guard: unreadable hook input/);
+});
+
+test('gh api: write clusters and DELETE are blocked; graphql queries are reads', () => {
+  for (const c of ['gh api -iX POST repos/o/r/issues -if body=x', 'gh api -XDELETE repos/o/r/x', 'gh api x --method DELETE', 'gh api graphql -f query=\'mutation { x }\'', 'gh api graphql -F query=@q.graphql', 'gh api graphql --input q.json']) blocked(c);
+  allowed('gh api graphql -f query=\'query { viewer { login } }\'');
+  allowed('gh api -i repos/o/r/pulls');
+});
+
+test('recursive searches from ~, ~/.config or / are blocked', () => {
+  for (const c of ['grep -rn token ~/.config', 'rg token ~', 'find / -name x', 'ls -laR ~', 'tree $HOME', 'cd x && fd y ~/']) blocked(c);
+  allowed('grep -rn token scripts');
+  allowed('rg token ~/Projects/synthetic');
+  allowed('ls -la ~');
+});
+
+test('line continuations are joined before checking', () => {
+  blocked('gh api repos/o/r/issues \\\n -f body=x');
+  blocked('git commit \\\n -n -m x');
+});
+
+test('git commit -n is a cluster ending in n, not -m"x", -uno or other commands', () => {
+  for (const c of ['git log --grep=commit -n 5', 'git commit -m"lint"', 'git commit -uno -m x', 'git add scripts/owner-ok.ts', 'git config --get core.hooksPath', 'git config get core.hooksPath', 'git config --list']) allowed(c);
+  for (const c of ['git commit -an -m x', 'git config core.hooksPath /dev/null', "git -c 'core.hooksPath'=x commit -m y", 'node --no-warnings scripts/owner-ok.ts a b c']) blocked(c);
+});
+
+test('a heredoc body is checked on its own, and # comments are not quotes', () => {
+  blocked("cat <<'EOF' > n.md\ndon't\nEOF\n# that's it\ngit commit --no-verify -m x");
+  blocked('bash <<EOF\ngit commit --no-verify\nEOF');
+  allowed('git commit -m "fix #12 and #13"');
+  allowed('echo ok # git commit -n');
+});
+
+test('gh by path behind any prefix is blocked', () => {
+  blocked('timeout 30 /opt/homebrew/bin/gh pr list');
+  blocked('env -u X /opt/homebrew/bin/gh pr list');
+  blocked('nice -n 5 /opt/homebrew/bin/gh pr list');
+});
+
+test('overriding the wrapper settings is blocked', () => { blocked('GH_CHECKED_REAL=/tmp/x gh pr list'); blocked('GH_CHECKED_OUTSIDE=1 gh pr create -t x'); });
+
+test('the hook fails closed (exit 2) when it crashes', () => {
+  const r = hook('null');
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /^agent-guard: failed/);
 });

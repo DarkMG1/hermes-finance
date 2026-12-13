@@ -10,10 +10,15 @@ on:
     types: [submitted, edited]
   pull_request_review_comment:
     types: [created, edited]
+  push:
+  release:
+    types: [published, created, edited]
 permissions:
   contents: read
 jobs:
-  scan:
+  personal-data:
+    # the denylist secret is used only on the owner's own events: anyone else's text would test guesses against it
+    if: github.actor == github.repository_owner
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -24,6 +29,12 @@ jobs:
       - name: Scan commits and text
         env:
           DENYLIST_TERMS: ${{ secrets.HERMES_DENYLIST_TERMS }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           printf '%s\n' "$DENYLIST_TERMS" > "$RUNNER_TEMP/denylist"
-          HERMES_DENYLIST="$RUNNER_TEMP/denylist" node scripts/ci-personal-data.ts
+          # a PR runs the base branch's scanner when it has one, so a PR cannot weaken the scan of itself
+          scanner=scripts/ci-personal-data.ts
+          if [ -n "$BASE_SHA" ] && git worktree add -q --detach "$RUNNER_TEMP/base" "$BASE_SHA" && [ -f "$RUNNER_TEMP/base/scripts/ci-personal-data.ts" ]; then
+            scanner="$RUNNER_TEMP/base/scripts/ci-personal-data.ts"
+          fi
+          HERMES_DENYLIST="$RUNNER_TEMP/denylist" node "$scanner"

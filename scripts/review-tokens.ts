@@ -11,15 +11,15 @@ const obj = (v: unknown): Obj => (v && typeof v === 'object' ? (v as Obj) : {});
 
 export function claudeUsage(seat: string, json: string): SeatUsage {
   const j = obj(JSON.parse(json));
+  const usd = typeof j.total_cost_usd === 'number' ? j.total_cost_usd : null;
+  // modelUsage has every model the run used (helper models too); usage only the main one
+  const models = Object.values(obj(j.modelUsage)).map(obj);
+  if (models.length) {
+    const sum = (k: string) => models.reduce((a, m) => a + n(m[k]), 0);
+    return { seat, input: sum('inputTokens'), output: sum('outputTokens'), cacheRead: sum('cacheReadInputTokens'), cacheWrite: sum('cacheCreationInputTokens'), usd };
+  }
   const u = obj(j.usage);
-  return {
-    seat,
-    input: n(u.input_tokens),
-    output: n(u.output_tokens),
-    cacheRead: n(u.cache_read_input_tokens),
-    cacheWrite: n(u.cache_creation_input_tokens),
-    usd: typeof j.total_cost_usd === 'number' ? j.total_cost_usd : null,
-  };
+  return { seat, input: n(u.input_tokens), output: n(u.output_tokens), cacheRead: n(u.cache_read_input_tokens), cacheWrite: n(u.cache_creation_input_tokens), usd };
 }
 
 export function agyUsage(seat: string, json: string): SeatUsage {
@@ -36,6 +36,7 @@ export function codexUsage(seat: string, jsonl: string): SeatUsage {
     if (typeof e.thread_id === 'string' && e.type === 'thread.started') thread = e.thread_id;
     if (e.type === 'turn.completed') last.set(typeof e.thread_id === 'string' ? e.thread_id : thread, obj(e.usage));
   }
+  if (!last.size) throw new Error('no turn.completed');
   const t = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   for (const u of last.values()) {
     // codex input_tokens includes cached and cache-write parts; subtract so the columns don't double count

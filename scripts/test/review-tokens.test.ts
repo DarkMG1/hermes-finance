@@ -91,3 +91,16 @@ test('cli fails when a seat has both .json and .jsonl', () => {
   assert.equal(r.status, 1);
   assert.match(r.stdout, /^pipeline: .*: astra has both \.json and \.jsonl/);
 });
+
+test('claude sums every model in modelUsage, helper models included', () => {
+  const m = (i: number) => ({ inputTokens: i, outputTokens: 2 * i, cacheReadInputTokens: 3 * i, cacheCreationInputTokens: 4 * i });
+  const u = claudeUsage('opus', ev({ total_cost_usd: 1, usage: { input_tokens: 1 }, modelUsage: { main: m(10), helper: m(1) } }));
+  assert.deepEqual(u, { seat: 'opus', input: 11, output: 22, cacheRead: 33, cacheWrite: 44, usd: 1 });
+});
+
+test('a codex log with no turn.completed is unreadable, not $0', () => {
+  assert.throws(() => codexUsage('astra', ev({ type: 'thread.started', thread_id: 'a' })), /no turn\.completed/);
+  const r = cli((d) => writeFileSync(join(d, 'astra.jsonl'), ev({ type: 'thread.started' })));
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /astra\.jsonl: unreadable/);
+});

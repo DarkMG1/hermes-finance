@@ -27,23 +27,40 @@ const aboveLists = (p: string) => {
 
 // A command word: line start or after ; & | ( ` , past shell keywords, env/exec-style prefixes and VAR=value assignments.
 const CMD = String.raw`(?:^|[;&|(\x60])\s*(?:(?:if|then|do|else|elif|while|until|\{|!)\s+|(?:env|exec|command|builtin|nohup|time|sudo|xargs)\s+(?:-\S+\s+)*|\w+=\S*\s+)*`;
-const GH_BY_PATH = new RegExp(`${CMD}\\S*/gh(?=$|[\\s;&|)])`, 'm');
+// any word ending in /gh, wherever it stands (timeout 30 /x/gh, env -u X /x/gh); a gh directory ends in /gh/ or goes on
+const GH_BY_PATH = /(?:^|[\s;&|(\x60])\S*\/gh(?=$|[\s;&|)\x60])/m;
+const OWNER_OK_RUN = new RegExp(`${CMD}(?:node\\s+(?:-\\S+\\s+)*)?\\S*owner-ok\\.ts`, 'm');
 const GH = new RegExp(`${CMD}gh(?=$|[\\s;&|)])`, 'm');
 
+const API_WRITE = /\bgh\s+api\b.*(\s-[A-Za-z]*X\s*(POST|PATCH|PUT|DELETE)\b|\s--method[=\s]+(POST|PATCH|PUT|DELETE)\b|\s-[A-Za-z]*[fF]|\s--(raw-)?field\b|\s--input\b)/i;
+
 // shortcut: regexes over the raw command, so quoting or variable tricks can slip past; the git hooks remain the real gate.
-export function guard(command: string, ghPath: string | null, wrapperPath: string): string | null {
-  // flag patterns ignore quoted text with spaces ('fix -n case'); a quoted word is unwrapped, as the shell does ("--no-verify", -'n')
-  const bare = command.replace(/'([^']*)'|"((?:[^"\\]|\\.)*)"/g, (_, a, b) => (/\s/.test(a ?? b) ? "''" : (a ?? b)));
+export function guard(raw: string, ghPath: string | null, wrapperPath: string): string | null {
+  // a heredoc body is checked as its own command, so its quotes and # cannot pair with the command's
+  const bodies: string[] = [];
+  const command = raw.replace(/\\\r?\n/g, ' ').replace(/<<-?[ \t]*(['"]?)(\w+)\1([^\n]*)\n([\s\S]*?)\n[ \t]*\2[ \t]*(?=\n|$)/g, (_, _q, _t, rest: string, body: string) => {
+    bodies.push(body);
+    return rest;
+  });
+  for (const b of bodies) {
+    const r = guard(b, ghPath, wrapperPath);
+    if (r) return r;
+  }
+  // flag patterns ignore quoted text with spaces ('fix -n case') and # comments; a quoted word is unwrapped, as the shell does ("--no-verify", -'n')
+  const bare = command.replace(/'([^']*)'|"((?:[^"\\]|\\.)*)"|(^|\s)#[^\n]*/g, (_, a, b, c) => (c !== undefined ? c : /\s/.test(a ?? b) ? "''" : (a ?? b)));
   const segs = bare.split(/[;&|\n]+/);
   const any = (re: RegExp) => segs.some((s) => re.test(s));
-  if (/--no-veri/.test(bare)) return 'agent-guard: --no-verify skips the personal-data hooks';
-  if (any(/\bgit\b.*\bcommit\b.*\s-[A-Za-z]*n/)) return 'agent-guard: git commit -n skips the personal-data hooks';
   // git's own options before the subcommand: -C dir, -c name=value, --flag[=v]
   const pre = String.raw`\bgit(?:\s+(?:-C\s+\S+|-c\s*\S+|--?\w[\w-]*(?:=\S*)?))*?`;
-  if (/core\.hookspath/i.test(command) || any(new RegExp(`${pre}\\s+(config(?=\\s|$).*hook|(-c\\s*|--config-env[=\\s]+)\\S*hook)`, 'i'))) return 'agent-guard: changing git hook settings is not allowed';
-  if (/owner-ok\.ts\b/.test(command) || (/\.superpowers\/+pipeline/i.test(command) && /owner-ok\s/.test(command))) return 'agent-guard: owner-ok stamps are the owner\'s alone';
+  if (/--no-veri/.test(bare)) return 'agent-guard: --no-verify skips the personal-data hooks';
+  // a cluster ending in n, past letters that take a value (-m"x", -uno, -Fn are not -n)
+  if (any(new RegExp(`${pre}\\s+commit\\b.*\\s-[^\\s=FCSmctu-]*n`))) return 'agent-guard: git commit -n skips the personal-data hooks';
+  if (/core\.hookspath['"]?\s*=/i.test(command) || any(new RegExp(`${pre}\\s+(config(?!\\s+(?:--get\\S*|--list|-l|get|list)(?=\\s|$))(?=\\s|$).*hook|(-c\\s*|--config-env[=\\s]+)\\S*hook)`, 'i'))) return 'agent-guard: changing git hook settings is not allowed';
+  if (OWNER_OK_RUN.test(bare) || (/\.superpowers\/+pipeline/i.test(command) && /owner-ok\s/.test(command))) return 'agent-guard: owner-ok stamps are the owner\'s alone';
   if (LIST_FILE.test(command) || HERMES_DIR_CMD.test(dots(bare))) return 'agent-guard: the personal-data lists are the owner\'s alone';
-  if (/\bHERMES_(DENY|ALLOW)LIST=/.test(command)) return 'agent-guard: overriding the personal-data lists is not allowed';
+  // a recursive search from ~, ~/.config or / reads the lists
+  if (segs.some((s) => /(^|[\s(\x60])(e?grep|rg|find|fd|ag|tree|ls\s.*-\w*R)(\s|$)/.test(s) && s.split(/\s+/).some((t) => /^(~|\$\{?HOME\}?|\/)/.test(t) && aboveLists(dots(t))))) return 'agent-guard: searching from here reaches the personal-data lists';
+  if (/\b(HERMES_(DENY|ALLOW)LIST|GH_CHECKED_\w+)=/.test(command)) return 'agent-guard: overriding the personal-data lists or the gh wrapper is not allowed';
   // bare catches quoted paths ("/x/gh"); the full text only for a command substitution inside quotes ("$(/x/gh ...)")
   if (GH_BY_PATH.test(bare) || /(\$\(|`)\s*[^\s;&|)`]*\/gh(?=$|[\s;&|)`])/.test(command)) return 'agent-guard: run gh by name, not by path, so the checked wrapper runs';
   if (!GH.test(bare) && !/(\$\(|`)\s*gh(?=$|[\s;&|)])/.test(command)) return null;
@@ -51,7 +68,9 @@ export function guard(command: string, ghPath: string | null, wrapperPath: strin
   if (/\bPATH=/.test(bare)) return 'agent-guard: changing PATH while running gh can skip the checked wrapper';
   if (any(/(^|[\s(`$])gh\s+alias\s+(set|import)\b/)) return 'agent-guard: gh aliases can run commands past the text check';
   if (any(/(^|[\s(`$])gh\s+(extensions?|ext)\s+install\b/)) return 'agent-guard: gh extensions run past the text check';
-  if (any(/\bgh\s+api\b.*(\s(-X\s*|--method[=\s]+)(POST|PATCH|PUT)\b|\s-[fF]|\s--(raw-)?field\b|\s--input\b)/i)) return 'agent-guard: gh api writes bypass the text check';
+  // a graphql query (no mutation, no @file or --input that could hold one) only reads
+  const query = (s: string) => /\sgraphql(\s|$)/.test(s) && !/mutation|=@|--input/i.test(command);
+  if (segs.some((s) => API_WRITE.test(s) && !query(s))) return 'agent-guard: gh api writes bypass the text check';
   return null;
 }
 
@@ -72,24 +91,26 @@ export function guardEdit(toolName: string, input: unknown): string | null {
   return null;
 }
 
+// gh as the Bash tool's shell and as /bin/sh find it; both must be the wrapper
+function ghPaths(): string | null {
+  const which = (sh: string) => { try { return execFileSync(sh, ['-c', 'command -v gh'], { encoding: 'utf8' }).trim() || null; } catch { return null; } };
+  const found = [...new Set(['/bin/sh', process.env['SHELL'] || '/bin/sh'].map(which))];
+  return found.length === 1 ? found[0]! : found.map((p) => p ?? 'nothing').join(' and ');
+}
+
+// Any crash exits 2 (block): a guard that fails must not let the tool call through.
 function main(): void {
-  let hook: { tool_name?: unknown; tool_input?: { command?: unknown } };
   try {
-    hook = JSON.parse(readFileSync(0, 'utf8'));
-  } catch {
-    console.error('agent-guard: unreadable hook input');
-    process.exit(2);
-  }
-  let reason: string | null = null;
-  if (hook.tool_name === 'Bash') {
-    let ghPath: string | null = null;
-    try { ghPath = execFileSync('/bin/sh', ['-c', 'command -v gh'], { encoding: 'utf8' }).trim() || null; } catch { /* no gh on PATH */ }
-    reason = guard(String(hook.tool_input?.command ?? ''), ghPath, join(homedir(), '.local', 'bin', 'gh'));
-  } else if (['Edit', 'Write', 'MultiEdit', 'Read', 'Grep', 'Glob'].includes(String(hook.tool_name))) {
-    reason = guardEdit(String(hook.tool_name), hook.tool_input);
-  }
-  if (reason) {
-    console.error(reason);
+    const hook = JSON.parse(readFileSync(0, 'utf8')) as { tool_name?: unknown; tool_input?: { command?: unknown } };
+    let reason: string | null = null;
+    if (hook.tool_name === 'Bash') reason = guard(String(hook.tool_input?.command ?? ''), ghPaths(), join(homedir(), '.local', 'bin', 'gh'));
+    else if (['Edit', 'Write', 'MultiEdit', 'Read', 'Grep', 'Glob'].includes(String(hook.tool_name))) reason = guardEdit(String(hook.tool_name), hook.tool_input);
+    if (reason) {
+      console.error(reason);
+      process.exit(2);
+    }
+  } catch (e) {
+    console.error(e instanceof SyntaxError ? 'agent-guard: unreadable hook input' : `agent-guard: failed: ${(e as Error).message}`);
     process.exit(2);
   }
 }

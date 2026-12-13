@@ -1,10 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { messageArgs, namesHermes } from '../gh-checked.ts';
+import { command, mergePr, messageArgs, namesHermes, refusal } from '../gh-checked.ts';
 
 test('messageArgs finds title/body/notes in long, short and = forms', () => {
   assert.deepEqual(messageArgs(['pr', 'create', '--title', 'a', '-b', 'b', '--body-file=f1', '-Ff2', '--base', 'main']), {
@@ -36,10 +37,47 @@ test('subcommand is found past -R/--repo and other leading flags', () => {
   assert.deepEqual(messageArgs(['release', '--repo', 'o/r', 'create', 'v1', '-n', 'N']), { ...none, inline: ['N'] });
 });
 
-test('short-flag clusters: the first text letter takes the rest or the next arg', () => {
-  assert.deepEqual(messageArgs(['pr', 'create', '-dt', 'T']), { ...none, inline: ['T'] });
-  assert.deepEqual(messageArgs(['pr', 'review', '3', '-cb', 'B']), { ...none, inline: ['B'] });
-  assert.deepEqual(messageArgs(['pr', 'create', '-dtT2', '-dF=-']), { ...none, inline: ['T2'], stdin: true });
+test('short-flag clusters: a leading text letter takes the rest; a text letter further in is refused', () => {
+  assert.deepEqual(messageArgs(['pr', 'create', '-tT2', '-F=-']), { ...none, inline: ['T2'], stdin: true });
+  for (const a of [['pr', 'create', '-dt', 'T'], ['pr', 'review', '3', '-cb', 'B'], ['pr', 'create', '-Bweb', '--body', 'X'], ['pr', 'create', '-Hfix/cost', '-t', 'X'], ['pr', 'create', '-Rsynthetic/Hermes-Finance', '-t', 'X']]) {
+    assert.throws(() => messageArgs(a), /write short text flags separately/, a.join(' '));
+  }
+});
+
+test('an empty = value is the value; it does not take the next arg', () => {
+  assert.deepEqual(messageArgs(['pr', 'create', '--body=', '--title', 'X']), { ...none, inline: ['', 'X'] });
+  assert.deepEqual(messageArgs(['pr', 'create', '-b=', '-t', 'X']), { ...none, inline: ['', 'X'] });
+});
+
+test('gh\'s built-in new aliases are read as create', () => {
+  assert.equal(command(['pr', 'new']), 'pr create');
+  assert.deepEqual(messageArgs(['issue', 'new', '-t', 'X']), { ...none, inline: ['X'] });
+  assert.match(refusal(['gist', 'new', 'f'], true) ?? '', /gist create\/edit is not allowed/);
+});
+
+test('refusal: api writes (graphql queries pass), aliases, extensions', () => {
+  for (const a of [['api', '-iX', 'POST', 'repos/o/r/issues'], ['api', 'x', '-if', 'body=x'], ['api', 'x', '--method=DELETE'], ['api', 'x', '-XPUT'], ['api', 'graphql', '-f', 'query=mutation{x}'], ['api', 'graphql', '-F', 'query=@q'], ['alias', 'set', 'x', 'y'], ['ext', 'install', 'o/r']]) {
+    assert.ok(refusal(a, false), a.join(' '));
+  }
+  assert.equal(refusal(['api', 'graphql', '-f', 'query=query{viewer{login}}'], true), null);
+  assert.equal(refusal(['api', 'repos/o/r/pulls', '-X', 'GET'], true), null);
+});
+
+test('default-deny in a checkout: scanned and read-only commands run, other writes are refused', () => {
+  for (const a of [['pr', 'view', '3'], ['issue', 'list'], ['pr', 'checks', '3'], ['run', 'watch', '9'], ['auth', 'status'], ['pr', 'checkout', '3'], ['repo', 'clone', 'o/r'], ['search', 'prs', 'x'], ['browse'], ['pr', 'create', '-t', 'x'], ['release', 'delete', '--help'], []]) {
+    assert.equal(refusal(a, true), null, a.join(' '));
+  }
+  for (const a of [['release', 'delete', 'v1'], ['repo', 'delete', 'o/r'], ['issue', 'develop', '3', '--name', 'x'], ['release', 'upload', 'v1', 'f'], ['workflow', 'run', 'x']]) {
+    assert.equal(refusal(a, true), 'gh-checked: not allowed in this checkout; the owner runs it with /opt/homebrew/bin/gh', a.join(' '));
+  }
+  assert.equal(refusal(['release', 'delete', 'v1'], false), null);
+});
+
+test('mergePr reads exactly one PR number or URL past text flag values', () => {
+  assert.equal(mergePr(['pr', 'merge', '118', '--squash', '-t', '5']), 118);
+  assert.equal(mergePr(['pr', 'merge', 'https://github.com/o/r/pull/119']), 119);
+  assert.equal(mergePr(['pr', 'merge', '--squash']), null);
+  assert.equal(mergePr(['pr', 'merge', 'feat/x']), null);
 });
 
 test('merge, close, reopen, repo edit and label text is checked', () => {
@@ -66,8 +104,9 @@ test('namesHermes reads -R/--repo and GH_REPO', () => {
   assert.equal(namesHermes(['repo', 'edit', 'synthetic/hermes-finance', '-d', 'X']), true);
 });
 
-function cli(t: { after: (f: () => void) => void }, args: string[], input = '', extra: Record<string, string> = {}) {
+function cli(t: { after: (f: () => void) => void }, args: string[], input = '', extra: Record<string, string> = {}, setup?: (d: string) => void) {
   const dir = mkdtempSync(join(tmpdir(), 'gh-checked-'));
+  setup?.(dir);
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   writeFileSync(join(dir, 'deny.txt'), 'Zorblax Bank\nQuentin Example\n');
   writeFileSync(join(dir, 'body.md'), 'paid Quentin Example\n');
@@ -95,8 +134,23 @@ test('CLI refuses a finding in inline text, a body file or stdin', (t) => {
 test('CLI replaces a clean stdin body with a file holding the same text', (t) => {
   const r = cli(t, ['pr', 'comment', '1', '--body-file=-'], 'clean body\n');
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout, `pr\0comment\x001\0--body-file=${r.stdinFile}\0`);
-  assert.equal(readFileSync(r.stdinFile, 'utf8'), 'clean body\n');
+  assert.equal(r.stdout, `pr\0comment\x001\0--body-file=${r.stdinFile}.0\0`);
+  assert.equal(readFileSync(`${r.stdinFile}.0`, 'utf8'), 'clean body\n');
+});
+
+test('CLI sends a checked copy of a body file, and names the file in a finding', (t) => {
+  const r = cli(t, ['pr', 'create', '-F', 'clean.md'], '', {}, (d) => writeFileSync(join(d, 'clean.md'), 'fine\n'));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, `pr\0create\0-F\0${r.stdinFile}.0\0`);
+  assert.equal(readFileSync(`${r.stdinFile}.0`, 'utf8'), 'fine\n');
+  assert.match(cli(t, ['pr', 'create', '-F', 'body.md']).stderr, /^body\.md:1: personal data/m);
+});
+
+test('CLI adds --verify-tag to release create', (t) => {
+  const r = cli(t, ['release', 'create', 'v1.0.0', '-n', 'ok']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, 'release\0create\0--verify-tag\0v1.0.0\0-n\0ok\0');
+  assert.equal(cli(t, ['release', 'create', 'v1.0.0', '--verify-tag']).stdout, 'release\0create\0v1.0.0\0--verify-tag\0');
 });
 
 test('CLI fails closed without a denylist, but only when there is text to check', () => {
@@ -119,4 +173,80 @@ test('CLI outside a checkout checks only when the repo is Hermes', (t) => {
   assert.equal(cli(t, ['pr', 'create', '-R', 'synthetic/hermes-finance', '--title', 'Zorblax Bank'], '', out).status, 1);
   assert.equal(cli(t, ['pr', 'create', '--title', 'Zorblax Bank'], '', { ...out, GH_REPO: 'synthetic/hermes-finance' }).status, 1);
   assert.equal(cli(t, ['gist', 'create', 'body.md'], '', out).status, 0);
+});
+
+// a stub gh that answers the merge gate's evidence calls
+const STUB_GH = `#!/bin/sh
+echo "$*" >> "$(dirname "$0")/gh.log"
+case "$*" in
+  *checks*) echo '[{"name":"personal-data","bucket":"pass"}]' ;;
+  api*) echo server/a.ts ;;
+  *) echo '{"state":"OPEN","headRefOid":"${'1'.repeat(40)}"}' ;;
+esac
+`;
+
+test('CLI pr merge needs the ledger through device and the owner merge stamp', (t) => {
+  const setup = (stamped: boolean) => (d: string) => {
+    execFileSync('git', ['init', '-q', d]);
+    writeFileSync(join(d, 'gh'), STUB_GH);
+    chmodSync(join(d, 'gh'), 0o755);
+    const ledgers = join(d, '.superpowers', 'pipeline');
+    mkdirSync(join(ledgers, 'l'), { recursive: true });
+    const seat = JSON.stringify({ type: 'turn.completed' });
+    writeFileSync(join(ledgers, 'l', 'astra.jsonl'), seat);
+    const hash = createHash('sha256').update(seat).digest('hex');
+    const at = '2026-12-12T18:00:00.000Z';
+    const head = '1'.repeat(40);
+    const stamp = (s: string, note = 'ok') => `owner-ok ${s} ${at} l.md "${note}"`;
+    writeFileSync(join(ledgers, 'l.md'), ['kind: feature', 'release: 2.6.0', 'pr: 140', '- [x] design: d', '- [x] plan: p', '- [x] build: b', '- [x] gates: g',
+      `- [-] review: astra=${hash}`, `- [x] fixes: open=0 head=${head}`, '- [x] pr: p', '- [x] ci: c', `- [x] device: head=${head}`, '- [ ] merge:', '- [ ] records:',
+      stamp('design'), stamp('waive-review', 'seats=astra'), stamp('device'), ...(stamped ? [stamp('merge')] : [])].join('\n'));
+  };
+  const merge = (stamped: boolean) => {
+    const d = mkdtempSync(join(tmpdir(), 'gh-merge-'));
+    t.after(() => rmSync(d, { recursive: true, force: true }));
+    setup(stamped)(d);
+    writeFileSync(join(d, 'deny.txt'), 'Zorblax Bank\n');
+    const env = { ...process.env, HERMES_DENYLIST: join(d, 'deny.txt'), HERMES_ALLOWLIST: join(d, 'none'), GH_CHECKED_STDIN: join(d, 'stdin'), GH_CHECKED_REAL: join(d, 'gh') };
+    return spawnSync(process.execPath, [join(import.meta.dirname, '..', 'gh-checked.ts'), 'pr', 'merge', '140', '--squash'], { cwd: d, env, encoding: 'utf8' });
+  };
+  const refused = merge(false);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /merge needs owner-ok/);
+  const good = merge(true);
+  assert.equal(good.status, 0, good.stderr);
+  assert.equal(good.stdout, 'pr\0merge\x00140\0--squash\0');
+  assert.equal(cli(t, ['pr', 'merge', '--squash']).status, 1);
+});
+
+// gh-checked.sh end to end, with a stub gh in place of the real one
+function wrapper(t: { after: (f: () => void) => void }, args: string[], cwd: string, input = '') {
+  const d = mkdtempSync(join(tmpdir(), 'gh-sh-'));
+  t.after(() => rmSync(d, { recursive: true, force: true }));
+  writeFileSync(join(d, 'gh'), '#!/bin/sh\nfor a in "$@"; do printf "[%s]" "$a"; done\n[ -t 0 ] || cat\n');
+  chmodSync(join(d, 'gh'), 0o755);
+  writeFileSync(join(d, 'deny.txt'), 'Zorblax Bank\n');
+  const env = { ...process.env, HERMES_DENYLIST: join(d, 'deny.txt'), HERMES_ALLOWLIST: join(d, 'none'), GH_CHECKED_REAL: join(d, 'gh'), GH_REPO: '' };
+  return spawnSync('bash', [join(import.meta.dirname, '..', 'gh-checked.sh'), ...args], { cwd, env, input, encoding: 'utf8' });
+}
+
+test('gh-checked.sh in this checkout passes checked args through and refuses findings', (t) => {
+  const repoRoot = join(import.meta.dirname, '..', '..');
+  const ok = wrapper(t, ['pr', 'create', '--title', 'two words', '--body', ''], repoRoot);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.stdout, '[pr][create][--title][two words][--body][]');
+  const bad = wrapper(t, ['pr', 'create', '--title', 'Zorblax Bank'], repoRoot);
+  assert.equal(bad.status, 1);
+  assert.equal(bad.stdout, '');
+  assert.match(wrapper(t, ['repo', 'delete', 'x'], repoRoot).stderr, /not allowed in this checkout/);
+  const piped = wrapper(t, ['pr', 'comment', '1', '-F', '-'], repoRoot, 'clean body\n');
+  assert.equal(piped.status, 0, piped.stderr);
+  assert.match(piped.stdout, /^\[pr\]\[comment\]\[1\]\[-F\]\[[^\]]+\/stdin\.0\]$/);
+});
+
+test('gh-checked.sh outside a checkout runs gh directly unless the args name Hermes', (t) => {
+  const out = mkdtempSync(join(tmpdir(), 'gh-out-'));
+  t.after(() => rmSync(out, { recursive: true, force: true }));
+  assert.equal(wrapper(t, ['repo', 'delete', 'synthetic/other'], out).stdout, '[repo][delete][synthetic/other]');
+  assert.equal(wrapper(t, ['issue', 'create', '-R', 'synthetic/hermes-finance', '-t', 'Zorblax Bank'], out).status, 1);
 });

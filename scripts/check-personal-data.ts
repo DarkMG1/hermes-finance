@@ -5,21 +5,33 @@ import { join } from 'node:path';
 
 export type Finding = { path: string; line: number; kind: 'term' | 'email' | 'docs' | 'file'; termIndex?: number };
 
-const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
-const ALLOWED_EMAIL = /(@users\.noreply\.github\.com|@example\.com|@example\.org|\.test)$/i;
+// the last label starts with a letter, so node@24.18.0 and checkout@v7.0.1 are not addresses
+const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z][A-Za-z0-9-]*(?![A-Za-z0-9-]|\.[A-Za-z0-9])/g;
+const ALLOWED_EMAIL = /(@users\.noreply\.github\.com|@example\.com|@example\.org|\.test)$|^noreply@github\.com$/i;
 const alnum = (c: string | undefined) => c !== undefined && /[A-Za-z0-9]/.test(c);
 
 function hasTerm(line: string, term: string): boolean {
   const hay = line.toLowerCase();
   const needle = term.toLowerCase();
   for (let i = hay.indexOf(needle); i !== -1; i = hay.indexOf(needle, i + 1)) {
-    if (!alnum(line[i - 1]) && !alnum(line[i + needle.length])) return true;
+    // hay, not line: lowercasing can change the length (İ)
+    if (!alnum(hay[i - 1]) && !alnum(hay[i + needle.length])) return true;
   }
   return false;
 }
 
 // Terms are written as words; code and names join them in camelCase (zorblaxRate, ZORBLAXBank).
 export const splitCamel = (s: string) => s.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z])([A-Z][a-z])/g, '$1 $2');
+// Multi-word terms are written with one space; text joins words with - _ . / camelCase or several spaces.
+export const spaced = (s: string) => splitCamel(s).replace(/[-_./\s]+/g, ' ');
+const matches = (text: string, sp: string, term: string) => hasTerm(text, term) || (sp !== text && hasTerm(sp, term));
+
+// UTF-16 text (with its BOM) is decoded; any other file with a NUL byte is binary and gives no text, so only its name is checked.
+export function decodeText(buf: Buffer): string {
+  if (buf[0] === 0xff && buf[1] === 0xfe) return new TextDecoder('utf-16le').decode(buf);
+  if (buf[0] === 0xfe && buf[1] === 0xff) return new TextDecoder('utf-16be').decode(buf);
+  return buf.includes(0) ? '' : buf.toString('utf8');
+}
 
 export function parseDenylist(text: string): string[] {
   return text
@@ -44,10 +56,10 @@ export function findPersonalData(
     if (/\.(csv|pdf|age|db|sqlite\w*)$/i.test(path)) out.push({ path, line: 0, kind: 'file' });
     content.split('\n').forEach((text, i) => {
       const line = i + 1;
-      const split = splitCamel(text);
+      const split = spaced(text);
       if (allow.has(`${path}\t${text.replace(/\r$/, '')}`)) return;
       terms.forEach((term, termIndex) => {
-        if (term && (hasTerm(text, term) || (split !== text && hasTerm(split, term)))) out.push({ path, line, kind: 'term', termIndex });
+        if (term && matches(text, split, term)) out.push({ path, line, kind: 'term', termIndex });
       });
       if (text.includes('@') && (text.match(EMAIL) ?? []).some((m) => !ALLOWED_EMAIL.test(m))) {
         out.push({ path, line, kind: 'email' });
@@ -58,7 +70,17 @@ export function findPersonalData(
 }
 
 export function findMessagePersonalData(message: string, terms: string[], allow?: Set<string>): Finding[] {
-  return findPersonalData([{ path: 'commit message', content: message }], terms, allow);
+  const out = findPersonalData([{ path: 'commit message', content: message }], terms, allow);
+  // a multi-word term wrapped onto the next line, reported at the second line
+  const lines = message.split('\n');
+  const has = (s: string, term: string) => matches(s, spaced(s), term);
+  for (let i = 1; i < lines.length; i++) {
+    const pair = `${lines[i - 1]} ${lines[i]}`;
+    terms.forEach((term, termIndex) => {
+      if (term && has(pair, term) && !has(lines[i - 1]!, term) && !has(lines[i]!, term)) out.push({ path: 'commit message', line: i + 1, kind: 'term', termIndex });
+    });
+  }
+  return out;
 }
 
 export function formatFinding(f: Finding): string {
@@ -88,9 +110,7 @@ function stagedFiles(): { path: string; content: string }[] {
     .filter(Boolean);
   const files: { path: string; content: string }[] = [];
   for (const path of names) {
-    const buf = execFileSync('git', ['show', `:${path}`], { maxBuffer: 256 * 1024 * 1024 });
-    // a binary file is listed with no text, so its name is still checked
-    files.push({ path, content: buf.includes(0) ? '' : buf.toString('utf8') });
+    files.push({ path, content: decodeText(execFileSync('git', ['show', `:${path}`], { maxBuffer: 256 * 1024 * 1024 })) });
   }
   return files;
 }

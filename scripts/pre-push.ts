@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { findMessagePersonalData, findPersonalData, formatFinding, loadLists, splitCamel } from './check-personal-data.ts';
+import { decodeText, findMessagePersonalData, findPersonalData, formatFinding, loadLists } from './check-personal-data.ts';
 import { ghEvidence, runCli } from './pipeline-check.ts';
 
 export type PushRef = { localRef: string; localSha: string; remoteRef: string; remoteSha: string };
@@ -24,7 +24,9 @@ export function outgoingCommits(r: PushRef, remote: string, git: Git): string[] 
     }
   }
   const not = isZero(r.remoteSha) ? [] : [r.remoteSha];
-  return git(['rev-list', r.localSha, '--not', ...not, `--remotes=${remote}`]).split('\n').filter(Boolean);
+  // a push by URL has no remote-tracking refs of its own, so every remote's refs count as public
+  const named = git(['remote']).split('\n').includes(remote);
+  return git(['rev-list', r.localSha, '--not', ...not, named ? `--remotes=${remote}` : '--remotes']).split('\n').filter(Boolean);
 }
 
 // Added lines only, at their new-file line numbers. A merge shows only what differs from git's own
@@ -36,9 +38,15 @@ export function commitFiles(sha: string, git: Git): { path: string; content: str
   }
   const args = ['show', '--format=', '--no-color', '--no-textconv', '--diff-merges=remerge', '--diff-filter=d', sha];
   const names = git([...args, '--name-only', '-z']).split('\0').filter(Boolean);
-  const sections = git([...args, '--unified=0']).split(/^diff --git .*$/m).slice(1);
+  // a typechange shows as a deletion plus an addition; the deletion has no name in --name-only
+  const sections = git([...args, '--unified=0']).split(/^diff --git .*$/m).slice(1).filter((d) => !/^deleted file mode /m.test(d));
   if (sections.length !== names.length) throw new Error(`personal-data check: cannot map the diff of ${sha} to file names`);
   return names.map((path, i) => {
+    // git shows UTF-16 as binary; its whole blob is decoded and scanned
+    if (/^Binary files /m.test(sections[i]!)) {
+      const gitDir = git(['rev-parse', '--absolute-git-dir']).trim();
+      return { path, content: decodeText(execFileSync('git', ['--git-dir', gitDir, 'cat-file', 'blob', `${sha}:${path}`], { maxBuffer: 256 * 1024 * 1024 })) };
+    }
     const lines: string[] = [];
     let at = 0;
     for (const l of sections[i]!.split('\n')) {
@@ -50,42 +58,52 @@ export function commitFiles(sha: string, git: Git): { path: string; content: str
   });
 }
 
-// Multi-word terms are written with spaces; names use - _ . / or camelCase instead. Each line holds the name and its spaced form.
-export const names = (list: string[]) =>
-  list.map((n) => `${n} ${splitCamel(n).replace(/[-_./]+/g, ' ')}`).join('\n');
-
-export function scanCommit(sha: string, git: Git, terms: string[], allow?: Set<string>): string[] {
+// anon: file paths print as file#<n> (CI logs are public, and a file name can hold a term)
+export function scanCommit(sha: string, git: Git, terms: string[], allow?: Set<string>, anon = false): string[] {
   const files = commitFiles(sha, git);
+  const label = (p: string) => { const i = files.findIndex((f) => f.path === p); return anon && i >= 0 ? `file#${i + 1}` : p; };
   return [
-    ...findPersonalData([...files, { path: 'file name', content: names(files.map((f) => f.path)) }], terms, allow).map(formatFinding),
+    ...findPersonalData([...files, { path: 'file name', content: files.map((f) => f.path).join('\n') }], terms, allow).map((f) => formatFinding({ ...f, path: label(f.path) })),
     ...findMessagePersonalData(git(['log', '-1', '--format=%B', sha]), terms, allow).map(formatFinding),
     ...findPersonalData([{ path: 'identity', content: git(['log', '-1', '--format=%an%n%ae%n%cn%n%ce', sha]) }], terms, allow).map(formatFinding),
   ].map((f) => `${sha.slice(0, 12)} ${f}`);
 }
 
-export function scanPush(remote: string, refs: PushRef[], git: Git, terms: string[], allow: Set<string>, checkRelease: (v: string) => string[]): string[] {
+export function scanPush(remote: string, refs: PushRef[], git: Git, terms: string[], allow: Set<string>, checkRelease: (v: string, commit: string) => string[]): string[] {
   const out: string[] = [];
   const scan = (path: string, content: string) => findPersonalData([{ path, content }], terms, allow).map(formatFinding);
+  const type = (o: string) => git(['cat-file', '-t', o]).trim();
   for (const r of refs) {
     if (isZero(r.localSha)) continue;
-    for (const sha of outgoingCommits(r, remote, git)) {
-      out.push(...scanCommit(sha, git, terms, allow));
-    }
-    const name = r.remoteRef.replace(/^refs\/(heads|tags)\//, '');
-    out.push(...scan('ref name', names([name])));
     // The tag object's own name can differ from the pushed ref name, and a tag can point at another tag.
-    for (let obj = r.localSha; git(['cat-file', '-t', obj]).trim() === 'tag';) {
+    const tagOut: string[] = [];
+    let obj = r.localSha;
+    for (; type(obj) === 'tag';) {
       const tag = git(['cat-file', 'tag', obj]);
       const at = tag.indexOf('\n\n');
       const header = (at < 0 ? tag : tag.slice(0, at)).split('\n');
-      out.push(...scan('tag header', names(header.filter((l) => /^(tag|tagger) /.test(l)))));
-      out.push(...scan('tag message', stripSignature(at < 0 ? '' : tag.slice(at + 2))));
+      tagOut.push(...scan('tag header', header.filter((l) => /^(tag|tagger) /.test(l)).join('\n')));
+      tagOut.push(...scan('tag message', stripSignature(at < 0 ? '' : tag.slice(at + 2))));
       obj = header.find((l) => l.startsWith('object '))!.slice(7);
     }
+    if (type(obj) !== 'commit') {
+      out.push(`${r.remoteRef}: push refused, it does not point at a commit`);
+      continue;
+    }
+    for (const sha of outgoingCommits(r, remote, git)) out.push(...scanCommit(sha, git, terms, allow));
+    out.push(...scan('ref name', r.remoteRef.replace(/^refs\/(heads|tags)\//, '')), ...tagOut);
+    if (!/^refs\/tags\/[vV]/.test(r.remoteRef)) continue;
     const v = r.remoteRef.match(/^refs\/tags\/v(\d+\.\d+\.\d+)$/);
-    if (v) out.push(...checkRelease(v[1]!));
+    if (!v) out.push(`${r.remoteRef}: push refused, release tags are vX.Y.Z`);
+    else if (obj === r.localSha) out.push(`${r.remoteRef}: push refused, a release tag must be annotated (git tag -s)`);
+    else if (!onMain(obj, remote, git)) out.push(`${r.remoteRef}: push refused, its commit is not on ${remote}/main (fetch, or push to the named remote)`);
+    else out.push(...checkRelease(v[1]!, obj));
   }
   return out;
+}
+
+function onMain(commit: string, remote: string, git: Git): boolean {
+  try { git(['merge-base', '--is-ancestor', commit, `refs/remotes/${remote}/main`]); return true; } catch { return false; }
 }
 
 // A signed tag ends with a base64 signature block, which can spell short terms by chance; only that trailing block is dropped.
@@ -108,7 +126,7 @@ function main(): void {
     };
     const remote = process.argv[2];
     if (!remote) throw new Error('personal-data check: push refused, no remote name given');
-    const out = scanPush(remote, parsePushLines(readFileSync(0, 'utf8')), git, terms, allow, (v) => runCli(['release', v], { ev: ghEvidence() }));
+    const out = scanPush(remote, parsePushLines(readFileSync(0, 'utf8')), git, terms, allow, (v, commit) => runCli(['release', v, commit], { ev: ghEvidence() }));
     for (const line of out) console.log(line);
     if (out.length) process.exit(1);
     console.log('personal-data check: clean');

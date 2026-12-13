@@ -2,15 +2,15 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { checkDeploy, checkLedger, checkRelease, parseLedger, type Evidence, type Ledger } from './pipeline.ts';
+import { checkDeploy, checkLedger, checkMerge, checkRelease, parseLedger, type Evidence, type Ledger } from './pipeline.ts';
 
-const sh = (cmd: string) => (args: string[]) => {
+export const sh = (cmd: string) => (args: string[]) => {
   try {
     return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (e) {
     // gh pr checks exits non-zero while checks are pending or failing but still prints the JSON
     const out = (e as { stdout?: unknown }).stdout;
-    if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'checks' && typeof out === 'string' && out.trim()) return out;
+    if (args[0] === 'pr' && args[1] === 'checks' && typeof out === 'string' && out.trim()) return out;
     throw e;
   }
 };
@@ -18,32 +18,49 @@ const sh = (cmd: string) => (args: string[]) => {
 export function ghEvidence(run: (args: string[]) => string = sh('gh')): Evidence {
   const json = (pr: number, sub: string, field: string) => JSON.parse(run(['pr', sub, String(pr), '--json', field]));
   return {
+    // a seat output counts only when it is one finished, non-empty run
     seatHash(ledgerPath, seat) {
       const base = join(ledgerPath.replace(/\.md$/, ''), seat);
-      const file = ['.json', '.jsonl'].map((x) => base + x).find((f) => existsSync(f));
-      return file ? createHash('sha256').update(readFileSync(file)).digest('hex') : null;
+      const files = ['.json', '.jsonl'].map((x) => base + x).filter((f) => existsSync(f));
+      if (files.length !== 1) return null;
+      const buf = readFileSync(files[0]!);
+      return finished(files[0]!, buf.toString('utf8')) ? createHash('sha256').update(buf).digest('hex') : null;
     },
     prMerged: (pr) => json(pr, 'view', 'state').state === 'MERGED',
     prChecksGreen(pr) {
-      const checks = json(pr, 'checks', 'bucket') as { bucket: string }[];
-      return checks.length > 0 && checks.every((c) => c.bucket === 'pass' || c.bucket === 'skipping');
+      const checks = json(pr, 'checks', 'name,bucket') as { name: string; bucket: string }[];
+      return checks.some((c) => c.name === 'personal-data' && c.bucket === 'pass') && checks.every((c) => c.bucket === 'pass' || c.bucket === 'skipping');
     },
-    // gh pr view --json files stops at 100 files
-    prTouchesApp: (pr) =>
-      run(['api', '--paginate', `repos/{owner}/{repo}/pulls/${pr}/files`, '--jq', '.[].filename']).split('\n').some((f) => f.startsWith('app-ios/')),
+    // gh pr view --json files stops at 100 files; a renamed file counts at its old path too
+    prFiles: (pr) =>
+      run(['api', '--paginate', `repos/{owner}/{repo}/pulls/${pr}/files`, '--jq', '.[] | .filename, (.previous_filename // empty)']).split('\n').filter(Boolean),
+    prHead: (pr) => json(pr, 'view', 'headRefOid').headRefOid,
   };
 }
 
-export function prsBetween(fromSha: string, git: (args: string[]) => string = sh('git')): number[] {
+function finished(file: string, text: string): boolean {
+  try {
+    if (file.endsWith('.jsonl')) return text.split('\n').some((l) => l.trim() && JSON.parse(l).type === 'turn.completed');
+    const j = JSON.parse(text);
+    const out = j.result ?? j.response;
+    return !j.is_error && typeof out === 'string' && out.trim() !== '';
+  } catch {
+    return false;
+  }
+}
+
+// Every first-parent commit from fromSha to `to` must be a PR merge (merge commit or squash), so nothing reaches prod around a ledger.
+export function prsBetween(fromSha: string, git: (args: string[]) => string = sh('git'), to = 'HEAD'): number[] {
   let out: string;
   try {
-    out = git(['log', '--merges', '--format=%s', `${fromSha}..HEAD`]);
+    out = git(['log', '--first-parent', '--format=%h %s', `${fromSha}..${to}`]);
   } catch {
     throw new Error(`pipeline: ${fromSha} is not in local history; git fetch first`);
   }
-  return out.split('\n').flatMap((s) => {
-    const m = s.match(/^Merge pull request #(\d+)/);
-    return m ? [Number(m[1])] : [];
+  return out.split('\n').filter(Boolean).map((l) => {
+    const m = l.match(/^\S+ Merge pull request #(\d+)/) ?? l.match(/\(#(\d+)\)$/);
+    if (!m) throw new Error(`pipeline: commit ${l.split(' ')[0]} is not a PR merge`);
+    return Number(m[1]);
   });
 }
 
@@ -63,7 +80,8 @@ function failClosed(ev: Evidence, errors: string[]): Evidence {
     seatHash: (p, s) => g(null, () => ev.seatHash(p, s)),
     prMerged: (n) => g(false, () => ev.prMerged(n)),
     prChecksGreen: (n) => g(false, () => ev.prChecksGreen(n)),
-    prTouchesApp: (n) => g(true, () => ev.prTouchesApp(n)),
+    prFiles: (n) => g(['app-ios/', 'server/'], () => ev.prFiles(n)),
+    prHead: (n) => g('', () => ev.prHead(n)),
   };
 }
 
@@ -78,9 +96,15 @@ function runChecks(argv: string[], deps: Deps): string[] {
     const l = parseLedger(arg, readFileSync(arg, 'utf8'));
     return checkLedger(l, deps.ev, flag === '--through' ? through : undefined);
   }
-  if (mode === 'release' && arg) return checkRelease(arg, loadLedgers(deps.dir), deps.ev);
+  if (mode === 'release' && arg) {
+    const git = deps.git ?? sh('git');
+    const to = flag ?? 'HEAD';
+    const prev = git(['describe', '--tags', '--abbrev=0', '--match', 'v*', '--exclude', `v${arg}`, to]).trim();
+    return checkRelease(arg, loadLedgers(deps.dir), deps.ev, prsBetween(prev, git, to));
+  }
   if (mode === 'deploy' && arg) return checkDeploy(prsBetween(arg, deps.git), loadLedgers(deps.dir), deps.ev);
-  throw new Error('pipeline: usage: pipeline-check.ts ledger <path> [--through <stage>] | release <x.y.z> | deploy <fromSha>');
+  if (mode === 'merge' && /^\d+$/.test(arg ?? '')) return checkMerge(Number(arg), loadLedgers(deps.dir), deps.ev);
+  throw new Error('pipeline: usage: pipeline-check.ts ledger <path> [--through <stage>] | release <x.y.z> [<commit>] | deploy <fromSha> | merge <pr>');
 }
 
 function main() {

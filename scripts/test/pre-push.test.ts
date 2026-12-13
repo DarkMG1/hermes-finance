@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { outgoingCommits, parsePushLines, scanPush, type PushRef } from '../pre-push.ts';
+import { outgoingCommits, parsePushLines, scanCommit, scanPush, type PushRef } from '../pre-push.ts';
 
 const terms = ['Zorblax Bank', 'Quentin Example'];
 const ZERO = '0'.repeat(40);
@@ -83,15 +83,78 @@ test('tag message with a term is refused', (t) => {
   assert.ok(scanPush('origin', [ref], git, terms, new Set(), noRelease).includes('tag message:1: personal data (term #0)'));
 });
 
-test('tag v9.9.9 runs the release check', (t) => {
+const tagRef = (git: (a: string[]) => string, name: string, remoteRef = `refs/tags/${name}`): PushRef =>
+  ({ localRef: `refs/tags/${name}`, localSha: git(['rev-parse', name]).trim(), remoteRef, remoteSha: ZERO });
+
+test('tag v9.9.9 runs the release check on the tagged commit', (t) => {
   const { git, commit } = repo(t);
   const head = commit('a.txt', 'clean\n');
-  git(['tag', 'v9.9.9']);
-  const seen: string[] = [];
-  const ref: PushRef = { localRef: 'refs/tags/v9.9.9', localSha: head, remoteRef: 'refs/tags/v9.9.9', remoteSha: ZERO };
-  const out = scanPush('origin', [ref], git, terms, new Set(), (v) => { seen.push(v); return ['pipeline: release 9.9.9 incomplete']; });
-  assert.deepEqual(seen, ['9.9.9']);
+  git(['push', '-q', 'origin', 'main']);
+  git(['tag', '-a', 'v9.9.9', '-m', 'release']);
+  const seen: string[][] = [];
+  const out = scanPush('origin', [tagRef(git, 'v9.9.9')], git, terms, new Set(), (v, c) => { seen.push([v, c]); return ['pipeline: release 9.9.9 incomplete']; });
+  assert.deepEqual(seen, [['9.9.9', head]]);
   assert.deepEqual(out, ['pipeline: release 9.9.9 incomplete']);
+});
+
+test('release-like tags: only annotated vX.Y.Z on the remote main pass to the release check', (t) => {
+  const { git, commit } = repo(t);
+  commit('a.txt', 'clean\n');
+  git(['push', '-q', 'origin', 'main']);
+  const ran = () => ['release ran'];
+  for (const n of ['v2.6.0-rc1', 'V2.6.0', 'v2.6']) {
+    git(['tag', '-a', n, '-m', 'x']);
+    assert.deepEqual(scanPush('origin', [tagRef(git, n)], git, terms, new Set(), ran), [`refs/tags/${n}: push refused, release tags are vX.Y.Z`]);
+  }
+  git(['tag', 'v3.0.0']);
+  assert.deepEqual(scanPush('origin', [tagRef(git, 'v3.0.0')], git, terms, new Set(), ran), ['refs/tags/v3.0.0: push refused, a release tag must be annotated (git tag -s)']);
+  git(['checkout', '-q', '-b', 'side']);
+  commit('b.txt', 'clean\n');
+  git(['tag', '-a', 'v3.1.0', '-m', 'x']);
+  const off = scanPush('origin', [tagRef(git, 'v3.1.0')], git, terms, new Set(), ran);
+  assert.equal(off.at(-1), 'refs/tags/v3.1.0: push refused, its commit is not on origin/main (fetch, or push to the named remote)');
+});
+
+test('a tag on a blob or tree is refused', (t) => {
+  const { git, commit } = repo(t);
+  commit('a.txt', 'clean\n');
+  git(['tag', '-a', 'blobtag', '-m', 'x', 'HEAD:a.txt']);
+  assert.deepEqual(scanPush('origin', [tagRef(git, 'blobtag')], git, terms, new Set(), noRelease), ['refs/tags/blobtag: push refused, it does not point at a commit']);
+});
+
+test('a push by URL treats every remote ref as public', (t) => {
+  const { git, commit, root } = repo(t);
+  commit('pub.txt', 'Zorblax Bank\n');
+  git(['push', '-q', 'origin', 'main']);
+  const head = commit('b.txt', 'clean\n');
+  assert.deepEqual(outgoingCommits(branchRef('feat', head), join(root, 'remote.git'), git), [head]);
+});
+
+test('a typechange (file to symlink) is scanned, not refused', (t) => {
+  const { git, commit, dir } = repo(t);
+  commit('a.txt', 'clean\n');
+  unlinkSync(join(dir, 'a.txt'));
+  symlinkSync('zorblax', join(dir, 'a.txt'));
+  git(['add', '-A']);
+  git(['commit', '-q', '-m', 'link']);
+  const head = git(['rev-parse', 'HEAD']).trim();
+  assert.deepEqual(scanPush('origin', [branchRef('feat', head)], git, ['zorblax'], new Set(), noRelease), [`${S(head)} a.txt:1: personal data (term #0)`]);
+});
+
+test('a UTF-16 file is decoded and scanned', (t) => {
+  const { git, dir } = repo(t);
+  writeFileSync(join(dir, 'u.txt'), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('ok\nZorblax Bank\n', 'utf16le')]));
+  git(['add', '-A']);
+  git(['commit', '-q', '-m', 'u']);
+  const head = git(['rev-parse', 'HEAD']).trim();
+  assert.deepEqual(scanPush('origin', [branchRef('feat', head)], git, terms, new Set(), noRelease), [`${S(head)} u.txt:2: personal data (term #0)`]);
+});
+
+test('scanCommit anon prints file#n instead of the path', (t) => {
+  const { git, commit } = repo(t);
+  commit('a.txt', 'clean\n');
+  const head = commit('zorblax-bank.txt', 'Zorblax Bank\n');
+  assert.deepEqual(scanCommit(head, git, terms, undefined, true), [`${S(head)} file#1:1: personal data (term #0)`, `${S(head)} file name:1: personal data (term #0)`]);
 });
 
 test('delete push scans nothing', (t) => {
@@ -183,8 +246,8 @@ test('author, committer and tagger identities are scanned', (t) => {
   assert.deepEqual(scanPush('origin', [branchRef('feat', head)], git, terms, new Set(), noRelease), [
     `${S(head)} identity:1: personal data (term #1)`, `${S(head)} identity:2: email address`,
   ]);
-  git(['-c', `user.email=tagger${AT}corp.io`, 'tag', '-a', 'v0.0.1', '-m', 'ok', 'HEAD~1']);
-  const ref: PushRef = { localRef: 'refs/tags/v0.0.1', localSha: git(['rev-parse', 'v0.0.1']).trim(), remoteRef: 'refs/tags/v0.0.1', remoteSha: ZERO };
+  git(['-c', `user.email=tagger${AT}corp.io`, 'tag', '-a', 'id-tag', '-m', 'ok', 'HEAD~1']);
+  const ref = tagRef(git, 'id-tag');
   assert.deepEqual(scanPush('origin', [ref], git, terms, new Set(), noRelease), ['tag header:2: email address']);
 });
 
@@ -204,7 +267,7 @@ test('the tag object\'s own name and nested tags are scanned', (t) => {
   const { git, commit } = repo(t);
   commit('a.txt', 'clean\n');
   git(['tag', '-a', 'quentin-example', '-m', 'ok']);
-  const renamed: PushRef = { localRef: 'refs/tags/quentin-example', localSha: git(['rev-parse', 'quentin-example']).trim(), remoteRef: 'refs/tags/v1.0.0', remoteSha: ZERO };
+  const renamed: PushRef = { localRef: 'refs/tags/quentin-example', localSha: git(['rev-parse', 'quentin-example']).trim(), remoteRef: 'refs/tags/x1.0.0', remoteSha: ZERO };
   assert.deepEqual(scanPush('origin', [renamed], git, terms, new Set(), noRelease), ['tag header:1: personal data (term #1)']);
   git(['tag', '-a', 'zorblaxBank', '-m', 'Quentin Example inside']);
   git(['tag', '-a', 'outer', '-m', 'ok', 'zorblaxBank']);

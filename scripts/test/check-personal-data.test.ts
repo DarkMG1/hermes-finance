@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { findMessagePersonalData, findPersonalData, parseAllowlist, parseDenylist, splitCamel } from '../check-personal-data.ts';
+import { decodeText, findMessagePersonalData, findPersonalData, parseAllowlist, parseDenylist, spaced, splitCamel } from '../check-personal-data.ts';
 
 const terms = ['Zorblax Bank', 'Quentin Example', 'cafe'];
 const AT = '@';
@@ -103,4 +103,40 @@ test('terms inside camelCase identifiers match once; plain substrings still do n
 
 test('splitCamel splits lower-to-upper and capital runs before a capitalized word', () => {
   assert.equal(splitCamel('fixZORBLAXBank2x'), 'fix ZORBLAX Bank2x');
+});
+
+test('terms joined by _ - . / or several spaces match', () => {
+  for (const t of ['ZORBLAX_BANK', 'see /zorblax-bank/', 'Zorblax   Bank', 'zorblax.bank']) {
+    assert.deepEqual(findPersonalData(f('a.ts', t), terms), [{ path: 'a.ts', line: 1, kind: 'term', termIndex: 0 }], t);
+  }
+  assert.equal(spaced('fix/zorblaxBank_x'), 'fix zorblax Bank x');
+});
+
+test('a term wrapped across two message lines is reported once, at the second line', () => {
+  assert.deepEqual(findMessagePersonalData('paid Zorblax\nBank today', terms), [{ path: 'commit message', line: 2, kind: 'term', termIndex: 0 }]);
+  assert.deepEqual(findMessagePersonalData('Zorblax Bank\nBank', terms), [{ path: 'commit message', line: 1, kind: 'term', termIndex: 0 }]);
+});
+
+test('version pins are not email addresses; real ones still are', () => {
+  for (const t of ['node@24.18.0', 'actions/checkout@v7.0.1 # v7.0.1', 'pkg@1.2.3-beta.1']) assert.deepEqual(findPersonalData(f('a.ts', t), []), [], t);
+  assert.equal(findPersonalData(f('a.ts', `x${AT}corp.io`), []).length, 1);
+  assert.equal(findPersonalData(f('a.ts', `x${AT}mail.corp2.io`), []).length, 1);
+});
+
+test('GitHub\'s noreply address is allowed', () => {
+  assert.deepEqual(findPersonalData(f('a.ts', `noreply${AT}github.com`), []), []);
+  assert.equal(findPersonalData(f('a.ts', `someone${AT}github.com`), []).length, 1);
+});
+
+test('a lowercase that changes length does not shift the term boundary', () => {
+  assert.equal(findPersonalData(f('a.ts', '\u0130 cafe'), terms).length, 1);
+});
+
+test('decodeText reads UTF-16 with a BOM; other NUL files give no text', () => {
+  const le = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('Zorblax Bank\n', 'utf16le')]);
+  assert.equal(decodeText(le), 'Zorblax Bank\n');
+  const be = Buffer.from(le.subarray(2)).swap16();
+  assert.equal(decodeText(Buffer.concat([Buffer.from([0xfe, 0xff]), be])), 'Zorblax Bank\n');
+  assert.equal(decodeText(Buffer.from([0x41, 0, 0x42])), '');
+  assert.equal(decodeText(Buffer.from('plain')), 'plain');
 });

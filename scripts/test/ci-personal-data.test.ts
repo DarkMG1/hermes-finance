@@ -15,10 +15,8 @@ test('pull_request event yields title, body, branch and range', () => {
   assert.deepEqual(r.range, ['b', 'h']);
 });
 
-test('branch name is scanned in its spaced form', () => {
-  const r = eventTexts(pr({ head: { ref: 'feat/zorblax-bank', sha: 'h' } }));
+test('branch name is scanned with its separators read as spaces', () => {
   assert.equal(scanEvent(pr({ head: { ref: 'feat/zorblax-bank', sha: 'h' } }), () => '', terms).length, 1);
-  assert.match(r.texts[2]!.content, /zorblax bank/);
 });
 
 test('issue_comment yields comment body', () => {
@@ -71,4 +69,28 @@ test('a term in a commit between base and head is reported; a clean range is not
   assert.equal(out.length, 1);
   assert.ok(out[0]!.startsWith(dirty.slice(0, 12)));
   assert.ok(!out[0]!.includes('Zorblax'));
+});
+
+test('CI prints file#n, never the file name', (t) => {
+  const { git, commit } = repo(t);
+  const base = commit('one\n');
+  const dirty = commit('paid Zorblax Bank today\n');
+  assert.deepEqual(scanEvent(pr({ head: { ref: 'feat/x', sha: dirty }, base: { sha: base } }), git, terms), [`${dirty.slice(0, 12)} file#1:1: personal data (term #0)`]);
+});
+
+const push = (over: object = {}) => ({ ref: 'refs/heads/feat/x', before: 'b', after: 'h', repository: { default_branch: 'main' }, ...over });
+
+test('push events: ref name and the pushed range; a new ref is ranged from the default branch; a delete has no range', () => {
+  assert.deepEqual(eventTexts(push()), { texts: [{ path: 'ref name', content: 'feat/x' }], range: ['b', 'h'] });
+  assert.deepEqual(eventTexts(push({ before: '0'.repeat(40) })).range, ['refs/remotes/origin/main', 'h']);
+  assert.equal(eventTexts(push({ deleted: true })).range, null);
+  assert.equal(scanEvent(push({ ref: 'refs/tags/zorblax-bank', deleted: true }), () => '', terms).length, 1);
+  assert.throws(() => eventTexts({ ref: 'refs/heads/x' }), /malformed event/);
+});
+
+test('release events: name, notes and tag name', () => {
+  const r = eventTexts({ release: { name: 'N', body: 'about Zorblax Bank', tag_name: 'v1.0.0' } });
+  assert.deepEqual(r.texts.map((x) => x.path), ['release name', 'release notes', 'tag name']);
+  assert.equal(r.range, null);
+  assert.deepEqual(scanEvent({ release: { name: 'N', body: 'about Zorblax Bank', tag_name: 'v1.0.0' } }, () => '', terms), ['release notes:1: personal data (term #0)']);
 });

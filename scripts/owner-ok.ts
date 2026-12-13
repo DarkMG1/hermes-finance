@@ -1,16 +1,19 @@
 import { appendFileSync, readFileSync } from 'node:fs';
+import { basename } from 'node:path';
 import { STAGES, parseLedger } from './pipeline.ts';
 
-export function ownerOkLine(stage: string, note: string, now: Date = new Date()): string {
-  return `owner-ok ${stage} ${now.toISOString()} "${note}"`;
+// the ledger's file name binds the stamp to it, so a ledger copied as a template carries no valid stamps
+export function ownerOkLine(stage: string, ledger: string, note: string, now: Date = new Date()): string {
+  return `owner-ok ${stage} ${now.toISOString()} ${basename(ledger)} "${note}"`;
 }
 
 export function appendOwnerOk(path: string, stage: string, note: string, now?: Date): string {
   if (note.includes('"') || /[\r\n]/.test(note)) throw new Error('pipeline: note must be one line without double quotes');
+  if (/\s/.test(basename(path))) throw new Error('pipeline: ledger file name must have no spaces');
   const text = readFileSync(path, 'utf8');
   const l = parseLedger(path, text);
   if (!STAGES[l.kind].includes(stage.replace(/^waive-/, ''))) throw new Error(`pipeline: ${stage} is not a ${l.kind} stage`);
-  const line = ownerOkLine(stage, note, now);
+  const line = ownerOkLine(stage, path, note, now);
   appendFileSync(path, `${text.endsWith('\n') ? '' : '\n'}${line}\n`);
   return line;
 }

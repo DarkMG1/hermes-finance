@@ -24,11 +24,15 @@ if [[ "$live" == */releases/"$SHA" ]]; then
 fi
 
 if [ -n "$live" ]; then
+  [[ "${live##*/}" =~ ^[0-9a-f]{40}$ ]] || { echo "deploy: live release ${live##*/} is not a commit sha; refusing" >&2; exit 1; }
   gate="$(node scripts/pipeline-check.ts deploy "${live##*/}" 2>&1)" || { echo "$gate" >&2; exit 1; }
   echo "$gate"
   grep -qx 'pipeline: ok' <<<"$gate" || { echo "deploy: pipeline check did not report ok" >&2; exit 1; }
+elif [ "${HERMES_DEPLOY_FIRST:-}" = 1 ]; then
+  echo "deploy: no live release; first deploy (HERMES_DEPLOY_FIRST=1), skipping the pipeline check" >&2
 else
-  echo "deploy: no live release found; skipping the pipeline check" >&2
+  echo "deploy: no live release found; for a first deploy on a new host set HERMES_DEPLOY_FIRST=1" >&2
+  exit 1
 fi
 
 # bash reads a piped script a byte at a time, so tar gets the archive that follows the first line

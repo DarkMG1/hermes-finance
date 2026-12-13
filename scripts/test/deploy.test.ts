@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 
 const deploy = readFileSync(new URL('../deploy.sh', import.meta.url), 'utf8');
 const rollback = deploy.slice(deploy.indexOf('echo "deploy: /v1/health did not report'), deploy.lastIndexOf('\nREMOTE'));
@@ -193,4 +193,60 @@ test('pipeline check runs before the release upload', () => {
 
 test('the pipeline gate requires the pipeline: ok line, not just exit 0', () => {
   assert.match(deploy, /pipeline-check\.ts deploy[^\n]*\n[^\n]*\n[^\n]*grep -qx 'pipeline: ok'/);
+});
+
+// Run deploy.sh itself up to the upload, with stub ssh and node on PATH in a throwaway repo.
+function runGate(live: string, node: { out: string; rc?: number }, env: Record<string, string> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'hermes-gate-'));
+  try {
+    const bin = join(dir, 'bin');
+    const repo = join(dir, 'repo');
+    mkdirSync(bin);
+    mkdirSync(join(repo, 'scripts'), { recursive: true });
+    writeFileSync(join(repo, 'scripts', 'deploy.sh'), deploy);
+    const cfg = ['-c', 'commit.gpgsign=false', '-c', 'user.name=Synthetic Quill', '-c', 'user.email=synthetic@example.com', '-C', repo];
+    execFileSync('git', ['init', '-q', repo]);
+    execFileSync('git', [...cfg, 'add', '-A']);
+    execFileSync('git', [...cfg, 'commit', '-q', '-m', 'x']);
+    // the first ssh call reads the live link; any later one is the upload, past the gate
+    writeFileSync(join(bin, 'ssh'), `#!/bin/bash\nin=$(cat)\nif [[ "$in" == *readlink* ]]; then printf '%s\\n' "$LIVE"; else echo upload-reached >&2; exit 3; fi\n`);
+    writeFileSync(join(bin, 'node'), `#!/bin/sh\necho "$*" > "${join(dir, 'node.args')}"\nprintf '%s\\n' "$NODE_OUT"\nexit "\${NODE_RC:-0}"\n`);
+    chmodSync(join(bin, 'ssh'), 0o755);
+    chmodSync(join(bin, 'node'), 0o755);
+    const r = spawnSync('bash', [join(repo, 'scripts', 'deploy.sh')], {
+      cwd: repo, encoding: 'utf8',
+      env: { PATH: `${bin}:/usr/bin:/bin:/opt/homebrew/bin`, HOME: dir, HERMES_DEPLOY_HOST: 'synthetic-host', LIVE: live, NODE_OUT: node.out, NODE_RC: String(node.rc ?? 0), ...env },
+    });
+    let nodeArgs = '';
+    try { nodeArgs = readFileSync(join(dir, 'node.args'), 'utf8').trim(); } catch { /* node never ran */ }
+    return { status: r.status, stderr: r.stderr, nodeArgs };
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+const LIVE_SHA = 'a'.repeat(40);
+
+test('deploy gate: an ok pipeline check lets the deploy go on to the upload', () => {
+  const r = runGate(`/home/synthetic/hermes/releases/${LIVE_SHA}`, { out: 'pipeline: ok' });
+  assert.equal(r.nodeArgs, `scripts/pipeline-check.ts deploy ${LIVE_SHA}`);
+  assert.match(r.stderr, /upload-reached/);
+});
+
+test('deploy gate: a failing or silent pipeline check stops the deploy', () => {
+  for (const node of [{ out: 'pipeline: PR #130 has no ledger', rc: 1 }, { out: '' }]) {
+    const r = runGate(`/home/synthetic/hermes/releases/${LIVE_SHA}`, node);
+    assert.equal(r.status, 1);
+    assert.doesNotMatch(r.stderr, /upload-reached/);
+  }
+});
+
+test('deploy gate: no live release is refused unless HERMES_DEPLOY_FIRST=1; a non-sha live release is refused', () => {
+  const none = runGate('', { out: 'pipeline: ok' });
+  assert.equal(none.status, 1);
+  assert.match(none.stderr, /HERMES_DEPLOY_FIRST=1/);
+  assert.doesNotMatch(none.stderr, /upload-reached/);
+  assert.match(runGate('', { out: '' }, { HERMES_DEPLOY_FIRST: '1' }).stderr, /upload-reached/);
+  const odd = runGate('/home/synthetic/hermes/releases/garbage', { out: 'pipeline: ok' });
+  assert.equal(odd.status, 1);
+  assert.equal(odd.nodeArgs, '');
+  assert.match(odd.stderr, /not a commit sha/);
 });
