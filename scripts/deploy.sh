@@ -23,6 +23,8 @@ if [[ "$live" == */releases/"$SHA" ]]; then
   exit 1
 fi
 
+if [ -n "$live" ]; then node scripts/pipeline-check.ts deploy "${live##*/}"; fi
+
 # bash reads a piped script a byte at a time, so tar gets the archive that follows the first line
 {
   echo "set -e; d=\"\$HOME/hermes/releases/$SHA.tmp\"; rm -rf \"\$d\"; mkdir -p \"\$d\"; exec tar -x -C \"\$d\""

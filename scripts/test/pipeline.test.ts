@@ -169,3 +169,8 @@ test('release ledger may merge without a pr but still needs owner-ok merge', () 
   const t = build('release', {}, [], noPr).split('\n').filter((s) => !s.startsWith('owner-ok merge')).join('\n');
   assert.deepEqual(check(t), ['pipeline: x.md: merge needs owner-ok']);
 });
+
+test('the last owner line for a stage wins', () => {
+  const text = build('feature', { review: '- [-] review: waived' }, [`owner-ok waive-review ${at} "seats=opus"`, `owner-ok waive-review ${at} "seats=opus,fable"`]);
+  assert.ok(check(text).some((p) => p.includes('review missing fable')));
+});

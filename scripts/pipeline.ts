@@ -80,7 +80,7 @@ export function checkLedger(l: Ledger, ev: Evidence, through?: string): string[]
 function checkReview(l: Ledger, s: Stage, p: (m: string) => void, ev: Evidence) {
   let required: readonly string[] = SEATS;
   if (s.mark === '-') {
-    const note = l.owner.find((o) => o.stage === 'waive-review')?.note ?? '';
+    const note = l.owner.findLast((o) => o.stage === 'waive-review')?.note ?? '';
     required = (note.match(/\bseats=([\w,]+)/)?.[1] ?? '').split(',').filter(Boolean);
     if (required.length === 0 || required.some((x) => !(SEATS as readonly string[]).includes(x))) {
       p('review waiver must name seats from the seat list (seats=a,b)');

@@ -185,3 +185,8 @@ test('deploy checks the installed unit and the restart rule before the backup an
   assert.ok(at('sudo -n -l /usr/bin/systemctl restart hermes.service') < at('backup-cli.ts backup'));
   assert.ok(at('sudo -n -l /usr/bin/systemctl restart hermes.service') < at('mv -T "$root/current.new" "$root/current"'));
 });
+
+test('pipeline check runs before the release upload', () => {
+  const check = deploy.indexOf('pipeline-check.ts deploy');
+  assert.ok(check > 0 && check < deploy.indexOf('git archive'));
+});
