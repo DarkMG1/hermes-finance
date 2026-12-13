@@ -24,7 +24,7 @@ const SHORT: Record<string, string> = {
   'label create': 'f cdR', 'label edit': ' cdnR',
 };
 const NAMED = new Set(['label create', 'label edit']);
-const LABEL_VALUE = new Set(['-c', '--color', '-d', '--description', '-n', '--name', '-R', '--repo']);
+const LABEL_VALUE = new Set(['--color', '--description', '--name', '--repo']);
 const SPECS: Record<string, Map<string, Kind>> = {
   'pr create': TITLED, 'pr edit': TITLED, 'issue create': TITLED, 'issue edit': TITLED,
   'pr comment': BODY, 'pr review': BODY, 'issue comment': BODY,
@@ -36,7 +36,7 @@ const SPECS: Record<string, Map<string, Kind>> = {
 };
 
 // flags before the command words that take no value
-const BOOL = new Set(['--help', '--paginate', '--include', '--silent', '--slurp', '--verbose', '--draft', '--web', '--fill']);
+const BOOL = new Set(['--help', '--paginate', '--include', '--silent', '--slurp', '--verbose', '--draft', '--web', '--fill', '--allow-escape-sequences']);
 // Index of a short cluster's first letter not in bools: like pflag, that letter takes the rest of the arg (past one '=') or, with nothing left, the next arg.
 const lead = (a: string, bools = '') => { let j = 1; while (bools.includes(a[j] ?? '-')) j++; return j; };
 // Indexes of the two command words. Like cobra: a two-letter or --long flag without '=' takes the next arg, unless it is a known bool.
@@ -50,11 +50,18 @@ function commandAt(args: string[]): number[] {
   return at;
 }
 // non-text flags whose value can be the next arg, past the command words
-const VALUE = new Set(['-R', '--repo', '--match-head-commit', '--target', '--discussion-category', '--notes-start-tag']);
+const VALUE = new Set(['--repo', '--match-head-commit', '--target', '--discussion-category', '--notes-start-tag']);
+// a short cluster whose first non-bool letter is its last and takes a value, so it takes the next arg (-sR o/r, -fc fff)
+const takesNext = (a: string, name: string) => {
+  const [bools, values] = (SHORT[name] ?? ' ').split(' ') as [string, string];
+  const j = lead(a, bools);
+  return /^-[^-]/.test(a) && j === a.length - 1 && values.includes(a[j]!);
+};
 const positionals = (args: string[]) => {
   const at = commandAt(args);
   const values = new Set(hits(args).map((h) => h.at));
-  return args.filter((a, i) => i > at[1]! && !a.startsWith('-') && !values.has(i) && !VALUE.has(args[i - 1]!));
+  const name = command(args);
+  return args.filter((a, i) => i > at[1]! && !a.startsWith('-') && !values.has(i) && !VALUE.has(args[i - 1]!) && !takesNext(args[i - 1]!, name));
 };
 
 // gh's built-in aliases
@@ -66,6 +73,8 @@ const GROUPS = 'pr|issue|release|repo|label|run|workflow|gist|cache|ruleset|secr
 const READ = new RegExp(`^(api|browse|search|version|help|status)( |$)|^((${GROUPS}) (view|list|ls|status|checks|diff)|auth (status|token)|run watch|pr checkout|repo clone|)$`);
 const DENY = 'gh-checked: not allowed in this checkout; the owner runs it with /opt/homebrew/bin/gh';
 
+// gh api's long flags that take a value (gh 2.105 --help); its bools are in BOOL, any other --long is refused
+const VALUE_LONG = new Set(['--cache', '--field', '--header', '--hostname', '--input', '--jq', '--method', '--preview', '--raw-field', '--template']);
 // Every gh api call that sends fields or a method other than a standalone GET is a write; the one exception is
 // api graphql (fields are its query and variables) with no mutation, @file or --input.
 function apiWrite(cmd: string, args: string[]): boolean {
@@ -80,7 +89,8 @@ function apiWrite(cmd: string, args: string[]): boolean {
     const value = inline || eq ? inline : args[i + 1] ?? '';
     if (/^(-X|--method)$/.test(flag) && !/^GET$/i.test(value)) return true;
     if (/^(-[fF]|--(raw-)?field|--input)$/.test(flag) && !query) return true;
-    if (!inline && !eq && /^(-[HXqtpfF]|--(header|method))$/.test(flag)) i++;
+    if (!eq && /^--./.test(flag) && !BOOL.has(flag) && !VALUE_LONG.has(flag)) throw new Error(`gh-checked: unknown flag ${flag} for gh api; write it as ${flag}=value or check gh-checked`);
+    if (!inline && !eq && (/^-[HXqtpfF]$/.test(flag) || VALUE_LONG.has(flag))) i++;
   }
   return false;
 }
@@ -122,7 +132,7 @@ function hits(args: string[]): Hit[] {
   if (!flags) return [];
   const out: Hit[] = [];
   // a label's name is positional: any non-flag arg past the command words that is not a value flag's value
-  if (NAMED.has(name)) args.forEach((a, i) => { if (i > at[1]! && !a.startsWith('-') && !LABEL_VALUE.has(args[i - 1]!)) out.push({ kind: 'inline', at: i, from: 0 }); });
+  if (NAMED.has(name)) args.forEach((a, i) => { if (i > at[1]! && !a.startsWith('-') && !LABEL_VALUE.has(args[i - 1]!) && !takesNext(args[i - 1]!, name)) out.push({ kind: 'inline', at: i, from: 0 }); });
   // eq: a '=' value is the value even when empty ('--body=' does not take the next arg)
   const take = (kind: Kind, i: number, from: number, eq: boolean) => {
     if (eq || from < args[i]!.length) out.push({ kind, at: i, from });
@@ -142,6 +152,7 @@ function hits(args: string[]): Hit[] {
     } else if (/^-[^-]/.test(a)) {
       const [bools, values] = SHORT[name]!.split(' ') as [string, string];
       const j = lead(a, values.includes('h') ? bools : `${bools}h`);
+      if (a[j] === '=') continue;
       if (a[j] && !values.includes(a[j])) throw new Error(`gh-checked: unknown short flag -${a[j]} in ${a}; write flags separately`);
       const kind = flags.get(`-${a[j]}`);
       if (kind) take(kind, i, j + (a[j + 1] === '=' ? 2 : 1), a[j + 1] === '=');

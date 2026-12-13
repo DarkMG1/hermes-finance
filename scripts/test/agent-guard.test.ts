@@ -110,3 +110,19 @@ test('U15: sh -c blocks owner-ok.ts only as the command or a runtime\'s script, 
   for (const c of ['bash -c "cat scripts/owner-ok.ts"', 'git commit -m \'Allow bash -c "cat scripts/owner-ok.ts"\'']) allowed(c);
   for (const c of ["bash -c 'node scripts/owner-ok.ts l device x'", "sh -c 'scripts/owner-ok.ts a b c'", 'zsh -c " npx tsx ./scripts/owner-ok.ts a"']) blocked(c);
 });
+
+test('V17: the sh -c rule does not cross && to a later mention of owner-ok.ts', () => {
+  for (const c of ['bash -c "node --test scripts/test/x.test.ts && cat scripts/owner-ok.ts"', 'sh -c "node -e 1 && git add scripts/owner-ok.ts"']) allowed(c);
+  blocked("bash -c 'node scripts/owner-ok.ts l device x'");
+});
+
+test('V18: git config get and --type with a separate value read core.hooksPath', () => {
+  for (const c of ['git config get --file .git/config core.hooksPath', 'git config get --type=path core.hooksPath', 'git config --type path --get core.hooksPath']) allowed(c);
+  blocked('git config --file .git/config core.hooksPath /dev/null');
+});
+
+test('V17 rule (3): owner-ok.ts as a runtime arg after && || ; | inside sh -c is blocked', () => {
+  for (const c of ['sh -c "node -e 1 && node scripts/owner-ok.ts l device x"', "bash -c 'true || npx tsx scripts/owner-ok.ts a'", 'sh -c "cd x; node scripts/owner-ok.ts a"', 'sh -c "echo | node ./scripts/owner-ok.ts a"',
+    'sh -c "node -e 1 & node scripts/owner-ok.ts l device x"', 'sh -c "node -e 1 |& node scripts/owner-ok.ts l device x"', "sh -c 'node 2>&1 scripts/owner-ok.ts l device x'", "bash -c 'tsx >&2 scripts/owner-ok.ts l'"]) blocked(c);
+  for (const c of ['bash -c "node --test scripts/test/x.test.ts && cat scripts/owner-ok.ts"', 'sh -c "node -e 1 && git add scripts/owner-ok.ts"']) allowed(c);
+});

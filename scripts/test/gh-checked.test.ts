@@ -383,3 +383,33 @@ test('A4-17 fail closed: a letter that is no known flag of the command is refuse
   assert.deepEqual(messageArgs(['pr', 'create', '-dtX']), { ...none, inline: ['X'] });
   assert.equal(refusal(['pr', 'create', '-h']), null);
 });
+
+test('V13: a long value flag (--template, --jq, --hostname) takes the next arg, so a field after it is a write', () => {
+  for (const a of [['api', 'repos/o/r/labels', '--template', '-q', '-f', 'name=x'], ['api', 'repos/o/r/labels', '--jq', '-t', '-f', 'name=x'], ['api', 'repos/o/r/labels', '--hostname', '-H', '-f', 'name=x']]) assert.ok(refusal(a), a.join(' '));
+});
+
+test('V14: a bool letter with an explicit value (-d=false) is no value letter', () => {
+  for (const a of [['pr', 'create', '-d=false', '-t', 'x'], ['pr', 'merge', '118', '-s', '-d=false']]) assert.equal(refusal(a), null, a.join(' '));
+  assert.deepEqual(messageArgs(['pr', 'create', '-d=false', '-t', 'x']), { ...none, inline: ['x'] });
+});
+
+test('V15: a cluster ending in a value letter (-sR, -dR, -fc) takes the next arg', () => {
+  assert.equal(mergePr(['pr', 'merge', '118', '-sR', 'o/hermes-finance']), 118);
+  assert.equal(refusal(['release', 'create', 'v1', '-dR', 'o/r', '-n', 'x']), null);
+  assert.deepEqual(messageArgs(['label', 'create', 'x', '-fc', 'fff']), { ...none, inline: ['x'] });
+});
+
+test('V16: --allow-escape-sequences is a bool, so graphql stays the command word', () => {
+  assert.equal(refusal(['api', '--allow-escape-sequences', 'graphql', '-f', 'query={a}']), null);
+});
+
+test('V13 fail closed: an unknown gh api long flag is refused; every flag from gh api --help parses', () => {
+  assert.throws(() => refusal(['api', '--newbool', '-f', 'body=x', 'repos/o/r/issues']), /^Error: gh-checked: unknown flag --newbool for gh api; write it as --newbool=value or check gh-checked$/);
+  for (const b of ['--allow-escape-sequences', '--include', '--paginate', '--silent', '--slurp', '--verbose']) {
+    assert.equal(refusal(['api', b, 'repos/o/r/pulls/3']), null, b);
+    assert.ok(refusal(['api', 'repos/o/r/labels', b, '-f', 'name=x']), b);
+  }
+  for (const v of ['--cache', '--header', '--hostname', '--jq', '--method', '--preview', '--template']) assert.equal(refusal(['api', 'repos/o/r/pulls/3', v, v === '--method' ? 'GET' : '-f']), null, v);
+  for (const v of ['--field', '--raw-field', '--input']) assert.ok(refusal(['api', 'repos/o/r/labels', v, 'name=x']), v);
+  assert.equal(refusal(['api', '--help']), null);
+});
