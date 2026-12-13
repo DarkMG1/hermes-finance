@@ -44,16 +44,38 @@ test('release mode needs exactly one release ledger', () => {
 });
 
 test('ghEvidence reads merged, checks and touched files from gh', () => {
-  const answers: Record<string, unknown> = {
-    'view|mergedAt': { mergedAt: '2026-12-12T00:00:00Z' },
-    'view|files': { files: [{ path: 'app-ios/x.swift' }] },
-    'checks|bucket': [{ bucket: 'pass' }, { bucket: 'skipping' }],
-  };
-  const g = ghEvidence((a) => JSON.stringify(answers[`${a[1]}|${a[4]}`]));
+  const g = ghEvidence((a) => {
+    if (a[0] === 'api') return 'server/x.ts\napp-ios/x.swift\n';
+    if (a[1] === 'checks') return JSON.stringify([{ bucket: 'pass' }, { bucket: 'skipping' }]);
+    return JSON.stringify({ state: 'MERGED' });
+  });
   assert.ok(g.prMerged(5) && g.prChecksGreen(5) && g.prTouchesApp(5));
-  const bad = ghEvidence((a) => JSON.stringify(a[1] === 'checks' ? [{ bucket: 'fail' }] : { mergedAt: null, files: [] }));
+  const bad = ghEvidence((a) => {
+    if (a[0] === 'api') return 'server/x.ts\n';
+    if (a[1] === 'checks') return JSON.stringify([{ bucket: 'fail' }]);
+    return JSON.stringify({ state: 'OPEN' });
+  });
   assert.ok(!bad.prMerged(5) && !bad.prChecksGreen(5) && !bad.prTouchesApp(5));
   assert.ok(!ghEvidence(() => '[]').prChecksGreen(5));
+});
+
+test('prTouchesApp pages through every changed file', () => {
+  let args: string[] = [];
+  ghEvidence((a) => { args = a; return ''; }).prTouchesApp(7);
+  assert.deepEqual(args, ['api', '--paginate', 'repos/{owner}/{repo}/pulls/7/files', '--jq', '.[].filename']);
+});
+
+test('an evidence failure becomes a problem and the other PRs are still checked', () => {
+  const dir = tmp();
+  try {
+    const rel = ['kind: release', 'release: 9.9.9', 'pr: 118', '- [x] bump: v', '- [x] merge: v', 'owner-ok merge ' + at + ' "ok"'].join('\n');
+    writeFileSync(join(dir, 'r.md'), rel);
+    const git = () => 'Merge pull request #118 from a/b\nMerge pull request #119 from a/b\n';
+    const boom: Evidence = { ...ev, prMerged: () => { throw new Error('gh exploded'); } };
+    const out = runCli(['deploy', 'abc'], { ev: boom, git, dir });
+    assert.ok(out.some((p) => p.includes('gh exploded')));
+    assert.ok(out.includes('pipeline: PR #119 has no ledger'));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('ownerOkLine format', () => {

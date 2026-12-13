@@ -190,3 +190,7 @@ test('pipeline check runs before the release upload', () => {
   const check = deploy.indexOf('pipeline-check.ts deploy');
   assert.ok(check > 0 && check < deploy.indexOf('git archive'));
 });
+
+test('the pipeline gate requires the pipeline: ok line, not just exit 0', () => {
+  assert.match(deploy, /pipeline-check\.ts deploy[^\n]*\n[^\n]*\n[^\n]*grep -qx 'pipeline: ok'/);
+});

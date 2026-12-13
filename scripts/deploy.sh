@@ -23,7 +23,13 @@ if [[ "$live" == */releases/"$SHA" ]]; then
   exit 1
 fi
 
-if [ -n "$live" ]; then node scripts/pipeline-check.ts deploy "${live##*/}"; fi
+if [ -n "$live" ]; then
+  gate="$(node scripts/pipeline-check.ts deploy "${live##*/}" 2>&1)" || { echo "$gate" >&2; exit 1; }
+  echo "$gate"
+  grep -qx 'pipeline: ok' <<<"$gate" || { echo "deploy: pipeline check did not report ok" >&2; exit 1; }
+else
+  echo "deploy: no live release found; skipping the pipeline check" >&2
+fi
 
 # bash reads a piped script a byte at a time, so tar gets the archive that follows the first line
 {
