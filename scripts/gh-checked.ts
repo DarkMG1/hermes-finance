@@ -16,6 +16,13 @@ const BODY = spec('body b i, body-file F f');
 const RELEASE = spec('title t i, notes n i, notes-file F f');
 const COMMENT = spec('comment c i');
 const DESCRIPTION = spec('description d i');
+// each command's short flags as 'bools values' (gh 2.105 --help), so a cluster is read like pflag does (-dtT is --draft --title T, -rdevops a reviewer);
+// a letter in neither is refused, never guessed (-h is help where no flag takes it)
+const SHORT: Record<string, string> = {
+  'pr create': 'defw aBbFHlmprTtR', 'pr edit': ' BbFmtR', 'issue create': 'ew abFlmpTtR', 'issue edit': ' bFmtR', 'pr comment': 'ew bFR', 'pr review': 'acr bFR', 'issue comment': 'ew bFR',
+  'release create': 'dp nFtR', 'release edit': ' nFtR', 'pr merge': 'dmrs AbFtR', 'pr close': 'd cR', 'pr reopen': ' cR', 'issue close': ' crR', 'issue reopen': ' cR', 'repo edit': ' dh',
+  'label create': 'f cdR', 'label edit': ' cdnR',
+};
 const NAMED = new Set(['label create', 'label edit']);
 const LABEL_VALUE = new Set(['-c', '--color', '-d', '--description', '-n', '--name', '-R', '--repo']);
 const SPECS: Record<string, Map<string, Kind>> = {
@@ -29,14 +36,16 @@ const SPECS: Record<string, Map<string, Kind>> = {
 };
 
 // flags before the command words that take no value
-const BOOL = new Set(['-h', '-i', '--help', '--paginate', '--include', '--silent', '--slurp', '--verbose', '--draft', '--web', '--fill']);
+const BOOL = new Set(['--help', '--paginate', '--include', '--silent', '--slurp', '--verbose', '--draft', '--web', '--fill']);
+// Index of a short cluster's first letter not in bools: like pflag, that letter takes the rest of the arg (past one '=') or, with nothing left, the next arg.
+const lead = (a: string, bools = '') => { let j = 1; while (bools.includes(a[j] ?? '-')) j++; return j; };
 // Indexes of the two command words. Like cobra: a two-letter or --long flag without '=' takes the next arg, unless it is a known bool.
 function commandAt(args: string[]): number[] {
   const at: number[] = [];
   for (let i = 0; i < args.length && at.length < 2 && args[i] !== '--'; i++) {
     const a = args[i]!;
     if (!a.startsWith('-')) at.push(i);
-    else if ((/^-[^-]$/.test(a) || /^--[^=]+$/.test(a)) && !BOOL.has(a)) i++;
+    else if (/^-[^-]/.test(a) ? lead(a, 'hi') === a.length - 1 : /^--[^=]+$/.test(a) && !BOOL.has(a)) i++;
   }
   return at;
 }
@@ -54,7 +63,7 @@ export const command = (args: string[]) => { const c = commandAt(args).map((i) =
 
 // Only the commands whose text is checked, and read-only ones, may run.
 const GROUPS = 'pr|issue|release|repo|label|run|workflow|gist|cache|ruleset|secret|variable|project|org|extension|ext|alias|ssh-key|gpg-key|codespace';
-const READ = new RegExp(`^(api|browse|search|version|help|status)( |$)|^((${GROUPS}) (view|list|ls|status|checks|diff)|auth status|run watch|pr checkout|repo clone|)$`);
+const READ = new RegExp(`^(api|browse|search|version|help|status)( |$)|^((${GROUPS}) (view|list|ls|status|checks|diff)|auth (status|token)|run watch|pr checkout|repo clone|)$`);
 const DENY = 'gh-checked: not allowed in this checkout; the owner runs it with /opt/homebrew/bin/gh';
 
 // Every gh api call that sends fields or a method other than a standalone GET is a write; the one exception is
@@ -63,13 +72,15 @@ function apiWrite(cmd: string, args: string[]): boolean {
   const query = cmd === 'api graphql' && !args.some((a) => /mutation|=@|^--input\b/i.test(a));
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
-    const next = args[i + 1] ?? '';
-    // a header's value (-HX-GitHub-Api-Version: …) is no method
-    if (/^(-H|--header)$/.test(a)) i++;
-    else if (/^-H.|^--header=/.test(a)) continue;
-    else if (/^(-X|--method)$/.test(a)) { if (!/^GET$/i.test(next)) return true; i++; }
-    else if (/^-[A-Za-z]*X|^--method=/.test(a)) { if (!/^(-X=?|--method=)GET$/i.test(a)) return true; }
-    else if (/^-[A-Za-z]*[fF]|^--(raw-)?field\b|^--input\b/.test(a) && !query) return true;
+    // a short cluster's first letter past -i decides; an X or f inside a value (-HX-GitHub-Api-Version: …, -FmaxX=1) is no flag
+    const j = /^-[^-]/.test(a) ? lead(a, 'i') : 0;
+    const eq = j ? a[j + 1] === '=' : a.includes('=');
+    const flag = j ? `-${a[j] ?? ''}` : a.split('=')[0]!;
+    const inline = a.slice(j ? j + (eq ? 2 : 1) : flag.length + 1);
+    const value = inline || eq ? inline : args[i + 1] ?? '';
+    if (/^(-X|--method)$/.test(flag) && !/^GET$/i.test(value)) return true;
+    if (/^(-[fF]|--(raw-)?field|--input)$/.test(flag) && !query) return true;
+    if (!inline && !eq && /^(-[HXqtpfF]|--(header|method))$/.test(flag)) i++;
   }
   return false;
 }
@@ -129,10 +140,11 @@ function hits(args: string[]): Hit[] {
       const kind = flags.get(long[1]!);
       if (kind) take(kind, i, long[2] ? long[0].length : a.length, !!long[2]);
     } else if (/^-[^-]/.test(a)) {
-      // a short text flag must lead its arg: past the first letter we cannot tell flags from another flag's value (-Bweb, -Rfoo/Finance)
-      const kind = flags.get(`-${a[1]}`);
-      if (kind) take(kind, i, a[2] === '=' ? 3 : 2, a[2] === '=');
-      else if ([...a.slice(2)].some((c) => flags.has(`-${c}`))) throw new Error(`gh-checked: write short text flags separately (${a})`);
+      const [bools, values] = SHORT[name]!.split(' ') as [string, string];
+      const j = lead(a, values.includes('h') ? bools : `${bools}h`);
+      if (a[j] && !values.includes(a[j])) throw new Error(`gh-checked: unknown short flag -${a[j]} in ${a}; write flags separately`);
+      const kind = flags.get(`-${a[j]}`);
+      if (kind) take(kind, i, j + (a[j + 1] === '=' ? 2 : 1), a[j + 1] === '=');
     } else continue;
     if (out.length > before && out.at(-1)!.at === i + 1) i++;
   }

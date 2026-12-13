@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { eventTexts, scanEvent } from '../ci-personal-data.ts';
+import { scanCommit } from '../pre-push.ts';
 
 const pr = (over: object = {}) => ({ pull_request: { title: 'T', body: 'B', head: { ref: 'feat/x', sha: 'h' }, base: { sha: 'b' }, ...over } });
 const terms = ['Zorblax Bank'];
@@ -116,4 +117,16 @@ test('CI finds a one-word CamelCase term in glued code', (t) => {
   const base = commit('one\n');
   const dirty = commit('const zorblaxbankRate = 1\n');
   assert.equal(scanEvent(pr({ head: { ref: 'feat/x', sha: dirty }, base: { sha: base } }), git, ['ZorblaxBank']).length, 1);
+});
+
+test('U19: a binary is scanned as printable runs at pre-push but skipped in CI', (t) => {
+  const { git, commit } = repo(t);
+  const base = commit('clean\n');
+  const dir = git(['rev-parse', '--show-toplevel']).trim();
+  writeFileSync(join(dir, 'b.bin'), Buffer.from('\x89PNG\0\0xx\0Zorblax Bank\0yy'));
+  git(['add', '-A']);
+  git(['commit', '-q', '-m', 'synthetic binary']);
+  const head = git(['rev-parse', 'HEAD']).trim();
+  assert.deepEqual(scanCommit(head, git, terms), [`${head.slice(0, 12)} b.bin:1: personal data (term #0)`]);
+  assert.deepEqual(scanEvent(pr({ head: { ref: 'feat/x', sha: head }, base: { sha: base } }), git, terms), []);
 });

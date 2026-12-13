@@ -47,7 +47,7 @@ export function scanEvent(event: unknown, git: (a: string[]) => string, terms: s
   if (!terms.length) throw new Error('personal-data check: denylist is empty');
   const { texts, range } = eventTexts(event); // no allowlist in CI
   const out = texts.flatMap((t) => findMessagePersonalData(t.content, terms, undefined, t.path).map(formatFinding));
-  if (range) for (const sha of git(['rev-list', `${range[0]}..${range[1]}`]).split('\n').filter(Boolean)) out.push(...scanCommit(sha, git, terms, undefined, true));
+  if (range) for (const sha of git(['rev-list', `${range[0]}..${range[1]}`]).split('\n').filter(Boolean)) out.push(...scanCommit(sha, git, terms, undefined, true, false));
   // an annotated tag's tagger and message, as pre-push scans them
   const e = event as Ev;
   if (typeof e.ref === 'string' && e.ref.startsWith('refs/tags/') && e.deleted !== true && typeof e.after === 'string') out.push(...scanTag(e.after, git, terms).out);

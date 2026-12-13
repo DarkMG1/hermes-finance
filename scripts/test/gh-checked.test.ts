@@ -29,6 +29,8 @@ test('non-text subcommands return nothing', () => {
 });
 
 const none = { inline: [], files: [], stdin: false };
+// refused by a message or a throw (an unknown short flag); main reports both and exits 1
+const refused = (a: string[]) => { try { return refusal(a); } catch (e) { return (e as Error).message; } };
 
 test('subcommand is found past -R/--repo and other leading flags', () => {
   assert.deepEqual(messageArgs(['pr', '-R', 'o/r', 'create', '--title', 'T']), { ...none, inline: ['T'] });
@@ -37,11 +39,13 @@ test('subcommand is found past -R/--repo and other leading flags', () => {
   assert.deepEqual(messageArgs(['release', '--repo', 'o/r', 'create', 'v1', '-n', 'N']), { ...none, inline: ['N'] });
 });
 
-test('short-flag clusters: a leading text letter takes the rest; a text letter further in is refused', () => {
+test('short-flag clusters are walked letter by letter: bools are skipped, a text letter is scanned, any other letter takes the rest (A4-17)', () => {
   assert.deepEqual(messageArgs(['pr', 'create', '-tT2', '-F=-']), { ...none, inline: ['T2'], stdin: true });
-  for (const a of [['pr', 'create', '-dt', 'T'], ['pr', 'review', '3', '-cb', 'B'], ['pr', 'create', '-Bweb', '--body', 'X'], ['pr', 'create', '-Hfix/cost', '-t', 'X'], ['pr', 'create', '-Rsynthetic/Hermes-Finance', '-t', 'X']]) {
-    assert.throws(() => messageArgs(a), /write short text flags separately/, a.join(' '));
+  for (const [a, v] of [[['pr', 'create', '-dt', 'T'], 'T'], [['pr', 'create', '-dwtT'], 'T'], [['pr', 'review', '3', '-cb', 'B'], 'B'], [['pr', 'merge', '3', '-dst=S'], 'S'],
+    [['pr', 'create', '-Bweb', '--body', 'X'], 'X'], [['pr', 'create', '-Hfix/cost', '-t', 'X'], 'X'], [['pr', 'create', '-Rsynthetic/Hermes-Finance', '-t', 'X'], 'X'], [['pr', 'create', '-rfrontend', '-tX'], 'X']] as const) {
+    assert.deepEqual(messageArgs([...a]), { ...none, inline: [v] }, a.join(' '));
   }
+  assert.equal(refusal(['pr', 'create', '-rfrontend']), null);
 });
 
 test('an empty = value is the value; it does not take the next arg', () => {
@@ -278,7 +282,7 @@ test('refusal: every gh api write is refused; only a standalone GET or a graphql
 test('a value that only starts with - (a bullet) is text; a flag-shaped one is refused; -- with checked text is refused', () => {
   assert.deepEqual(messageArgs(['pr', 'create', '--body', '- one\n- two']), { ...none, inline: ['- one\n- two'] });
   assert.throws(() => messageArgs(['pr', 'create', '-t', '--body', 'S']), /=value/);
-  for (const a of [['pr', 'create', '-l', '--', '--body', 'S'], ['release', 'create', 'v1.0.0', '--', '-hermes.db#x'], ['pr', 'review', '3', '-ce'], ['pr', 'review', '3', '-ae'], ['pr', 'review', '3', '-re']]) assert.ok(refusal(a), a.join(' '));
+  for (const a of [['pr', 'create', '-l', '--', '--body', 'S'], ['release', 'create', 'v1.0.0', '--', '-hermes.db#x'], ['pr', 'review', '3', '-ce'], ['pr', 'review', '3', '-ae'], ['pr', 'review', '3', '-re']]) assert.ok(refused(a), a.join(' '));
   assert.equal(refusal(['search', 'code', '--', '--verify-tag=false']), null);
 });
 
@@ -353,5 +357,29 @@ test('CLI refuses a one-word CamelCase term glued into a PR title', (t) => {
 test('graphql queries with variables, header flags with X and -i read; editor flags skip text values', () => {
   for (const a of [['api', 'graphql', '-f', 'query=query($n:Int!){a(n:$n)}', '-F', 'n=3'], ['api', 'graphql', '--raw-field', 'query={a}'], ['api', '-HX-GitHub-Api-Version:2022-11-28', 'repos/o/r'],
     ['api', '-H', 'X-Y: 1', 'repos/o/r'], ['api', '-i', 'graphql', '-f', 'query={a}'], ['pr', 'create', '--body', '-performance fix'], ['pr', 'create', '-rdevops'], ['pr', 'create', '-pengineering']]) assert.equal(refusal(a), null, a.join(' '));
-  for (const a of [['api', 'graphql', '-f', 'query=mutation{a}', '-F', 'n=3'], ['api', '-HX-Y:1', '-X', 'POST', 'x'], ['pr', 'create', '-de'], ['pr', 'review', '3', '-re']]) assert.ok(refusal(a), a.join(' '));
+  for (const a of [['api', 'graphql', '-f', 'query=mutation{a}', '-F', 'n=3'], ['api', '-HX-Y:1', '-X', 'POST', 'x'], ['pr', 'create', '-de'], ['pr', 'review', '3', '-re']]) assert.ok(refused(a), a.join(' '));
+});
+
+test('U11: a short cluster ending in a value letter takes graphql as its value, so fields are writes', () => {
+  for (const a of [['api', '-iH', 'graphql', 'repos/o/r/issues', '-f', 'title=x'], ['api', '-iq', 'graphql', 'repos/o/r/issues', '-f', 'title=x']]) assert.ok(refusal(a), a.join(' '));
+});
+
+test('U12: an X inside a header or field value is no method', () => {
+  for (const a of [['api', '-iHX-GitHub-Api-Version:2022-11-28', 'repos/o/r'], ['api', 'graphql', '-f', 'query=q', '-FmaxX=10']]) assert.equal(refusal(a), null, a.join(' '));
+  for (const a of [['api', '-iXPOST', 'x'], ['api', '-iX', 'DELETE', 'x'], ['api', '-iX=PUT', 'x'], ['api', 'x', '-iF', 'a=b']]) assert.ok(refusal(a), a.join(' '));
+});
+
+test('U13: auth token reads, so a GH_TOKEN=$(gh auth token --user x) prefix works', () => {
+  assert.equal(refusal(['auth', 'token', '--user', 'x']), null);
+  assert.ok(refusal(['auth', 'login']));
+});
+
+test('A4-17 fail closed: a letter that is no known flag of the command is refused, not guessed', () => {
+  for (const a of [['pr', 'create', '-Zt', 'SECRET'], ['pr', 'create', '-dZt', 'SECRET']]) {
+    assert.throws(() => messageArgs(a), /^Error: gh-checked: unknown short flag -Z in -.*Zt; write flags separately$/, a.join(' '));
+    assert.throws(() => refusal(a), /unknown short flag -Z/, a.join(' '));
+  }
+  assert.deepEqual(messageArgs(['pr', 'create', '-rfrontend', '-t', 'x']), { ...none, inline: ['x'] });
+  assert.deepEqual(messageArgs(['pr', 'create', '-dtX']), { ...none, inline: ['X'] });
+  assert.equal(refusal(['pr', 'create', '-h']), null);
 });

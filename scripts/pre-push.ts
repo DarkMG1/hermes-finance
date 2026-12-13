@@ -82,14 +82,14 @@ export function commitFiles(sha: string, git: Git): ScanFile[] {
   });
 }
 
-// anon: file paths print as file#<n> (CI logs are public, and a file name can hold a term)
-export function scanCommit(sha: string, git: Git, terms: string[], allow?: Set<string>, anon = false): string[] {
+// anon: file paths print as file#<n> (CI logs are public, and a file name can hold a term); runs: scan binaries' printable runs (CI skips them)
+export function scanCommit(sha: string, git: Git, terms: string[], allow?: Set<string>, anon = false, runs = true): string[] {
   const files = commitFiles(sha, git);
   // a file with NULs comes twice, so paths and findings are deduped
   const paths = [...new Set(files.map((f) => f.path))];
   const label = (p: string) => { const i = paths.indexOf(p); return anon && i >= 0 ? `file#${i + 1}` : p; };
   return [...new Set([
-    ...findPersonalData(files, terms, allow).map((f) => formatFinding({ ...f, path: label(f.path) })),
+    ...findPersonalData(runs ? files : files.filter((f) => f.wrap !== false), terms, allow).map((f) => formatFinding({ ...f, path: label(f.path) })),
     ...findPersonalData([{ path: 'file name', content: paths.join('\n'), wrap: false }], terms, allow).map(formatFinding),
     ...findMessagePersonalData(git(['log', '-1', '--format=%B', sha]), terms, allow).map(formatFinding),
     ...findPersonalData([{ path: 'identity', content: git(['log', '-1', '--format=%an%n%ae%n%cn%n%ce', sha]), wrap: false }], terms, allow).map(formatFinding),

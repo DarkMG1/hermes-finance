@@ -100,3 +100,13 @@ test('a stamp line is refused only in a ledger (a top-level .md), not in a seat 
   assert.equal(edit('Write', { file_path: '/r/.superpowers/pipeline/a/fix-report.md', content: stamp }), null);
   assert.match(edit('Write', { file_path: '/r/.superpowers/pipeline/a.md', content: stamp }) ?? '', /^agent-guard:/);
 });
+
+test('U14: git config reads past --file/--type=path pass; a write past --file is blocked', () => {
+  for (const c of ['git config --file .git/config --get core.hooksPath', 'git config --type=path --get core.hooksPath', 'git config -f .git/config core.hooksPath']) allowed(c);
+  for (const c of ['git config --file .git/config core.hooksPath /dev/null', 'git config --blob x core.hooksPath /dev/null']) blocked(c);
+});
+
+test('U15: sh -c blocks owner-ok.ts only as the command or a runtime\'s script, not a mention', () => {
+  for (const c of ['bash -c "cat scripts/owner-ok.ts"', 'git commit -m \'Allow bash -c "cat scripts/owner-ok.ts"\'']) allowed(c);
+  for (const c of ["bash -c 'node scripts/owner-ok.ts l device x'", "sh -c 'scripts/owner-ok.ts a b c'", 'zsh -c " npx tsx ./scripts/owner-ok.ts a"']) blocked(c);
+});
