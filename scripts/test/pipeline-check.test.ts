@@ -7,15 +7,15 @@ import { STAGES, type Evidence } from '../pipeline.ts';
 import { ghEvidence, loadLedgers, prsBetween, releasePrs, runCli } from '../pipeline-check.ts';
 import { appendOwnerOk, ownerOkLine } from '../owner-ok.ts';
 
-const ev: Evidence = { seatHash: () => null, prMerged: () => true, prChecksGreen: () => true, prFiles: () => [], prHead: () => '' };
+const ev: Evidence = { seatHash: () => null, prMerged: () => true, prChecksGreen: () => true, prFiles: () => [], prHead: () => '', prMergeCommit: () => 'a' }; // the stub logs' merge commits are named a
 const at = '2026-12-12T18:00:00.000Z';
 const tmp = () => mkdtempSync(join(tmpdir(), 'pipeline-'));
 
 test('prsBetween reads merge and squash subjects on the first-parent line', () => {
   let args: string[] = [];
   const git = (a: string[]) => { args = a; return 'a1\0p q\0Merge pull request #118 from x/y\nb2\0p\0Fix a thing (#120)\n'; };
-  assert.deepEqual(prsBetween('abc', git), [118, 120]);
-  assert.deepEqual(args, ['log', '--first-parent', '--format=%h%x00%p%x00%s', 'abc..HEAD']);
+  assert.deepEqual(prsBetween('abc', git), [{ pr: 118, sha: 'a1' }, { pr: 120, sha: 'b2' }]);
+  assert.deepEqual(args, ['log', '--first-parent', '--format=%H%x00%p%x00%s', 'abc..HEAD']);
 });
 
 test('prsBetween refuses a first-parent commit that is not a PR merge', () => {
@@ -29,7 +29,7 @@ test('prsBetween throws on unknown sha', () => {
 test('deploy mode: PR without ledger refused, PR <=117 exempt', () => {
   const dir = tmp();
   try {
-    const git = () => 'a\0p q\0Merge pull request #117 from a/b\nb\0p q\0Merge pull request #118 from a/b\n';
+    const git = () => 'a\0p q\0Merge pull request #117 from a/b\na\0p q\0Merge pull request #118 from a/b\n';
     assert.deepEqual(runCli(['deploy', 'abc'], { ev, git, dir }), ['pipeline: PR #118 has no ledger']);
     const gitOld = () => 'a\0p q\0Merge pull request #117 from a/b\n';
     assert.deepEqual(runCli(['deploy', 'abc'], { ev, git: gitOld, dir }), []);
@@ -60,9 +60,10 @@ test('ghEvidence reads merged, checks and touched files from gh', () => {
   const g = ghEvidence((a) => {
     if (a[0] === 'api') return 'server/x.ts\napp-ios/x.swift\n';
     if (a[1] === 'checks') return JSON.stringify([{ name: 'personal-data', bucket: 'pass', event: 'pull_request' }, { name: 'x', bucket: 'skipping' }]);
-    return JSON.stringify({ state: 'MERGED', headRefOid: 'abc' });
+    return JSON.stringify({ state: 'MERGED', headRefOid: 'abc', mergeCommit: { oid: 'm1' } });
   });
   assert.ok(g.prMerged(5) && g.prChecksGreen(5));
+  assert.equal(g.prMergeCommit(5), 'm1');
   assert.deepEqual(g.prFiles(5), ['server/x.ts', 'app-ios/x.swift']);
   assert.equal(g.prHead(5), 'abc');
   const bad = ghEvidence((a) => {
@@ -126,7 +127,7 @@ test('release mode also holds every PR since the previous tag to the deploy rule
     const out = runCli(['release', '9.9.9', 'c0ffee'], { ev, git, dir });
     assert.ok(out.includes('pipeline: PR #130 has no ledger'), out.join('\n'));
     assert.deepEqual(calls[1], ['for-each-ref', '--merged', 'c0ffee', '--format=%(objecttype) %(objectname) %(refname:short)', 'refs/tags/v*']);
-    assert.deepEqual(calls[2], ['log', '--first-parent', '--format=%h%x00%p%x00%s', 'v9.9.8..c0ffee']);
+    assert.deepEqual(calls[2], ['log', '--first-parent', '--format=%H%x00%p%x00%s', 'v9.9.8..c0ffee']);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -173,7 +174,7 @@ test('releasePrs starts at the highest published annotated vX.Y.Z tag below the 
   const git = (a: string[]) => { calls.push(a); return g(a); };
   releasePrs('2.11.0', 'HEAD', git);
   // v2.10.9 is local only (its push failed)
-  assert.deepEqual(calls[2], ['log', '--first-parent', '--format=%h%x00%p%x00%s', 'v2.10.0..HEAD']);
+  assert.deepEqual(calls[2], ['log', '--first-parent', '--format=%H%x00%p%x00%s', 'v2.10.0..HEAD']);
   assert.throws(() => releasePrs('1.0.0', 'HEAD', tagGit(['v1.0.0', 'v1.2.0'], '')), /no release tag before v1\.0\.0/);
 });
 
@@ -212,6 +213,41 @@ test('owner-ok records the checked commit on device and merge stamps', () => {
 });
 
 test('prsBetween: a squash is read only by its trailing (#N), a merge commit only by its subject', () => {
-  assert.deepEqual(prsBetween('abc', () => 'a1\0p\0Merge pull request #116 from x/y (#123)\n'), [123]);
+  assert.deepEqual(prsBetween('abc', () => 'a1\0p\0Merge pull request #116 from x/y (#123)\n'), [{ pr: 123, sha: 'a1' }]);
   assert.throws(() => prsBetween('abc', () => 'a1\0p q\0Fix a thing (#120)\n'), /commit a1 is not a PR merge/);
+});
+
+test('deploy mode: a HEAD behind the live release is refused', () => {
+  const dir = tmp();
+  try {
+    assert.deepEqual(runCli(['deploy', 'b', 'a'], { ev, git: () => '', dir }), ["pipeline: deploy: no PR merged since the live release (HEAD at or behind it); a rollback is the owner's"]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('deploy and release modes: a squash whose (#N) is not PR N\'s merge commit is refused', () => {
+  const dir = tmp();
+  try {
+    const sq = 'f'.repeat(40);
+    const e: Evidence = { ...ev, prMergeCommit: (n) => (n === 111 ? 'e'.repeat(40) : sq) };
+    const msg = `pipeline: commit ${sq} is not PR #111's merge`;
+    assert.ok(runCli(['deploy', 'abc'], { ev: e, git: () => `${sq}\0p\0Follow-up (#111)\n`, dir }).includes(msg));
+    assert.ok(runCli(['release', '9.9.9'], { ev: e, git: tagGit(['v9.9.8'], `${sq}\0p\0Follow-up (#111)\n`), dir }).includes(msg));
+    assert.deepEqual(runCli(['deploy', 'abc'], { ev: e, git: () => `${sq}\0p\0Follow-up (#112)\n`, dir }), []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('seatHash: a failed turn followed by an empty completed retry is not a finished seat', () => {
+  const dir = tmp();
+  try {
+    mkdirSync(join(dir, 'l'));
+    const j = (o: object) => JSON.stringify(o);
+    const start = j({ type: 'turn.started' });
+    const msg = j({ type: 'item.completed', item: { type: 'agent_message', text: 'findings' } });
+    const put = (t: string) => writeFileSync(join(dir, 'l', 'astra.jsonl'), t);
+    const h = () => ghEvidence(() => '').seatHash(join(dir, 'l.md'), 'astra');
+    put([start, msg, j({ type: 'turn.failed' }), start, j({ type: 'turn.completed' })].join('\n'));
+    assert.equal(h(), null);
+    put([start, msg, j({ type: 'turn.failed' }), start, msg, j({ type: 'turn.completed' })].join('\n'));
+    assert.match(h() ?? '', /^[0-9a-f]{64}$/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

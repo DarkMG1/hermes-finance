@@ -36,16 +36,17 @@ export function ghEvidence(run: (args: string[]) => string = sh('gh')): Evidence
     prFiles: (pr) =>
       run(['api', '--paginate', `repos/{owner}/{repo}/pulls/${pr}/files`, '--jq', '.[] | .filename, (.previous_filename // empty)']).split('\n').filter(Boolean),
     prHead: (pr) => json(pr, 'view', 'headRefOid').headRefOid,
+    prMergeCommit: (pr) => json(pr, 'view', 'mergeCommit').mergeCommit?.oid ?? '',
   };
 }
 
 function finished(file: string, text: string): boolean {
   try {
     if (file.endsWith('.jsonl')) {
-      // every line parses, the run ended on a completed turn, and it said something
+      // every line parses, the run ended on a completed turn, and that last turn said something
       const events = text.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
       return events.at(-1)?.type === 'turn.completed' &&
-        events.some((e) => e.type === 'item.completed' && e.item?.type === 'agent_message' && typeof e.item.text === 'string' && e.item.text.trim() !== '');
+        events.slice(events.findLastIndex((e) => e.type === 'turn.started') + 1).some((e) => e.type === 'item.completed' && e.item?.type === 'agent_message' && typeof e.item.text === 'string' && e.item.text.trim() !== '');
     }
     const j = JSON.parse(text);
     const out = j.result ?? j.response;
@@ -56,10 +57,11 @@ function finished(file: string, text: string): boolean {
 }
 
 // Every first-parent commit from fromSha to `to` must be a PR merge (merge commit or squash), so nothing reaches prod around a ledger.
-export function prsBetween(fromSha: string, git: (args: string[]) => string = sh('git'), to = 'HEAD'): number[] {
+export type Merged = { pr: number; sha: string };
+export function prsBetween(fromSha: string, git: (args: string[]) => string = sh('git'), to = 'HEAD'): Merged[] {
   let out: string;
   try {
-    out = git(['log', '--first-parent', '--format=%h%x00%p%x00%s', `${fromSha}..${to}`]);
+    out = git(['log', '--first-parent', '--format=%H%x00%p%x00%s', `${fromSha}..${to}`]);
   } catch {
     throw new Error(`pipeline: ${fromSha} is not in local history; git fetch first`);
   }
@@ -68,7 +70,7 @@ export function prsBetween(fromSha: string, git: (args: string[]) => string = sh
     // a merge commit (two parents) names its PR first; a squash (one parent) only in its trailing (#N)
     const m = parents.split(' ').length === 2 ? subject.match(/^Merge pull request #(\d+)/) : subject.match(/\(#(\d+)\)$/);
     if (!m) throw new Error(`pipeline: commit ${h} is not a PR merge`);
-    return Number(m[1]);
+    return { pr: Number(m[1]), sha: h };
   });
 }
 
@@ -90,6 +92,7 @@ function failClosed(ev: Evidence, errors: string[]): Evidence {
     prChecksGreen: (n) => g(false, () => ev.prChecksGreen(n)),
     prFiles: (n) => g(['app-ios/', 'server/'], () => ev.prFiles(n)),
     prHead: (n) => g('', () => ev.prHead(n)),
+    prMergeCommit: (n) => g('', () => ev.prMergeCommit(n)),
   };
 }
 
@@ -99,7 +102,7 @@ export function runCli(argv: string[], deps: Deps): string[] {
 }
 
 // The PRs merged since the previous release: the highest vX.Y.Z tag (other than this one) reachable from `to`.
-export function releasePrs(version: string, to: string, git: (args: string[]) => string = sh('git')): number[] {
+export function releasePrs(version: string, to: string, git: (args: string[]) => string = sh('git')): Merged[] {
   const num = (t: string) => t.slice(1).split('.').map(Number);
   const cmp = (a: string, b: string) => { const [x, y] = [num(a), num(b)]; return x[0]! - y[0]! || x[1]! - y[1]! || x[2]! - y[2]!; };
   // annotated tags only (a local lightweight tag is no release), below this version
@@ -117,11 +120,21 @@ function runChecks(argv: string[], deps: Deps): string[] {
   if (mode === 'ledger' && arg) {
     const l = parseLedger(arg, readFileSync(arg, 'utf8'));
     // resolved only when an n/a needs proof; on a release PR branch (unmerged commits) there is none
-    const prs = () => { try { return releasePrs(l.release!, 'HEAD', deps.git); } catch { return undefined; } };
+    const prs = () => { try { return releasePrs(l.release!, 'HEAD', deps.git).map((m) => m.pr); } catch { return undefined; } };
     return checkLedger(l, deps.ev, flag === '--through' ? through : undefined, l.kind === 'release' ? prs : undefined);
   }
-  if (mode === 'release' && arg) return checkRelease(arg, loadLedgers(deps.dir), deps.ev, releasePrs(arg, flag ?? 'HEAD', deps.git));
-  if (mode === 'deploy' && arg) return checkDeploy(prsBetween(arg, deps.git, flag ?? 'HEAD'), loadLedgers(deps.dir), deps.ev);
+  // a squash subject's (#N) is only a claim: N's merge commit on GitHub must be that commit
+  const merges = (ms: Merged[]) => ms.flatMap(({ pr, sha }) => (deps.ev.prMergeCommit(pr) === sha ? [] : [`pipeline: commit ${sha} is not PR #${pr}'s merge`]));
+  if (mode === 'release' && arg) {
+    const ms = releasePrs(arg, flag ?? 'HEAD', deps.git);
+    return [...checkRelease(arg, loadLedgers(deps.dir), deps.ev, ms.map((m) => m.pr)), ...merges(ms)];
+  }
+  if (mode === 'deploy' && arg) {
+    const prs = prsBetween(arg, deps.git, flag ?? 'HEAD');
+    // an empty range is the live release itself or a checkout behind it, which would downgrade prod
+    if (!prs.length) return ['pipeline: deploy: no PR merged since the live release (HEAD at or behind it); a rollback is the owner\'s'];
+    return [...checkDeploy(prs.map((m) => m.pr), loadLedgers(deps.dir), deps.ev), ...merges(prs)];
+  }
   if (mode === 'merge' && /^\d+$/.test(arg ?? '')) return checkMerge(Number(arg), loadLedgers(deps.dir), deps.ev);
   throw new Error('pipeline: usage: pipeline-check.ts ledger <path> [--through <stage>] | release <x.y.z> [<commit>] | deploy <fromSha> [<commit>] | merge <pr>');
 }

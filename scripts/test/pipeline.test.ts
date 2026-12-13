@@ -11,6 +11,7 @@ const ev = (o: Partial<Evidence> = {}): Evidence => ({
   prChecksGreen: () => true,
   prFiles: () => ['app-ios/a.swift', 'server/a.ts'],
   prHead: () => HEAD,
+  prMergeCommit: () => '',
   ...o,
 });
 const noApp = (): Partial<Evidence> => ({ prFiles: () => ['server/a.ts'] });
@@ -124,7 +125,7 @@ test('checkRelease needs exactly one release ledger and checks the rest through 
   assert.deepEqual(checkRelease('2.6.0', [f, r], ev(), [123]), []);
   assert.deepEqual(checkRelease('2.6.0', [f], ev(), [123]), ['pipeline: release 2.6.0 has no release ledger']);
   assert.deepEqual(checkRelease('2.6.0', [f, r, r], ev(), [123]), ['pipeline: release 2.6.0 has 2 release ledgers']);
-  assert.deepEqual(checkRelease('2.7.0', [f, r], ev(), [123]), ['pipeline: release 2.7.0 has no release ledger']);
+  assert.deepEqual(checkRelease('2.7.0', [f, r], ev(), [123]), ['pipeline: release 2.7.0 has no release ledger', 'pipeline: PR #123 is in the tagged range but its ledger names release 2.6.0 (move its release: line)']);
 });
 
 test('checkDeploy needs a ledger for each PR above 117', () => {
@@ -253,9 +254,9 @@ test('a release with no PRs since the previous tag is refused', () => {
 test('release n/a: package files count as server changes; the version bump in project.yml is no app change', () => {
   const na = build('release', { deploy: '- [-] deploy: n/a', health: '- [-] health: n/a', device: '- [-] device: n/a' });
   const r = parseLedger('x.md', na);
-  const files: Record<number, string[]> = { 120: ['package-lock.json'], 121: ['app-ios/project.yml'], 122: ['.nvmrc'] };
+  const files: Record<number, string[]> = { 120: ['package-lock.json'], 123: ['app-ios/project.yml'], 122: ['.nvmrc'] };
   const e = ev({ prFiles: (n) => files[n] ?? [] });
-  assert.deepEqual(checkLedger(r, e, 'tag', () => [121]), []);
+  assert.deepEqual(checkLedger(r, e, 'tag', () => [123]), []);
   assert.equal(checkLedger(r, e, 'tag', () => [120]).length, 2);
   assert.equal(checkLedger(r, e, 'tag', () => [122]).length, 2);
   // a feature ledger keeps project.yml as an app change
@@ -317,4 +318,18 @@ test('checkLedger at merge: the owner merge stamp head must be the PR head', () 
   const l = build('feature', {}, [own('merge', 'go', 'x.md', '3'.repeat(40))]);
   assert.ok(check(l).includes('pipeline: x.md: merge stamp head is not the PR head'));
   assert.deepEqual(check(build('feature')), []);
+});
+
+test('checkRelease: a PR in the tagged range whose ledger names another release is refused', () => {
+  const a = parseLedger('a/x.md', build('feature', {}, [], ['release: 2.6.0', 'pr: 120']));
+  const r = parseLedger('r/x.md', build('release', {}, [], ['release: 2.6.0', 'pr: 120']));
+  const b = parseLedger('b/x.md', build('feature', {}, [], ['release: 2.7.0', 'pr: 121']));
+  assert.deepEqual(checkRelease('2.6.0', [a, r, b], ev(), [120, 121]),
+    ['pipeline: PR #121 is in the tagged range but its ledger names release 2.7.0 (move its release: line)']);
+});
+
+test('release device n/a: project.yml is exempt only in the release\'s own PR', () => {
+  const r = parseLedger('x.md', build('release', { device: '- [-] device: n/a' }, [], ['release: 2.6.0', 'pr: 130']));
+  const e = ev({ prFiles: (n) => (n === 129 ? ['app-ios/project.yml'] : []) });
+  assert.deepEqual(checkLedger(r, e, 'tag', () => [129, 130]), ['pipeline: x.md: device waived without owner-ok waive-device']);
 });

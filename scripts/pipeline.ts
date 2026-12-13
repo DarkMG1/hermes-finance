@@ -20,6 +20,7 @@ export type Evidence = {
   prChecksGreen(pr: number): boolean;
   prFiles(pr: number): string[];
   prHead(pr: number): string;
+  prMergeCommit(pr: number): string;
 };
 
 const STAGE_LINE = /^- \[([x \-])\] ([\w-]+):[ \t]*(.*)$/;
@@ -88,8 +89,8 @@ export function checkLedger(l: Ledger, ev: Evidence, through?: string, releasePr
       const na = NA[id] && (l.kind === 'release' || id === 'device') && s.text === 'n/a';
       const prs = na ? (l.kind === 'release' ? releasePrs?.() : l.pr === null ? undefined : [l.pr]) : undefined;
       const proven = prs?.length &&
-        // a release's version bump edits app-ios/project.yml, which is no app change for the release device check
-        !prs.some((n) => ev.prFiles(n).some((f) => NA[id]!.some((d) => under(f, d)) && !(l.kind === 'release' && id === 'device' && f === 'app-ios/project.yml')));
+        // the release's own version bump PR edits app-ios/project.yml, which is no app change for the release device check
+        !prs.some((n) => ev.prFiles(n).some((f) => NA[id]!.some((d) => under(f, d)) && !(l.kind === 'release' && id === 'device' && n === l.pr && f === 'app-ios/project.yml')));
       if (!proven && !ok(`waive-${id}`)) { p(`${id} waived without owner-ok waive-${id}`); continue; }
     } else if (OWNER_STAGES.has(id) && !ok(id)) p(`${id} needs owner-ok`);
     if (id === 'review') checkReview(l, s, p, ev);
@@ -143,6 +144,11 @@ export function checkRelease(version: string, ledgers: Ledger[], ev: Evidence, p
   // an empty range would prove every n/a; a tag on a stale main leaves the release's own PRs out
   if (!prs.length) out.push(`pipeline: release ${version} has no PRs since the previous release tag`);
   for (const l of mine) if (l.pr !== null && !prs.includes(l.pr)) out.push(`pipeline: PR #${l.pr} of release ${version} is not in the tagged range`);
+  // a later release's PR in this range would be checked only through merge, without its own release's device check
+  for (const n of prs.filter((n) => n > 117)) {
+    const other = ledgers.filter((l) => l.pr === n && coded(l));
+    if (other.length && other.every((l) => l.release !== version)) out.push(`pipeline: PR #${n} is in the tagged range but its ledger names release ${other[0]!.release} (move its release: line)`);
+  }
   return [...new Set([...out, ...checkDeploy(prs, ledgers, ev)])];
 }
 
