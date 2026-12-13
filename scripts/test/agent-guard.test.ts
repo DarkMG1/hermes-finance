@@ -79,10 +79,46 @@ test('guardEdit blocks Read, Grep and Glob of the list files', () => {
     ['Read', { file_path: '/u/.config/hermes/personal-denylist.txt' }],
     ['Grep', { pattern: 'x', path: '/u/.config/hermes/personal-allowlist.txt' }],
     ['Grep', { pattern: 'x', glob: 'personal-denylist.txt' }],
+    ['Grep', { pattern: 'x', path: '/u/.config/hermes' }],
+    ['Glob', { pattern: '*', path: '/u/.config/hermes/' }],
+    ['Glob', { pattern: '/u/.config/hermes/*' }],
+    ['Read', { file_path: '/u/.config/hermes/personal-old.txt' }],
     ['Glob', { pattern: '**/personal-denylist.txt' }],
   ] as const) assert.match(guardEdit(tool, input) ?? '', /^agent-guard:/, tool);
   assert.equal(guardEdit('Read', { file_path: '/r/scripts/check-personal-data.ts' }), null);
   assert.equal(guardEdit('Grep', { pattern: 'personal-denylist', path: 'scripts' }), null);
+  assert.equal(guardEdit('Grep', { pattern: 'personal-denylist.txt', path: 'scripts' }), null);
+  assert.equal(guardEdit('Read', { file_path: '/u/.config/hermes/state-tax.json' }), null);
+});
+
+test('gh by absolute path in quotes, if/then and braces', () => {
+  blocked('"/opt/homebrew/bin/gh" pr create --title x');
+  blocked("'/opt/homebrew/bin/gh' pr list");
+  blocked('if true; then /opt/homebrew/bin/gh pr list; fi');
+  blocked('{ /opt/homebrew/bin/gh pr list; }');
+  blocked('! /opt/homebrew/bin/gh pr list');
+  blocked('for i in 1; do /opt/homebrew/bin/gh pr list; done');
+  blocked('echo "$(/opt/homebrew/bin/gh pr list)"');
+});
+test('quoted text naming PATH= or gh is not a gh run', () => {
+  allowed('git commit -m "Block PATH= overrides when gh runs"');
+  assert.equal(g('git commit -m "fix the gh wrapper"', '/opt/homebrew/bin/gh'), null);
+  blocked('echo "$(gh pr list)"', '/opt/homebrew/bin/gh');
+  blocked('if true; then gh pr list; fi', null);
+});
+test('git config and hook must meet in one real git config or -c', () => {
+  allowed('git config user.email && ls .githooks');
+  allowed('git diff -- config/hooks.ts');
+  allowed('git log --oneline -- scripts/hooks config');
+  blocked('git config hook.pre-commit.command true');
+  blocked('git -C x config --unset hooks.y');
+  blocked('git -c hook.pre-commit.command=true commit -m x');
+});
+test('blocks gh extension install', () => { blocked('gh extension install o/gh-x'); blocked('gh ext install o/gh-x'); allowed('gh extension list'); });
+test('blocks the ~/.config/hermes directory, globs there and personal-* files', () => {
+  for (const c of ['ls ~/.config/hermes', 'ls ~/.config/hermes/', 'cat ~/.config/hermes/*', 'grep -r x $HOME/.config/hermes', 'cat ~/.config/hermes/personal-x.bak', 'head ~/.config/hermes/p?rsonal.txt']) blocked(c);
+  allowed(`ssh synthetic-host "sudo -n -u hermes -H bash -c 'set -a; . ~/.config/hermes/hermes.env; echo ok'"`);
+  allowed('cat ~/.config/hermes/state-tax.json');
 });
 
 function hook(input: string) {

@@ -13,6 +13,8 @@ const BODY = spec('body b i, body-file F f');
 const RELEASE = spec('title t i, notes n i, notes-file F f');
 const COMMENT = spec('comment c i');
 const DESCRIPTION = spec('description d i');
+const NAMED = new Set(['label create', 'label edit']);
+const LABEL_VALUE = new Set(['-c', '--color', '-d', '--description', '-n', '--name', '-R', '--repo']);
 const SPECS: Record<string, Map<string, Kind>> = {
   'pr create': TITLED, 'pr edit': TITLED, 'issue create': TITLED, 'issue edit': TITLED,
   'pr comment': BODY, 'pr review': BODY, 'issue comment': BODY,
@@ -20,33 +22,40 @@ const SPECS: Record<string, Map<string, Kind>> = {
   'pr merge': spec('subject t i, body b i, body-file F f'),
   'pr close': COMMENT, 'pr reopen': COMMENT, 'issue close': COMMENT, 'issue reopen': COMMENT,
   'repo edit': spec('description d i, homepage h i'),
-  'label create': DESCRIPTION, 'label edit': DESCRIPTION,
+  'label create': DESCRIPTION, 'label edit': spec('description d i, name n i'),
 };
 
-// Like cobra: a two-letter or --long flag without '=' takes the next arg, unless it is --help.
-export function command(args: string[]): string {
-  const words: string[] = [];
-  for (let i = 0; i < args.length && words.length < 2 && args[i] !== '--'; i++) {
+// Indexes of the two command words. Like cobra: a two-letter or --long flag without '=' takes the next arg, unless it is --help.
+function commandAt(args: string[]): number[] {
+  const at: number[] = [];
+  for (let i = 0; i < args.length && at.length < 2 && args[i] !== '--'; i++) {
     const a = args[i]!;
-    if (!a.startsWith('-')) words.push(a);
+    if (!a.startsWith('-')) at.push(i);
     else if ((/^-[^-]$/.test(a) || /^--[^=]+$/.test(a)) && a !== '-h' && a !== '--help') i++;
   }
-  return words.join(' ');
+  return at;
 }
+
+export const command = (args: string[]) => commandAt(args).map((i) => args[i]).join(' ');
 
 type Hit = { kind: Kind; at: number; from: number };
 
 // Each hit: the arg index holding the value and the value's offset in that arg ('-dtX', '--body-file=x').
 function hits(args: string[]): Hit[] {
-  const flags = SPECS[command(args)];
+  const at = commandAt(args);
+  const name = at.map((i) => args[i]).join(' ');
+  const flags = SPECS[name];
   if (!flags) return [];
   const out: Hit[] = [];
+  // a label's name is positional: any non-flag arg past the command words that is not a value flag's value
+  if (NAMED.has(name)) args.forEach((a, i) => { if (i > at[1]! && !a.startsWith('-') && !LABEL_VALUE.has(args[i - 1]!)) out.push({ kind: 'inline', at: i, from: 0 }); });
   const take = (kind: Kind, i: number, from: number) => {
     if (from < args[i]!.length) out.push({ kind, at: i, from });
     else if (i + 1 < args.length) out.push({ kind, at: i + 1, from: 0 });
   };
   for (let i = 0; i < args.length && args[i] !== '--'; i++) {
     const a = args[i]!;
+    const before = out.length;
     const long = a.match(/^(--[^=]+)(=?)/);
     if (long) {
       const kind = flags.get(long[1]!);
@@ -58,7 +67,7 @@ function hits(args: string[]): Hit[] {
         if (kind) { take(kind, i, a[k + 1] === '=' ? k + 2 : k + 1); break; }
       }
     } else continue;
-    if (out.at(-1)?.at === i + 1) i++;
+    if (out.length > before && out.at(-1)!.at === i + 1) i++;
   }
   return out;
 }
@@ -76,17 +85,10 @@ function collect(args: string[], h: Hit[]): { inline: string[]; files: string[];
 
 export const messageArgs = (args: string[]) => collect(args, hits(args));
 
-const HERMES = /(^|\/)hermes-finance(\.git)?\/?$/i;
+// an owner/hermes-finance repo or URL anywhere in the args (-R value, positional URL or repo) or in GH_REPO
+const HERMES = /\/hermes-finance(\.git)?(?=[/#?]|$)/i;
 
-export function namesHermes(args: string[], envRepo = ''): boolean {
-  if (HERMES.test(envRepo)) return true;
-  for (let i = 0; i < args.length && args[i] !== '--'; i++) {
-    const a = args[i]!;
-    const v = a === '-R' || a === '--repo' ? args[i + 1] : a.match(/^(?:--repo=|-R=?)(.+)/)?.[1];
-    if (v !== undefined && HERMES.test(v)) return true;
-  }
-  return false;
-}
+export const namesHermes = (args: string[], envRepo = '') => [envRepo, ...args].some((a) => HERMES.test(a));
 
 function main(): void {
   const args = process.argv.slice(2);

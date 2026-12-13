@@ -48,8 +48,10 @@ test('merge, close, reopen, repo edit and label text is checked', () => {
     assert.deepEqual(messageArgs([...c, '3', '-c', 'C', '--comment=D']), { ...none, inline: ['C', 'D'] }, c.join(' '));
   }
   assert.deepEqual(messageArgs(['repo', 'edit', '-d', 'D', '--homepage', 'H']), { ...none, inline: ['D', 'H'] });
-  assert.deepEqual(messageArgs(['label', 'create', 'x', '-d', 'D']), { ...none, inline: ['D'] });
-  assert.deepEqual(messageArgs(['label', 'edit', 'x', '--description', 'D']), { ...none, inline: ['D'] });
+  assert.deepEqual(messageArgs(['label', 'create', 'x', '-d', 'D']), { ...none, inline: ['x', 'D'] });
+  assert.deepEqual(messageArgs(['label', 'edit', 'x', '--description', 'D']), { ...none, inline: ['x', 'D'] });
+  assert.deepEqual(messageArgs(['label', '-R', 'o/r', 'create', 'L', '-c', 'fff']), { ...none, inline: ['L'] });
+  assert.deepEqual(messageArgs(['label', 'edit', 'L', '--name', 'M', '-nN']), { ...none, inline: ['L', 'M', 'N'] });
   assert.deepEqual(messageArgs(['pr', 'create', '-d', 'x']), none);
 });
 
@@ -60,6 +62,8 @@ test('namesHermes reads -R/--repo and GH_REPO', () => {
   assert.equal(namesHermes(['pr', 'view'], 'synthetic/hermes-finance'), true);
   assert.equal(namesHermes(['pr', 'create', '-R', 'synthetic/other', '--title', 'hermes-finance']), false);
   assert.equal(namesHermes(['pr', 'view', '-R', 'synthetic/hermes-finance-old']), false);
+  assert.equal(namesHermes(['pr', 'comment', 'https://github.com/synthetic/hermes-finance/pull/3', '-b', 'X']), true);
+  assert.equal(namesHermes(['repo', 'edit', 'synthetic/hermes-finance', '-d', 'X']), true);
 });
 
 function cli(t: { after: (f: () => void) => void }, args: string[], input = '', extra: Record<string, string> = {}) {
