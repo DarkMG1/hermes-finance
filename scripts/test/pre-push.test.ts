@@ -325,3 +325,26 @@ test('a capital run before a capitalized word is split', (t) => {
   const head = commit('clean.txt', 'clean\n');
   assert.deepEqual(scanPush('origin', [branchRef('ZORBLAXBank', head)], git, terms, new Set(), noRelease), ['ref name:1: personal data (term #0)']);
 });
+
+test('NUL-split text without a UTF-16 BOM is scanned as its diff lines', (t) => {
+  const { git, dir } = repo(t);
+  writeFileSync(join(dir, '.gitattributes'), '*.txt diff\n');
+  writeFileSync(join(dir, 'n.txt'), 'ok\0\nZorblax Bank\n');
+  git(['add', '-A']);
+  git(['commit', '-q', '-m', 'n']);
+  const head = git(['rev-parse', 'HEAD']).trim();
+  assert.deepEqual(scanPush('origin', [branchRef('feat', head)], git, terms, new Set(), noRelease), [`${S(head)} n.txt:2: personal data (term #0)`]);
+});
+
+test('a remote that fetches from one URL and pushes to another is refused', (t) => {
+  const { git, commit, root } = repo(t);
+  const head = commit('a.txt', 'clean\n');
+  git(['remote', 'set-url', '--push', 'origin', join(root, 'elsewhere.git')]);
+  assert.throws(() => scanPush('origin', [branchRef('feat', head)], git, terms, new Set(), noRelease), /pushes somewhere other than it fetches from/);
+});
+
+test('pre-push finds a one-word CamelCase term in glued code', (t) => {
+  const { git, commit } = repo(t);
+  const head = commit('a.ts', 'const zorblaxbankRate = 1\n');
+  assert.equal(scanPush('origin', [branchRef('feat', head)], git, ['ZorblaxBank'], new Set(), noRelease).length, 1);
+});

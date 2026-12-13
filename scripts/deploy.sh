@@ -16,7 +16,8 @@ fi
 SHA="$(git rev-parse HEAD)"
 # only what is on GitHub's main ships: a local commit with a PR-like subject cannot pass the gate
 git fetch -q origin main
-git merge-base --is-ancestor HEAD refs/remotes/origin/main || { echo "deploy: HEAD is not on origin/main" >&2; exit 1; }
+# first-parent: a merged branch's inner commit (main^2) is on main but never went through a merge on its own
+git rev-list --first-parent refs/remotes/origin/main | grep -qx "$SHA" || { echo "deploy: $SHA is not on origin/main's first-parent line" >&2; exit 1; }
 echo "deploy: $SHA -> $HOST"
 
 # shellcheck disable=SC2016 # $HOME must expand on the host, not here
@@ -28,7 +29,7 @@ fi
 
 if [ -n "$live" ]; then
   [[ "${live##*/}" =~ ^[0-9a-f]{40}$ ]] || { echo "deploy: live release ${live##*/} is not a commit sha; refusing" >&2; exit 1; }
-  gate="$(node scripts/pipeline-check.ts deploy "${live##*/}" 2>&1)" || { echo "$gate" >&2; exit 1; }
+  gate="$(node scripts/pipeline-check.ts deploy "${live##*/}" "$SHA" 2>&1)" || { echo "$gate" >&2; exit 1; }
   echo "$gate"
   grep -qx 'pipeline: ok' <<<"$gate" || { echo "deploy: pipeline check did not report ok" >&2; exit 1; }
 elif [ "${HERMES_DEPLOY_FIRST:-}" = 1 ]; then

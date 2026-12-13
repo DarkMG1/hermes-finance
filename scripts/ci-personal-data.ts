@@ -35,6 +35,8 @@ export function eventTexts(event: unknown): { texts: Texts; range: [string, stri
     const { before, after, deleted } = e;
     const main = e.repository?.default_branch;
     if (typeof before !== 'string' || typeof after !== 'string' || typeof main !== 'string') throw bad('push lacks before, after or repository');
+    // ranged from itself, a force-push to the default branch would scan nothing
+    if (e.forced === true && e.ref === `refs/heads/${main}`) throw bad('force-push to the default branch');
     pairs = [['ref name', e.ref.replace(/^refs\/(heads|tags)\//, '')]];
     if (deleted !== true) range = [/^0+$/.test(before) || e.forced === true ? `refs/remotes/origin/${main}` : before, after];
   } else throw bad('no scannable text');

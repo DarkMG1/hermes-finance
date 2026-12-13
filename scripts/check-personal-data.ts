@@ -10,22 +10,25 @@ const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0
 const ALLOWED_EMAIL = /(@users\.noreply\.github\.com|@example\.com|@example\.org|\.test)$|^noreply@github\.com$/i;
 const alnum = (c: string | undefined) => c !== undefined && /[A-Za-z0-9]/.test(c);
 
-function hasTerm(line: string, term: string): boolean {
+function countTerm(line: string, term: string): number {
   const hay = line.toLowerCase();
   const needle = term.toLowerCase();
+  let n = 0;
   for (let i = hay.indexOf(needle); i !== -1; i = hay.indexOf(needle, i + 1)) {
     // hay, not line: lowercasing can change the length (İ)
-    if (!alnum(hay[i - 1]) && !alnum(hay[i + needle.length])) return true;
+    if (!alnum(hay[i - 1]) && !alnum(hay[i + needle.length])) n++;
   }
-  return false;
+  return n;
 }
+const hasTerm = (line: string, term: string) => countTerm(line, term) > 0;
 
 // Terms are written as words; code and names join them in camelCase (zorblaxRate, ZORBLAXBank).
 export const splitCamel = (s: string) => s.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z])([A-Z][a-z])/g, '$1 $2');
 // Multi-word terms are written with one space; text joins words with - _ . / camelCase or several spaces.
 export const spaced = (s: string) => splitCamel(s).replace(/[-_./\s]+/g, ' ');
 // st: the term spaced the same way, so a term written Zorblax-Bank matches zorblax bank
-const matches = (text: string, sp: string, term: string, st: string) => hasTerm(text, term) || hasTerm(sp, st);
+// sp against the term itself: a one-word term (MossBank) inside glued camelCase (mossbankRate) shows only in the split text
+const matches = (text: string, sp: string, term: string, st: string) => hasTerm(text, term) || hasTerm(sp, term) || hasTerm(sp, st);
 
 // UTF-16 text (with its BOM) is decoded; any other file with a NUL byte is binary and gives no text, so only its name is checked.
 export function decodeText(buf: Buffer): string {
@@ -71,18 +74,18 @@ export function findPersonalData(
   return out;
 }
 
-// A multi-word term can wrap over as many lines as it has words: each window of 2..w lines that matches while
-// neither of its shorter sub-windows does is reported at its last line. A window of allowlisted lines is skipped.
+// A multi-word term can wrap over as many lines as it has words: an occurrence that spans a window of 2..w lines from
+// its first line to its last (counted by inclusion-exclusion) is reported at the last line. A window of allowlisted lines is skipped.
 export function findMessagePersonalData(message: string, terms: string[], allow: Set<string> = new Set(), path = 'commit message'): Finding[] {
   const out = findPersonalData([{ path, content: message }], terms, allow);
   const lines = message.split('\n');
   terms.forEach((term, termIndex) => {
     const st = spaced(term);
-    const has = (a: number, b: number) => { const t = lines.slice(a, b).join(' '); return matches(t, spaced(t), term, st); };
+    const n = (a: number, b: number) => countTerm(spaced(lines.slice(a, b).join(' ')), st);
     for (let k = 2; term && k <= st.split(' ').length; k++) {
       for (let i = 0; i + k <= lines.length; i++) {
         if (lines.slice(i, i + k).every((l) => allow.has(`${path}\t${l.replace(/\r$/, '')}`))) continue;
-        if (has(i, i + k) && !has(i + 1, i + k) && !has(i, i + k - 1)) out.push({ path, line: i + k, kind: 'term', termIndex });
+        if (n(i, i + k) - n(i + 1, i + k) - n(i, i + k - 1) + n(i + 1, i + k - 1) > 0) out.push({ path, line: i + k, kind: 'term', termIndex });
       }
     }
   });

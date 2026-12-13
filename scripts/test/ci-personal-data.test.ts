@@ -106,3 +106,14 @@ test('a pushed annotated tag has its tagger and message scanned', (t) => {
   const tag = git(['rev-parse', 'rel']).trim();
   assert.deepEqual(scanEvent(push({ ref: 'refs/tags/rel', before: base, after: tag }), git, terms), ['tag message:2: personal data (term #0)']);
 });
+
+test('a force-push to the default branch fails closed (it would scan nothing)', () => {
+  assert.throws(() => eventTexts(push({ ref: 'refs/heads/main', forced: true })), /force-push to the default branch/);
+});
+
+test('CI finds a one-word CamelCase term in glued code', (t) => {
+  const { git, commit } = repo(t);
+  const base = commit('one\n');
+  const dirty = commit('const zorblaxbankRate = 1\n');
+  assert.equal(scanEvent(pr({ head: { ref: 'feat/x', sha: dirty }, base: { sha: base } }), git, ['ZorblaxBank']).length, 1);
+});

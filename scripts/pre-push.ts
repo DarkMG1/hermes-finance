@@ -32,6 +32,9 @@ export function remoteName(remote: string, git: Git): string {
   const names = git(['remote']).split('\n').filter(Boolean);
   const name = names.includes(remote) ? remote : names.find((n) => git(['remote', 'get-url', '--push', n]).trim() === remote);
   if (!name) throw new Error('personal-data check: push refused, push to a named remote');
+  // the fetch side's refs count as public, so they must be the push side's
+  const url = (a: string[]) => git(['remote', 'get-url', ...a, name]).trim();
+  if (url([]) !== url(['--push'])) throw new Error(`personal-data check: push refused, ${name} pushes somewhere other than it fetches from`);
   return name;
 }
 
@@ -49,20 +52,24 @@ export function commitFiles(sha: string, git: Git): { path: string; content: str
   if (sections.length !== names.length) throw new Error(`personal-data check: cannot map the diff of ${sha} to file names`);
   return names.map((path, i) => {
     // git shows UTF-16 as binary (or, with a diff attribute, as NUL-split text); its whole blob is decoded and scanned
-    if (/^Binary files /m.test(sections[i]!) || sections[i]!.includes('\0')) {
+    const sec = sections[i]!;
+    if (/^Binary files /m.test(sec) || sec.includes('\0')) {
       const gitDir = git(['rev-parse', '--absolute-git-dir']).trim();
+      let buf: Buffer;
       try {
-        return { path, content: decodeText(execFileSync('git', ['--git-dir', gitDir, 'cat-file', 'blob', `${sha}:${path}`], { maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] })) };
+        buf = execFileSync('git', ['--git-dir', gitDir, 'cat-file', 'blob', `${sha}:${path}`], { maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
       } catch {
         throw new Error(`personal-data check: cannot read file#${i + 1} of ${sha}`);
       }
+      // NUL-split text without a UTF-16 BOM is scanned as its diff lines, NULs dropped
+      if (!sec.includes('\0') || (buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff)) return { path, content: decodeText(buf) };
     }
     const lines: string[] = [];
     let at = 0;
-    for (const l of sections[i]!.split('\n')) {
+    for (const l of sec.split('\n')) {
       const hunk = l.match(/^@@+ (?:-\S+ )+\+(\d+)/);
       if (hunk) at = Number(hunk[1]);
-      else if (at && l.startsWith('+')) lines[at++ - 1] = l.slice(1);
+      else if (at && l.startsWith('+')) lines[at++ - 1] = l.slice(1).replace(/\0/g, '');
     }
     return { path, content: Array.from(lines, (l) => l ?? '').join('\n') };
   });

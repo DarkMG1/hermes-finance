@@ -99,8 +99,11 @@ export function runCli(argv: string[], deps: Deps): string[] {
 // The PRs merged since the previous release: the highest vX.Y.Z tag (other than this one) reachable from `to`.
 export function releasePrs(version: string, to: string, git: (args: string[]) => string = sh('git')): number[] {
   const num = (t: string) => t.slice(1).split('.').map(Number);
-  const tags = git(['tag', '--merged', to, '--list', 'v*']).split('\n').map((t) => t.trim()).filter((t) => /^v\d+\.\d+\.\d+$/.test(t) && t !== `v${version}`);
-  const prev = tags.sort((a, b) => { const [x, y] = [num(a), num(b)]; return x[0]! - y[0]! || x[1]! - y[1]! || x[2]! - y[2]!; }).at(-1);
+  const cmp = (a: string, b: string) => { const [x, y] = [num(a), num(b)]; return x[0]! - y[0]! || x[1]! - y[1]! || x[2]! - y[2]!; };
+  // annotated tags only (a local lightweight tag is no release), below this version
+  const tags = git(['for-each-ref', '--merged', to, '--format=%(objecttype) %(refname:short)', 'refs/tags/v*']).split('\n')
+    .flatMap((l) => { const [type, t] = l.trim().split(' '); return type === 'tag' && /^v\d+\.\d+\.\d+$/.test(t ?? '') && cmp(t!, `v${version}`) < 0 ? [t!] : []; });
+  const prev = tags.sort(cmp).at(-1);
   if (!prev) throw new Error(`pipeline: no release tag before v${version} reachable from ${to}`);
   return prsBetween(prev, git, to);
 }
@@ -109,13 +112,14 @@ function runChecks(argv: string[], deps: Deps): string[] {
   const [mode, arg, flag, through] = argv;
   if (mode === 'ledger' && arg) {
     const l = parseLedger(arg, readFileSync(arg, 'utf8'));
-    const prs = l.kind === 'release' ? releasePrs(l.release!, 'HEAD', deps.git) : undefined;
-    return checkLedger(l, deps.ev, flag === '--through' ? through : undefined, prs);
+    // resolved only when an n/a needs proof; on a release PR branch (unmerged commits) there is none
+    const prs = () => { try { return releasePrs(l.release!, 'HEAD', deps.git); } catch { return undefined; } };
+    return checkLedger(l, deps.ev, flag === '--through' ? through : undefined, l.kind === 'release' ? prs : undefined);
   }
   if (mode === 'release' && arg) return checkRelease(arg, loadLedgers(deps.dir), deps.ev, releasePrs(arg, flag ?? 'HEAD', deps.git));
-  if (mode === 'deploy' && arg) return checkDeploy(prsBetween(arg, deps.git), loadLedgers(deps.dir), deps.ev);
+  if (mode === 'deploy' && arg) return checkDeploy(prsBetween(arg, deps.git, flag ?? 'HEAD'), loadLedgers(deps.dir), deps.ev);
   if (mode === 'merge' && /^\d+$/.test(arg ?? '')) return checkMerge(Number(arg), loadLedgers(deps.dir), deps.ev);
-  throw new Error('pipeline: usage: pipeline-check.ts ledger <path> [--through <stage>] | release <x.y.z> [<commit>] | deploy <fromSha> | merge <pr>');
+  throw new Error('pipeline: usage: pipeline-check.ts ledger <path> [--through <stage>] | release <x.y.z> [<commit>] | deploy <fromSha> [<commit>] | merge <pr>');
 }
 
 function main() {

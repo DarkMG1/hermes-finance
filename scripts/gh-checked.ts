@@ -55,8 +55,21 @@ export const command = (args: string[]) => { const c = commandAt(args).map((i) =
 // Only the commands whose text is checked, and read-only ones, may run.
 const GROUPS = 'pr|issue|release|repo|label|run|workflow|gist|cache|ruleset|secret|variable|project|org|extension|ext|alias|ssh-key|gpg-key|codespace';
 const READ = new RegExp(`^(api|browse|search|version|help|status)( |$)|^((${GROUPS}) (view|list|ls|status|checks|diff)|auth status|run watch|pr checkout|repo clone|)$`);
-const METHOD = /^(POST|PATCH|PUT|DELETE)$/i;
 const DENY = 'gh-checked: not allowed in this checkout; the owner runs it with /opt/homebrew/bin/gh';
+
+// Every gh api call that sends fields or a method other than a standalone GET is a write; the one exception is
+// api graphql with only -f/-F query=… that holds no mutation, @file or --input.
+function apiWrite(cmd: string, args: string[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    const next = args[i + 1] ?? '';
+    if (/^(-X|--method)$/.test(a)) { if (!/^GET$/i.test(next)) return true; i++; }
+    else if (/^-[A-Za-z]*X|^--method=/.test(a)) { if (!/^(-X=?|--method=)GET$/i.test(a)) return true; }
+    else if (cmd === 'api graphql' && /^-[fF]$/.test(a) && /^query=/.test(next) && !/mutation|=@|--input/i.test(next)) i++;
+    else if (/^-[A-Za-z]*[fF]|^--(raw-)?field\b|^--input\b/.test(a)) return true;
+  }
+  return false;
+}
 
 export function refusal(args: string[]): string | null {
   const cmd = command(args);
@@ -64,15 +77,11 @@ export function refusal(args: string[]): string | null {
   const help = /^(-h|--help)$/.test(args.at(-1) ?? '') && args.slice(0, -1).every((a) => !a.startsWith('-'));
   if (/^gist (create|edit)$/.test(cmd)) return 'personal-data check: gist create/edit is not allowed from a Hermes checkout (gist text is not checked)';
   if (/^(alias (set|import)|(extensions?|ext) install)$/.test(cmd)) return 'gh-checked: gh aliases and extensions run past the text check';
-  if (/^api( |$)/.test(cmd)) {
-    const method = args.flatMap((a, i) => a.match(/^(?:-[A-Za-z]*X=?|--method=)(.+)$/)?.[1] ?? (/^(-[A-Za-z]*X|--method)$/.test(a) ? [args[i + 1] ?? ''] : []));
-    const fields = args.some((a) => /^-[A-Za-z]*[fF]|^--(raw-)?field\b/.test(a)) && !method.some((m) => /^GET$/i.test(m));
-    const write = fields || args.some((a) => /^--input\b/.test(a)) || method.some((m) => METHOD.test(m));
-    const query = cmd === 'api graphql' && !args.some((a) => /mutation|=@|^--input/i.test(a));
-    if (write && !query) return 'gh-checked: gh api writes bypass the text check';
-  }
-  if (args.some((a) => a.startsWith('--verify-tag='))) return 'gh-checked: --verify-tag cannot be turned off';
-  if (/^((pr|issue) (create|edit|comment)|pr review)$/.test(cmd) && args.some((a) => /^--(attach|recover|editor)(=|$)|^-[dfw]*e/.test(a))) return DENY;
+  if (/^api( |$)/.test(cmd) && apiWrite(cmd, args)) return 'gh-checked: gh api writes bypass the text check';
+  if (/^release (create|edit)$/.test(cmd) && args.some((a) => a.startsWith('--verify-tag='))) return 'gh-checked: --verify-tag cannot be turned off';
+  // after --, gh reads flags as positionals and a value flag before it can take -- as its value; neither is checked
+  if (SPECS[cmd] && args.includes('--')) return 'gh-checked: -- is not allowed with checked text';
+  if (/^((pr|issue) (create|edit|comment)|pr review)$/.test(cmd) && args.some((a) => /^--(attach|recover|editor)(=|$)|^-[acdfprw]*e/.test(a))) return DENY;
   if (cmd === 'release edit' && args.some((a) => /^--tag(=|$)/.test(a))) return DENY;
   if (cmd === 'release create' && positionals(args).length > 1) return DENY;
   if (!SPECS[cmd] && !READ.test(cmd) && !help) return DENY;
@@ -102,7 +111,7 @@ function hits(args: string[]): Hit[] {
     if (eq || from < args[i]!.length) out.push({ kind, at: i, from });
     else if (i + 1 < args.length) {
       // gh would read a flag-like next arg as the value, and our parse would shift; '-' (stdin) is fine
-      if (/^-./.test(args[i + 1]!)) throw new Error(`gh-checked: write ${args[i]} as ${args[i]}=value when the value starts with -`);
+      if (/^--?[A-Za-z][\w-]*(=.*)?$/.test(args[i + 1]!)) throw new Error(`gh-checked: write ${args[i]} as ${args[i]}=value when the value starts with -`);
       out.push({ kind, at: i + 1, from: 0 });
     }
   };

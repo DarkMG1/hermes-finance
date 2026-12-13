@@ -199,7 +199,7 @@ test('CLI pr merge needs the ledger through device and the owner merge stamp', (
     const hash = createHash('sha256').update(seat).digest('hex');
     const at = '2026-12-12T18:00:00.000Z';
     const head = '1'.repeat(40);
-    const stamp = (s: string, note = 'ok') => `owner-ok ${s} ${at} l.md "${note}"`;
+    const stamp = (s: string, note = 'ok') => `owner-ok ${s} ${at} l.md${['device', 'merge'].includes(s) ? ` head=${head}` : ''} "${note}"`;
     writeFileSync(join(ledgers, 'l.md'), ['kind: feature', 'release: 2.6.0', 'pr: 140', '- [x] design: d', '- [x] plan: p', '- [x] build: b', '- [x] gates: g',
       `- [-] review: astra=${hash}`, `- [x] fixes: open=0 head=${head}`, '- [x] pr: p', '- [x] ci: c', `- [x] device: head=${head}`, '- [ ] merge:', '- [ ] records:',
       stamp('design'), stamp('waive-review', 'seats=astra'), stamp('device'), ...(stamped ? [stamp('merge')] : [])].join('\n'));
@@ -265,12 +265,21 @@ test('gh-checked.sh ignores a GH_CHECKED_REAL from the caller', (t) => {
   assert.equal(r.stdout, '[pr][view][3]');
 });
 
-test('refusal: -X=PUT is a write; an explicit GET with fields reads; --paginate takes no value', () => {
-  assert.ok(refusal(['api', '-X=PUT', 'repos/o/r/pulls/1/merge']));
-  assert.ok(refusal(['api', '-X=DELETE', 'repos/o/r/git/refs/tags/v1']));
-  assert.equal(refusal(['api', '-X', 'GET', 'search/issues', '-f', 'q=x']), null);
-  assert.equal(refusal(['api', '--paginate', 'graphql', '-f', 'query={a}']), null);
+test('refusal: every gh api write is refused; only a standalone GET or a graphql query reads', () => {
+  for (const a of [['api', '-X=PUT', 'repos/o/r/pulls/1/merge'], ['api', '-X=DELETE', 'repos/o/r/git/refs/tags/v1'], ['api', '-X', 'GET', 'search/issues', '-f', 'q=x'],
+    ['api', 'repos/o/r/issues', '-f', 'title=x', '-tXGET'], ['api', 'repos/o/r/labels', '-f', '-X=GET'], ['api', 'repos/o/r/labels', '-fX=GET'], ['api', 'x', '--template', '-XGET', '-f', 'a=b'],
+    ['api', 'x', '-q', '--method=GET', '--raw-field', 'a=b'], ['api', 'x', '--input', 'f.json'], ['api', 'x', '-iX', 'POST'], ['api', 'x', '--field', 'a=b'],
+    ['api', 'graphql', '-f', 'query=mutation{a}'], ['api', 'graphql', '-F', 'query=@q.graphql'], ['api', 'graphql', '-f', 'query={a}', '-f', 'owner=x'], ['api', 'graphql', '-fquery={a}']]) assert.ok(refusal(a), a.join(' '));
+  for (const a of [['api', 'repos/o/r/pulls/3'], ['api', '-X', 'GET', 'search/issues'], ['api', '--method=GET', 'x'], ['api', '--paginate', 'graphql', '-f', 'query={a}'],
+    ['api', '-H', 'Accept: x', 'graphql', '-F', 'query={viewer{login}}'], ['api', 'x', '-q', '.[] | .name']]) assert.equal(refusal(a), null, a.join(' '));
   assert.equal(command(['pr', '--draft', 'create']), 'pr create');
+});
+
+test('a value that only starts with - (a bullet) is text; a flag-shaped one is refused; -- with checked text is refused', () => {
+  assert.deepEqual(messageArgs(['pr', 'create', '--body', '- one\n- two']), { ...none, inline: ['- one\n- two'] });
+  assert.throws(() => messageArgs(['pr', 'create', '-t', '--body', 'S']), /=value/);
+  for (const a of [['pr', 'create', '-l', '--', '--body', 'S'], ['release', 'create', 'v1.0.0', '--', '-hermes.db#x'], ['pr', 'review', '3', '-ce'], ['pr', 'review', '3', '-ae'], ['pr', 'review', '3', '-re']]) assert.ok(refusal(a), a.join(' '));
+  assert.equal(refusal(['search', 'code', '--', '--verify-tag=false']), null);
 });
 
 test('help skips default-deny only as the last arg after plain words', () => {
@@ -330,4 +339,13 @@ test('CLI pr merge refuses a --match-head-commit other than the PR head', (t) =>
   const r = spawnSync(process.execPath, [join(import.meta.dirname, '..', 'gh-checked.ts'), 'pr', 'merge', '140', '--match-head-commit', 'abc'], { cwd: d, env, encoding: 'utf8' });
   assert.equal(r.status, 1);
   assert.match(r.stderr, /differs from the PR head/);
+});
+
+test('CLI refuses a one-word CamelCase term glued into a PR title', (t) => {
+  const d = mkdtempSync(join(tmpdir(), 'gh-camel-'));
+  t.after(() => rmSync(d, { recursive: true, force: true }));
+  writeFileSync(join(d, 'deny.txt'), 'ZorblaxBank\n');
+  const r = cli(t, ['pr', 'create', '--title', 'fix zorblaxbankRate'], '', { HERMES_DENYLIST: join(d, 'deny.txt') });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /personal data/);
 });

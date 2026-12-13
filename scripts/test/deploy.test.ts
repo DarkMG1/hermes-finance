@@ -196,7 +196,7 @@ test('the pipeline gate requires the pipeline: ok line, not just exit 0', () => 
 });
 
 // Run deploy.sh itself up to the upload, with stub ssh and node on PATH in a throwaway repo.
-function runGate(live: string, node: { out: string; rc?: number }, env: Record<string, string> = {}, onMain = true) {
+function runGate(live: string, node: { out: string; rc?: number }, env: Record<string, string> = {}, onMain: 'first-parent' | 'no' | 'second-parent' = 'first-parent') {
   const dir = mkdtempSync(join(tmpdir(), 'hermes-gate-'));
   try {
     const bin = join(dir, 'bin');
@@ -208,7 +208,15 @@ function runGate(live: string, node: { out: string; rc?: number }, env: Record<s
     execFileSync('git', ['init', '-q', repo]);
     execFileSync('git', [...cfg, 'add', '-A']);
     execFileSync('git', [...cfg, 'commit', '-q', '-m', 'x']);
-    if (onMain) execFileSync('git', ['-C', repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD']);
+    const g = (a: string[]) => execFileSync('git', [...cfg, ...a], { encoding: 'utf8' }).trim();
+    if (onMain === 'first-parent') g(['update-ref', 'refs/remotes/origin/main', 'HEAD']);
+    if (onMain === 'second-parent') {
+      // HEAD is a merged branch's own commit: main's merge has it as its second parent
+      const base = g(['rev-parse', 'HEAD']);
+      g(['commit', '-q', '--allow-empty', '-m', 'inner']);
+      g(['update-ref', 'refs/remotes/origin/main', g(['commit-tree', 'HEAD^{tree}', '-p', base, '-p', 'HEAD', '-m', 'merge'])]);
+    }
+    const sha = g(['rev-parse', 'HEAD']);
     // git fetch is stubbed (no network); everything else is the real git
     const realGit = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
     writeFileSync(join(bin, 'git'), `#!/bin/bash\nif [ "$1" = fetch ]; then echo "$*" >> "${join(dir, 'fetch.log')}"; exit 0; fi\nexec "${realGit}" "$@"\n`);
@@ -226,7 +234,7 @@ function runGate(live: string, node: { out: string; rc?: number }, env: Record<s
     try { nodeArgs = readFileSync(join(dir, 'node.args'), 'utf8').trim(); } catch { /* node never ran */ }
     let fetched = '';
     try { fetched = readFileSync(join(dir, 'fetch.log'), 'utf8').trim(); } catch { /* no fetch */ }
-    return { status: r.status, stderr: r.stderr, nodeArgs, fetched };
+    return { status: r.status, stderr: r.stderr, nodeArgs, fetched, sha };
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
@@ -234,7 +242,7 @@ const LIVE_SHA = 'a'.repeat(40);
 
 test('deploy gate: an ok pipeline check lets the deploy go on to the upload', () => {
   const r = runGate(`/home/synthetic/hermes/releases/${LIVE_SHA}`, { out: 'pipeline: ok' });
-  assert.equal(r.nodeArgs, `scripts/pipeline-check.ts deploy ${LIVE_SHA}`);
+  assert.equal(r.nodeArgs, `scripts/pipeline-check.ts deploy ${LIVE_SHA} ${r.sha}`);
   assert.match(r.stderr, /upload-reached/);
 });
 
@@ -258,11 +266,13 @@ test('deploy gate: no live release is refused unless HERMES_DEPLOY_FIRST=1; a no
   assert.match(odd.stderr, /not a commit sha/);
 });
 
-test('deploy gate: HEAD must be on origin/main after a fetch', () => {
+test('deploy gate: HEAD must be on origin/main\'s first-parent line after a fetch', () => {
   const ok = runGate(`/home/synthetic/hermes/releases/${LIVE_SHA}`, { out: 'pipeline: ok' });
   assert.equal(ok.fetched, 'fetch -q origin main');
-  const off = runGate(`/home/synthetic/hermes/releases/${LIVE_SHA}`, { out: 'pipeline: ok' }, {}, false);
-  assert.equal(off.status, 1);
-  assert.match(off.stderr, /HEAD is not on origin\/main/);
-  assert.equal(off.nodeArgs, '');
+  for (const where of ['no', 'second-parent'] as const) {
+    const off = runGate(`/home/synthetic/hermes/releases/${LIVE_SHA}`, { out: 'pipeline: ok' }, {}, where);
+    assert.equal(off.status, 1, where);
+    assert.match(off.stderr, /is not on origin\/main's first-parent line/);
+    assert.equal(off.nodeArgs, '');
+  }
 });

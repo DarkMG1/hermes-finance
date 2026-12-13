@@ -156,3 +156,15 @@ test('a wrapped term whose lines are all allowlisted is not reported', () => {
 test('a term written with a hyphen matches its spaced forms', () => {
   assert.equal(findPersonalData(f('a.ts', 'see zorblax bank'), ['Zorblax-Bank']).length, 1);
 });
+
+test('a one-word CamelCase term matches glued camelCase text (code, messages)', () => {
+  for (const s of ['const zorblaxbankRate = 1', 'ZORBLAXBANKRate', 'ZorblaxBank']) assert.equal(findPersonalData(f('a.ts', s), ['ZorblaxBank']).length, 1, s);
+  assert.equal(findMessagePersonalData('fix zorblaxbankRate', ['ZorblaxBank']).length, 1);
+  assert.deepEqual(findPersonalData(f('a.ts', 'zorblaxbanker'), ['ZorblaxBank']), []);
+});
+
+test('a wrapped occurrence next to an allowlisted line that holds the term is still found; the allowlisted one alone is not', () => {
+  const allow = parseAllowlist('commit message\tpaid Zorblax Bank and Zorblax\ncommit message\tpaid Zorblax Bank\n');
+  assert.deepEqual(findMessagePersonalData('paid Zorblax Bank and Zorblax\nBank today', terms, allow), [{ path: 'commit message', line: 2, kind: 'term', termIndex: 0 }]);
+  assert.deepEqual(findMessagePersonalData('paid Zorblax Bank\nBank today', terms, allow), []);
+});

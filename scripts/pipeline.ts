@@ -29,6 +29,8 @@ const NEEDS_RELEASE = new Set<Kind>(['feature', 'bugfix', 'release']);
 // (deploy.sh also ships package.json, package-lock.json and .nvmrc)
 const SHIPPED = ['server/', 'shared/', 'ops/', 'package.json', 'package-lock.json', '.nvmrc'];
 const NA: Record<string, string[]> = { device: ['app-ios/'], deploy: SHIPPED, health: SHIPPED };
+// folders (ending in /) by prefix, files exactly
+const under = (f: string, d: string) => (d.endsWith('/') ? f.startsWith(d) : f === d);
 const HEAD = /\bhead=([0-9a-f]{40})\b/;
 
 export function parseLedger(path: string, text: string): Ledger {
@@ -56,14 +58,16 @@ export function parseLedger(path: string, text: string): Ledger {
 }
 
 // A stamp counts only in the ledger it names, so a copied ledger does not carry its stamps over.
-const stamps = (l: Ledger) => l.owner.filter((o) => o.ledger === basename(l.path));
+// In a reviewed ledger a device or merge stamp counts only with the head= owner-ok.ts records (re-stamp a hand-typed one).
+const stamps = (l: Ledger) => l.owner.filter((o) => o.ledger === basename(l.path) &&
+  (o.head || !['device', 'merge'].includes(o.stage) || !STAGES[l.kind].includes('fixes')));
 // The commit ci and merge must be on: the owner's device stamp records it (owner-ok.ts writes head=); before the
 // device check, the head= the agent recorded on fixes.
 const reviewedHead = (l: Ledger) =>
   stamps(l).findLast((o) => o.stage === 'device')?.head ?? l.stages.find((s) => s.id === 'fixes' && s.mark === 'x')?.text.match(HEAD)?.[1];
 
-// releasePrs: the PRs merged in a release ledger's release, which may prove its deploy/health/device n/a.
-export function checkLedger(l: Ledger, ev: Evidence, through?: string, releasePrs?: number[]): string[] {
+// releasePrs: the PRs merged in a release ledger's release, which may prove its deploy/health/device n/a (none: no proof).
+export function checkLedger(l: Ledger, ev: Evidence, through?: string, releasePrs?: () => number[] | undefined): string[] {
   const order = STAGES[l.kind];
   const last = through === undefined ? order.length - 1 : order.indexOf(through);
   if (last < 0) throw new Error(`pipeline: ${l.path}: ${through} is not a ${l.kind} stage`);
@@ -81,11 +85,12 @@ export function checkLedger(l: Ledger, ev: Evidence, through?: string, releasePr
     const s = found[0]!;
     if (s.mark === ' ') { p(`${id} not done`); continue; }
     if (s.mark === '-') {
-      const prs = l.kind === 'release' ? releasePrs : l.pr === null ? undefined : [l.pr];
-      const na = NA[id] && (l.kind === 'release' || id === 'device') && s.text === 'n/a' && prs !== undefined &&
+      const na = NA[id] && (l.kind === 'release' || id === 'device') && s.text === 'n/a';
+      const prs = na ? (l.kind === 'release' ? releasePrs?.() : l.pr === null ? undefined : [l.pr]) : undefined;
+      const proven = prs?.length &&
         // a release's version bump edits app-ios/project.yml, which is no app change for the release device check
-        !prs.some((n) => ev.prFiles(n).some((f) => NA[id]!.some((d) => f.startsWith(d)) && !(l.kind === 'release' && id === 'device' && f === 'app-ios/project.yml')));
-      if (!na && !ok(`waive-${id}`)) { p(`${id} waived without owner-ok waive-${id}`); continue; }
+        !prs.some((n) => ev.prFiles(n).some((f) => NA[id]!.some((d) => under(f, d)) && !(l.kind === 'release' && id === 'device' && f === 'app-ios/project.yml')));
+      if (!proven && !ok(`waive-${id}`)) { p(`${id} waived without owner-ok waive-${id}`); continue; }
     } else if (OWNER_STAGES.has(id) && !ok(id)) p(`${id} needs owner-ok`);
     if (id === 'review') checkReview(l, s, p, ev);
     if (s.mark !== 'x') continue;
@@ -131,7 +136,7 @@ export function checkRelease(version: string, ledgers: Ledger[], ev: Evidence, p
   const rel = mine.filter((l) => l.kind === 'release');
   const out = mine.filter(coded).flatMap((l) => checkLedger(l, ev, 'merge'));
   if (rel.length !== 1) out.push(`pipeline: release ${version} has ${rel.length === 0 ? 'no release ledger' : `${rel.length} release ledgers`}`);
-  else out.push(...checkLedger(rel[0]!, ev, 'tag', prs));
+  else out.push(...checkLedger(rel[0]!, ev, 'tag', () => prs));
   // an empty range would prove every n/a
   if (!prs.length) out.push(`pipeline: release ${version} has no PRs since the previous release tag`);
   return [...new Set([...out, ...checkDeploy(prs, ledgers, ev)])];
@@ -157,7 +162,7 @@ export function checkMerge(pr: number, ledgers: Ledger[], ev: Evidence): string[
     if (!merge) out.push(`pipeline: ${l.path}: merge needs owner-ok`);
     // whatever ci's mark (a waived ci skips its own head check)
     const head = ev.prHead(pr);
-    if (head !== reviewedHead(l) || (merge?.head && merge.head !== head)) out.push(`pipeline: ${l.path}: PR head is not the reviewed head`);
+    if (head !== (reviewedHead(l) ?? merge?.head) || (merge?.head && merge.head !== head)) out.push(`pipeline: ${l.path}: PR head is not the reviewed head`);
     return [...new Set(out)];
   });
 }

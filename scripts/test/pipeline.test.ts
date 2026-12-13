@@ -24,7 +24,8 @@ function build(kind: Kind, over: Record<string, string> = {}, extra: string[] = 
   for (const id of STAGES[kind]) if (OWNER_STAGES.has(id) && !(over[id] ?? '').includes('[ ]')) lines.push(own(id));
   return [...lines, ...extra].join('\n');
 }
-const own = (stage: string, note = 'ok', ledger = 'x.md', head?: string) => `owner-ok ${stage} ${at} ${ledger}${head ? ` head=${head}` : ''} "${note}"`;
+// owner-ok.ts writes head= on device and merge stamps
+const own = (stage: string, note = 'ok', ledger = 'x.md', head = ['device', 'merge'].includes(stage) ? HEAD : '') => `owner-ok ${stage} ${at} ${ledger}${head ? ` head=${head}` : ''} "${note}"`;
 const check = (text: string, e = ev(), through?: string) => checkLedger(parseLedger('x.md', text), e, through);
 
 test('parseLedger reads header, stages and owner lines', () => {
@@ -253,9 +254,9 @@ test('release n/a: package files count as server changes; the version bump in pr
   const r = parseLedger('x.md', na);
   const files: Record<number, string[]> = { 120: ['package-lock.json'], 121: ['app-ios/project.yml'], 122: ['.nvmrc'] };
   const e = ev({ prFiles: (n) => files[n] ?? [] });
-  assert.deepEqual(checkLedger(r, e, 'tag', [121]), []);
-  assert.equal(checkLedger(r, e, 'tag', [120]).length, 2);
-  assert.equal(checkLedger(r, e, 'tag', [122]).length, 2);
+  assert.deepEqual(checkLedger(r, e, 'tag', () => [121]), []);
+  assert.equal(checkLedger(r, e, 'tag', () => [120]).length, 2);
+  assert.equal(checkLedger(r, e, 'tag', () => [122]).length, 2);
   // a feature ledger keeps project.yml as an app change
   assert.deepEqual(check(build('feature', { device: '- [-] device: n/a' }), ev({ prFiles: () => ['app-ios/project.yml'] })), ['pipeline: x.md: device waived without owner-ok waive-device']);
 });
@@ -277,8 +278,29 @@ test('release deploy/health/device may be n/a only when the release PRs prove it
   const r = parseLedger('x.md', na);
   const files: Record<number, string[]> = { 120: ['scripts/a.ts'], 121: ['server/a.ts'], 122: ['app-ios/a.swift'] };
   const e = ev({ prFiles: (n) => files[n] ?? [] });
-  assert.deepEqual(checkLedger(r, e, 'tag', [120]), []);
-  assert.deepEqual(checkLedger(r, e, 'tag', [120, 121]), ['pipeline: x.md: deploy waived without owner-ok waive-deploy', 'pipeline: x.md: health waived without owner-ok waive-health']);
-  assert.deepEqual(checkLedger(r, e, 'tag', [122]), ['pipeline: x.md: device waived without owner-ok waive-device']);
+  assert.deepEqual(checkLedger(r, e, 'tag', () => [120]), []);
+  assert.deepEqual(checkLedger(r, e, 'tag', () => [120, 121]), ['pipeline: x.md: deploy waived without owner-ok waive-deploy', 'pipeline: x.md: health waived without owner-ok waive-health']);
+  assert.deepEqual(checkLedger(r, e, 'tag', () => [122]), ['pipeline: x.md: device waived without owner-ok waive-device']);
   assert.equal(checkLedger(r, e, 'tag').length, 3);
+});
+
+test('a device or merge stamp without head= does not count in a reviewed ledger', () => {
+  const bare = (stage: string) => `owner-ok ${stage} ${at} x.md "ok"`;
+  const text = build('feature').split('\n').map((l) => (l.startsWith('owner-ok device') ? bare('device') : l)).join('\n');
+  assert.deepEqual(check(text, ev(), 'device'), ['pipeline: x.md: device needs owner-ok']);
+  // a release ledger has no fixes stage; its merge stamp needs no head
+  assert.deepEqual(check(build('release', {}, []).replace(/ head=\w+/g, ''), ev(), 'merge'), []);
+});
+
+test('checkMerge with fixes waived and device n/a binds the PR head to the merge stamp', () => {
+  const l = build('feature', { fixes: '- [-] fixes: waived', device: '- [-] device: n/a', merge: '- [ ] merge: ', records: '- [ ] records: ' }, [own('waive-fixes'), own('merge')])
+    .split('\n').filter((x) => !x.startsWith('owner-ok device')).join('\n');
+  assert.deepEqual(checkMerge(123, [parseLedger('x.md', l)], ev(noApp())), []);
+  assert.deepEqual(checkMerge(123, [parseLedger('x.md', l)], ev({ ...noApp(), prHead: () => '2'.repeat(40) })), ['pipeline: x.md: PR head is not the reviewed head']);
+});
+
+test('shipped files match exactly, folders by prefix', () => {
+  const na = parseLedger('x.md', build('release', { deploy: '- [-] deploy: n/a', health: '- [-] health: n/a' }));
+  assert.deepEqual(checkLedger(na, ev({ prFiles: () => ['.nvmrc.example', 'package.json.md', 'docs-server/x'] }), 'tag', () => [120]), []);
+  assert.equal(checkLedger(na, ev({ prFiles: () => ['server/x.ts'] }), 'tag', () => [120]).length, 2);
 });
