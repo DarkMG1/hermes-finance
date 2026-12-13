@@ -514,3 +514,89 @@ test('R4: two file names holding a term are reported separately, by their place 
   assert.deepEqual(scanCommit(head, git, terms), [`${S(head)} file name:1: personal data (term #0)`, `${S(head)} file name:2: personal data (term #0)`]);
   assert.deepEqual(scanCommit(head, git, terms, new Set(['file name\tZorblax Bank.md'])), [`${S(head)} file name:2: personal data (term #0)`]);
 });
+
+test('W01: text git diffs as lines stays scanned as lines when its bytes also read as UTF-16 (a stray NUL, a control or Latin-1 byte, even length)', (t) => {
+  const even = (s: string) => Buffer.from(s.length % 2 ? `${s} ` : s, 'latin1');
+  const tail = 'paid Zorblax\nBank today\nwrapped Zorblax Bank one\n';
+  // a one-line hit is listed before a wrap
+  const cases: [Buffer, string, number[]][] = [
+    [even(`\x1b[32mok\x1b[0m\0 log\n${tail}`), '*.log diff\n', [4, 3]],
+    [Buffer.from('row\x1fA\0Zorblax\0Bank'), '*.log diff\n', [1]],
+    // no attribute: the first NUL is past the 8000 bytes git checks
+    [even(`caf\xe9 ${'lorem ipsum '.repeat(900)}\nx\0y\n${tail}`), '\n', [5, 4]],
+  ];
+  for (const [buf, attrs, lines] of cases) {
+    const { git, dir } = repo(t);
+    writeFileSync(join(dir, '.gitattributes'), attrs);
+    writeFileSync(join(dir, 'f.log'), buf);
+    git(['add', '-A']);
+    git(['commit', '-q', '-m', 'log']);
+    const head = git(['rev-parse', 'HEAD']).trim();
+    assert.deepEqual(scanCommit(head, git, terms, undefined, false, true), lines.map((n) => `${S(head)} f.log:${n}: personal data (term #0)`), JSON.stringify(buf.toString('latin1').slice(0, 20)));
+    assert.deepEqual(scanCommit(head, git, terms, undefined, true, false), lines.map((n) => `${S(head)} file#2:${n}: personal data (term #0)`));
+  }
+});
+
+test('W09: a clean merge that joins its parents\' lines into a term is found at the merge; a term a parent already held is not', (t) => {
+  const { git, commit } = repo(t);
+  const t3 = ['Synthetic Wren Moss', 'Zorblax Bank'];
+  commit('r.md', 'Other\nWren\nOther\nx\nx\nx\nx\nold Zorblax Bank\n');
+  git(['checkout', '-q', '-b', 'feat']);
+  const a = commit('r.md', 'Other\nWren\nMoss\nx\nx\nx\nx\nold Zorblax Bank\n');
+  git(['checkout', '-q', 'main']);
+  const b = commit('r.md', 'Synthetic\nWren\nOther\nx\nx\nx\nx\nold Zorblax Bank\n');
+  git(['merge', '-q', '--no-edit', 'feat']);
+  const head = git(['rev-parse', 'HEAD']).trim();
+  assert.equal(git(['show', 'HEAD:r.md']), 'Synthetic\nWren\nMoss\nx\nx\nx\nx\nold Zorblax Bank\n');
+  for (const sha of [a, b]) assert.deepEqual(scanCommit(sha, git, t3), []);
+  assert.deepEqual(scanCommit(head, git, t3), [`${S(head)} r.md:3: personal data (term #0)`]);
+  assert.deepEqual(scanCommit(head, git, t3, undefined, true, false), [`${S(head)} file#1:3: personal data (term #0)`]);
+  assert.deepEqual(scanCommit(head, git, t3, new Set(['r.md\tSynthetic', 'r.md\tWren', 'r.md\tMoss'])), []);
+  // a file only the merge has (no parent holds it) is reported once
+  writeFileSync(join(git(['rev-parse', '--show-toplevel']).trim(), 'n\nn.md'), 'new Zorblax Bank\n');
+  git(['add', '-A']);
+  git(['commit', '-q', '--amend', '--no-edit']);
+  const evil = git(['rev-parse', 'HEAD']).trim();
+  assert.deepEqual(scanCommit(evil, git, t3), [`${S(evil)} n\nn.md:1: personal data (term #1)`, `${S(evil)} r.md:3: personal data (term #0)`]);
+});
+
+test('R7-1: one allowlist key (the decoded line) clears a UTF-16 file that git diffs as text, at pre-commit and pre-push', (t) => {
+  const text = Buffer.from('ok\nJosé Zorblax Bank\n', 'utf16le');
+  const be = Buffer.from(text).swap16();
+  const files = { 'le.u': text, 'be.u': be, 'lebom.u': Buffer.concat([Buffer.from([0xff, 0xfe]), text]), 'bebom.u': Buffer.concat([Buffer.from([0xfe, 0xff]), be]) };
+  const { git, dir, root } = repo(t);
+  writeFileSync(join(dir, '.gitattributes'), '*.u diff\n');
+  for (const [name, buf] of Object.entries(files)) writeFileSync(join(dir, name), buf);
+  git(['add', '-A']);
+  const allow = Object.keys(files).map((name) => `${name}\tJosé Zorblax Bank`);
+  writeFileSync(join(root, 'deny.txt'), 'Zorblax Bank\n');
+  writeFileSync(join(root, 'allow.txt'), allow.join('\n') + '\n');
+  const preCommit = (allowFile: string) => spawnSync(process.execPath, [join(import.meta.dirname, '../check-personal-data.ts')], {
+    cwd: dir, encoding: 'utf8', env: { ...process.env, HERMES_DENYLIST: join(root, 'deny.txt'), HERMES_ALLOWLIST: join(root, allowFile) },
+  }).stdout;
+  assert.equal(preCommit('none.txt').split('\n').filter(Boolean).length, 4);
+  assert.equal(preCommit('allow.txt'), 'personal-data check: clean\n');
+  git(['commit', '-q', '-m', 'utf16']);
+  const head = git(['rev-parse', 'HEAD']).trim();
+  assert.equal(scanCommit(head, git, terms).length, 4);
+  assert.deepEqual(scanCommit(head, git, terms, new Set(allow)), []);
+});
+
+test('R7-2: a merge where both sides change the same 200 files is scanned about as fast as one side\'s commit', (t) => {
+  const { git, dir } = repo(t);
+  const write = (first: string, last: string) => {
+    for (let i = 0; i < 200; i++) writeFileSync(join(dir, `f${i}.txt`), [first, ...Array.from({ length: 298 }, (_, j) => `row ${i} ${j}`), last].join('\n') + '\n');
+    git(['add', '-A']);
+    git(['commit', '-q', '-m', 'rows']);
+    return git(['rev-parse', 'HEAD']).trim();
+  };
+  write('a', 'z');
+  git(['checkout', '-q', '-b', 'feat']);
+  const side = write('a', 'feat');
+  git(['checkout', '-q', 'main']);
+  write('main', 'z');
+  git(['merge', '-q', '--no-edit', 'feat']);
+  const time = (sha: string) => { const t0 = performance.now(); assert.deepEqual(scanCommit(sha, git, terms), []); return performance.now() - t0; };
+  const [one, merge] = [time(side), time(git(['rev-parse', 'HEAD']).trim())];
+  assert.ok(merge < 10 * one, `merge ${merge | 0} ms, one side ${one | 0} ms`);
+});

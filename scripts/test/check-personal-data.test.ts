@@ -202,8 +202,10 @@ test('BOM-less UTF-16 with a few off-parity NULs (U+3000, an emoji) still decode
     assert.equal(decodeText(Buffer.from(s, 'utf16le').swap16()), s);
   }
   assert.equal(decodeText(Buffer.from([0x41, 0, 0x42])), '');
-  assert.equal(decodeText(Buffer.from('ok\0\nZorblax Bank\n')), '');
-  assert.equal(decodeText(Buffer.from('ok\0\nZorblax Bank\n\n')), '');
+  // 8-bit text with a stray NUL can read as UTF-16 too, so as lines it is scanned both ways
+  for (const s of ['ok\0\nZorblax Bank\n', 'ok\0\nZorblax Bank\n\n', 'row\x1fA\0Zorblax\0Bank']) {
+    assert.equal(findPersonalData(fileText(Buffer.from(s), true).map((e) => ({ path: 'a.txt', ...e })), terms).length, 1, JSON.stringify(s));
+  }
 });
 
 const hits = (buf: Buffer, t = terms) => findPersonalData(fileText(buf).map((e) => ({ path: 'a.txt', ...e })), t).length;
@@ -215,6 +217,12 @@ test('V02: BOM-less UTF-16 that is mostly Cyrillic or CJK, or short with an emoj
   }
   assert.equal(decodeText(Buffer.from('Moss Bank \u{1F600}', 'utf16le')), 'Moss Bank \u{1F600}');
   assert.equal(decodeText(Buffer.from('Moss Bank \u{1F600}', 'utf16le').swap16()), 'Moss Bank \u{1F600}');
+  // W02: CJK code units read as printable ASCII bytes
+  const cjk = Buffer.from('你好你好你好你好 Zorblax\nBank', 'utf16le');
+  for (const b of [cjk, Buffer.from(cjk).swap16()]) {
+    assert.equal(decodeText(b), '你好你好你好你好 Zorblax\nBank');
+    assert.equal(hits(b), 1);
+  }
 });
 
 test('V03: a binary that decodes as UTF-16 still has its ASCII and UTF-16 runs scanned; real UTF-16 text is reported once', () => {
@@ -244,20 +252,21 @@ test('W2: real UTF-16 text reports a term once; a UTF-16 run one character longe
   assert.equal(findPersonalData([...f('a.dat', 'Zorblax Bank'), ...f('a.dat', 'Zorblax Bank')], terms).length, 1);
 });
 
-const timed = (run: () => number) => { const t0 = Date.now(); return [run(), Date.now() - t0] as const; };
+const timed = <T>(run: () => T) => { const t0 = performance.now(); return [run(), performance.now() - t0] as const; };
 
-test('R1: 230k lines that each hold the term are scanned in under 5 s', () => {
-  const content = Array.from({ length: 230_000 }, (_, i) => `row ${i} Zorblax Bank`).join('\n');
-  const [n, ms] = timed(() => findPersonalData(f('a.txt', content), terms).length);
-  assert.equal(n, 230_000);
-  assert.ok(ms < 5000, `${ms} ms`);
+// a size against a tenth of it: linear growth is about 10x, quadratic about 100x (a fixed limit fails under a loaded machine)
+const rows = (n: number) => Array.from({ length: n }, (_, i) => `row ${i} Zorblax Bank`).join('\n');
+const linear = (run: (n: number) => number, n: number) => {
+  const [small, big] = [n / 10, n].map((size) => timed(() => assert.equal(run(size), size))[1]);
+  assert.ok(big! < 30 * small!, `${n}: ${big} ms, ${n / 10}: ${small} ms`);
+};
+
+test('R1: 230k lines that each hold the term are scanned in linear time', () => {
+  linear((n) => findPersonalData(f('a.txt', rows(n)), terms).length, 230_000);
 });
 
-test('R2: 65k distinct BOM-less UTF-16 lines that each hold the term are scanned in under 5 s, each reported once', () => {
-  const buf = Buffer.from(Array.from({ length: 65_000 }, (_, i) => `row ${i} Zorblax Bank`).join('\n'), 'utf16le');
-  const [n, ms] = timed(() => hits(buf));
-  assert.equal(n, 65_000);
-  assert.ok(ms < 5000, `${ms} ms`);
+test('R2: 65k distinct BOM-less UTF-16 lines that each hold the term are scanned in linear time, each reported once', () => {
+  linear((n) => hits(Buffer.from(rows(n), 'utf16le')), 65_000);
 });
 
 test('R3: an allowlisted BOM-less UTF-16 line also clears its own runs', () => {
@@ -270,4 +279,44 @@ test('a one-letter top-level domain is no address (binary noise); two letters st
   for (const t of [`&d${AT}Y.h`, `a${AT}b.c`, `quill${AT}example.com`]) assert.deepEqual(findPersonalData(f('a.ts', t), []), [], t);
   for (const t of ['node@24.18.0', 'actions/checkout@v7.0.1']) assert.deepEqual(findPersonalData(f('a.ts', t), []), [], t);
   for (const t of [`someone${AT}corp.io`, `bob${AT}corp.com.I think`, `a.b${AT}mail.example.co.uk`, `x${AT}y.museum`]) assert.equal(findPersonalData(f('a.ts', t), []).length, 1, t);
+  // W03: a version pin with a word part; W04: the ending is 2+ letters
+  for (const t of ['eslint@9.rc.1', 'o/a@v1.fix.2', 'npm:rolldown-vite@7.next.0', 'pkg@1.2.3-alpha.beta.1', `x${AT}b.c1`, `x${AT}b.c-`]) assert.deepEqual(findPersonalData(f('a.ts', t), []), [], t);
+  for (const t of [`see bob${AT}corp.io.It`, `u${AT}xn--p1ai.xn--p1ai`]) assert.equal(findPersonalData(f('a.ts', t), []).length, 1, t);
+  // W17 (owner): an address glued to .digits is a known miss, so version pins stay clean
+  assert.deepEqual(findPersonalData(f('a.ts', `bob${AT}corp.com.2026`), []), []);
+});
+
+const scanBuf = (buf: Buffer, t: string[] = [], allow?: Set<string>) => findPersonalData(fileText(buf).map((e) => ({ path: 'f', ...e })), t, allow);
+
+test('W05: a UTF-16 line read one byte off is not a second string', () => {
+  for (const s of [`noreply${AT}github.com\n`, `a${AT}example.com`, `x\nnoreply${AT}github.com\n`]) {
+    assert.deepEqual(scanBuf(Buffer.from(s, 'utf16le')), [], s);
+    assert.deepEqual(scanBuf(Buffer.from(s, 'utf16le').swap16()), [], s);
+  }
+});
+
+test('W06: an allowlisted UTF-16 line does not clear an 8-bit run that differs from it by one character', () => {
+  const buf = Buffer.concat([Buffer.from(`a${AT}corp.co\n`, 'utf16le'), Buffer.from(`\x01a${AT}corp.ca\x01\x01`, 'latin1')]);
+  assert.equal(decodeText(buf).split('\n')[0], `a${AT}corp.co`);
+  assert.deepEqual(scanBuf(buf, [], new Set([`f\ta${AT}corp.co`])).map((x) => x.kind), ['email']);
+});
+
+test('W07: a binary that starts with a UTF-16 BOM still has its runs scanned; real BOM text is reported once', () => {
+  for (const bom of [[0xff, 0xfe], [0xfe, 0xff]]) {
+    assert.equal(hits(Buffer.concat([Buffer.from([...bom, 1, 2, 0, 0, 3]), Buffer.from('\0\x01paid Zorblax Bank today\0\x02\0\0')])), 1);
+  }
+  const le = Buffer.from('paid Zorblax Bank today\nok', 'utf16le');
+  assert.equal(hits(Buffer.concat([Buffer.from([0xff, 0xfe]), le])), 1);
+  assert.equal(hits(Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(le).swap16()])), 1);
+});
+
+test('W08: a wrapped term keeps a marker that is part of its word and drops the comment marker on the line before', () => {
+  assert.deepEqual(findPersonalData(f('a.md', '# Paid\n# CHECK\n#1234'), ['Paid CHECK #1234']), [{ path: 'a.md', line: 3, kind: 'term', termIndex: 0 }]);
+});
+
+test('W18 (owner): a binary\'s runs are printable UTF-8, so a name with an accent is found; runs are still never joined', () => {
+  assert.equal(scanBuf(Buffer.from('row\0paid José Example today\0end'), ['José Example']).length, 1);
+  assert.equal(scanBuf(Buffer.from('\x01\0José Example\x9f\0'), ['José Example']).length, 1);
+  assert.deepEqual(scanBuf(Buffer.from('xx\0 paid Zorblax\nBank today'), terms), []);
+  assert.deepEqual(scanBuf(Buffer.from('xx\0 paid Zorblax\0Bank today'), terms), []);
 });

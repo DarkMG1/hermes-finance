@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { fileText, findMessagePersonalData, findPersonalData, formatFinding, loadLists, nulForms, spaced, type ScanFile } from './check-personal-data.ts';
+import { fileText, findMessagePersonalData, findPersonalData, formatFinding, loadLists, nulForms, spaced, type Finding, type ScanFile } from './check-personal-data.ts';
 import { ghEvidence, runCli } from './pipeline-check.ts';
 
 export type PushRef = { localRef: string; localSha: string; remoteRef: string; remoteSha: string };
@@ -52,6 +52,7 @@ export function commitFiles(sha: string, git: Git, ctx = 3): ScanFile[] {
   const sections = git([...args, `--unified=${ctx}`]).split(/^diff --git .*$/m).slice(1).filter((d) => !/^deleted file mode /m.test(d));
   if (sections.length !== names.length) throw new Error(`personal-data check: cannot map the diff of ${sha} to file names`);
   return names.flatMap((path, i) => {
+    const decoded: ScanFile[] = [];
     // git shows UTF-16 and binaries as binary (or, with a diff attribute, as NUL-split text); the whole blob is scanned
     const sec = sections[i]!;
     if (/^Binary files /m.test(sec) || sec.includes('\0')) {
@@ -62,9 +63,10 @@ export function commitFiles(sha: string, git: Git, ctx = 3): ScanFile[] {
       } catch {
         throw new Error(`personal-data check: cannot read file#${i + 1} of ${sha}`);
       }
-      // NUL-split text that is not UTF-16 is scanned as its diff lines (the NUL can also sit in a removed line only)
+      // NUL-split text is scanned as its diff lines (the NUL can also sit in a removed line only), and as UTF-16 if it decodes
       const text = fileText(buf);
-      if (!sec.includes('\0') || (buf.includes(0) && text[0]!.wrap !== false)) return text.map((t) => ({ path, ...t }));
+      if (!sec.includes('\0')) return text.map((t) => ({ path, ...t }));
+      if (buf.includes(0)) decoded.push(...text.filter((t) => t.wrap !== false).map((t) => ({ path, ...t })));
     }
     const lines: string[] = [];
     const added = new Set<number>();
@@ -79,8 +81,40 @@ export function commitFiles(sha: string, git: Git, ctx = 3): ScanFile[] {
       } else if (at && l[0] === '-') joins.add(at);
     }
     const content = Array.from(lines, (l) => l ?? '').join('\n');
-    return (content.includes('\0') ? nulForms(content) : [content]).map((c) => ({ path, content: c, added, joins }));
+    return [...decoded, ...(content.includes('\0') ? nulForms(content) : [content]).map((c) => ({ path, content: c, added, joins, ...(decoded[0] && { alias: decoded[0].content }) }))];
   });
+}
+
+// A clean merge can join its parents' lines into a term that neither held, and git's re-merge then shows no diff. Each file
+// that differs from both parents is scanned whole; a term is new when the merge holds it more often than either parent
+// (a parent that lacks the file holds none).
+export function mergeFindings(sha: string, git: Git, find: (fs: ScanFile[]) => Finding[]): Finding[] {
+  const [, ...parents] = git(['rev-list', '--parents', '-n1', sha]).trim().split(' ');
+  if (parents.length !== 2) return [];
+  const [a, b] = parents.map((p) => new Set(git(['diff', '--name-only', '--no-renames', '--diff-filter=d', '-z', p, sha]).split('\0').filter(Boolean)));
+  const gitDir = git(['rev-parse', '--absolute-git-dir']).trim();
+  // one git process for all of a revision's files; nothing for a path that is no blob there
+  const read = (rev: string, paths: string[]): Finding[][] => {
+    if (!paths.length) return [];
+    const out = execFileSync('git', ['--git-dir', gitDir, 'cat-file', '--batch', '-z'], { input: paths.map((p) => `${rev}:${p}\0`).join(''), maxBuffer: 1024 ** 3, stdio: ['pipe', 'pipe', 'ignore'] });
+    let at = 0;
+    return paths.map((path) => {
+      const missing = Buffer.from(`${rev}:${path} missing\n`);
+      if (out.subarray(at, at + missing.length).equals(missing)) { at += missing.length; return []; }
+      const eol = out.indexOf(10, at);
+      const [, type, size] = out.toString('utf8', at, eol).split(' ');
+      if (eol < 0 || !(Number(size) >= 0)) throw new Error(`personal-data check: cannot read the merged files of ${sha}`);
+      const buf = out.subarray(eol + 1, (at = eol + 2 + Number(size)) - 1);
+      return type === 'blob' ? find(fileText(buf).map((t) => ({ path, ...t }))) : [];
+    });
+  };
+  const paths = [...a!].filter((p) => b!.has(p));
+  const mine = read(sha, paths);
+  // the parents are read only for files with a finding
+  const hit = paths.filter((_, i) => mine[i]!.length);
+  const theirs = parents.map((p) => read(p, hit));
+  const n = (fs: Finding[], f: Finding) => fs.filter((g) => g.kind === f.kind && g.termIndex === f.termIndex).length;
+  return hit.flatMap((path, i) => { const fs = mine[paths.indexOf(path)]!; return fs.filter((f) => theirs.every((t) => n(fs, f) > n(t[i]!, f))); });
 }
 
 // anon: file paths print as file#<n> (CI logs are public, and a file name can hold a term); runs: scan binaries' printable runs (CI skips them, but not the path rules)
@@ -88,9 +122,13 @@ export function scanCommit(sha: string, git: Git, terms: string[], allow?: Set<s
   const files = commitFiles(sha, git, Math.max(3, ...terms.map((t) => spaced(t).split(' ').length - 1)));
   // a file with NULs comes twice, so paths and findings are deduped
   const paths = [...new Set(files.map((f) => f.path))];
-  const label = (p: string) => { const i = paths.indexOf(p); return anon && i >= 0 ? `file#${i + 1}` : p; };
+  const find = (fs: ScanFile[]) => findPersonalData(runs ? fs : fs.map((f) => (f.wrap === false ? { ...f, content: '' } : f)), terms, allow);
+  const merged = mergeFindings(sha, git, find);
+  // merged files are numbered after the diff's, so the list of names below is unchanged
+  const labels = [...new Set([...paths, ...merged.map((f) => f.path)])];
+  const label = (p: string) => { const i = labels.indexOf(p); return anon && i >= 0 ? `file#${i + 1}` : p; };
   return [...new Set([
-    ...findPersonalData(runs ? files : files.map((f) => (f.wrap === false ? { ...f, content: '' } : f)), terms, allow).map((f) => formatFinding({ ...f, path: label(f.path) })),
+    ...[...find(files), ...merged].map((f) => formatFinding({ ...f, path: label(f.path) })),
     // each name alone (a wrap inside one name is found, two names are never joined), numbered as lines of the list of names
     ...paths.flatMap((p, i) => findPersonalData([{ path: 'file name', content: p }], terms, allow)
       .map((f) => formatFinding({ ...f, line: f.line + paths.slice(0, i).reduce((n, q) => n + q.split('\n').length, 0) }))),
