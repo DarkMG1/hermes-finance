@@ -167,8 +167,12 @@ test('tag message: a fake signature marker hides nothing; a real trailing block 
   };
   const fake = tag('t1', 'notes\n-----BEGIN SSH SIGNATURE-----\nZorblax Bank');
   assert.deepEqual(scanPush('origin', [fake], git, terms, new Set(), noRelease), ['tag message:3: personal data (term #0)']);
-  const block = tag('t2', 'notes\n-----BEGIN SSH SIGNATURE-----\nab+/Cafe\n-----END SSH SIGNATURE-----');
+  const block = tag('t2', 'notes\n-----BEGIN SSH SIGNATURE-----\nU1NIU0lH+/Cafe\n-----END SSH SIGNATURE-----');
   assert.deepEqual(scanPush('origin', [block], git, [...terms, 'Cafe'], new Set(), noRelease), []);
+  const only = tag('t3', '-----BEGIN SSH SIGNATURE-----\nU1NIU0lH+/Cafe\n-----END SSH SIGNATURE-----');
+  assert.deepEqual(scanPush('origin', [only], git, [...terms, 'Cafe'], new Set(), noRelease), []);
+  const wrong = tag('t4', 'notes\n-----BEGIN SSH SIGNATURE-----\nab+/Cafe\n-----END SSH SIGNATURE-----');
+  assert.deepEqual(scanPush('origin', [wrong], git, [...terms, 'Cafe'], new Set(), noRelease), ['tag message:3: personal data (term #2)']);
 });
 
 test('author, committer and tagger identities are scanned', (t) => {
@@ -181,7 +185,7 @@ test('author, committer and tagger identities are scanned', (t) => {
   ]);
   git(['-c', `user.email=tagger${AT}corp.io`, 'tag', '-a', 'v0.0.1', '-m', 'ok', 'HEAD~1']);
   const ref: PushRef = { localRef: 'refs/tags/v0.0.1', localSha: git(['rev-parse', 'v0.0.1']).trim(), remoteRef: 'refs/tags/v0.0.1', remoteSha: ZERO };
-  assert.deepEqual(scanPush('origin', [ref], git, terms, new Set(), noRelease), ['tagger:1: email address']);
+  assert.deepEqual(scanPush('origin', [ref], git, terms, new Set(), noRelease), ['tag header:2: email address']);
 });
 
 test('pre-push main exits 1 with a personal-data message when git fails', (t) => {
@@ -194,4 +198,26 @@ test('pre-push main exits 1 with a personal-data message when git fails', (t) =>
   });
   assert.equal(res.status, 1);
   assert.match(res.stdout, /^personal-data check: push refused/);
+});
+
+test('the tag object\'s own name and nested tags are scanned', (t) => {
+  const { git, commit } = repo(t);
+  commit('a.txt', 'clean\n');
+  git(['tag', '-a', 'quentin-example', '-m', 'ok']);
+  const renamed: PushRef = { localRef: 'refs/tags/quentin-example', localSha: git(['rev-parse', 'quentin-example']).trim(), remoteRef: 'refs/tags/v1.0.0', remoteSha: ZERO };
+  assert.deepEqual(scanPush('origin', [renamed], git, terms, new Set(), noRelease), ['tag header:1: personal data (term #1)']);
+  git(['tag', '-a', 'zorblaxBank', '-m', 'Quentin Example inside']);
+  git(['tag', '-a', 'outer', '-m', 'ok', 'zorblaxBank']);
+  const outer: PushRef = { localRef: 'refs/tags/outer', localSha: git(['rev-parse', 'outer']).trim(), remoteRef: 'refs/tags/outer', remoteSha: ZERO };
+  assert.deepEqual(scanPush('origin', [outer], git, terms, new Set(), noRelease), [
+    'tag header:1: personal data (term #0)', 'tag message:1: personal data (term #1)',
+  ]);
+});
+
+test('camelCase names match multi-word terms', (t) => {
+  const { commit, git } = repo(t);
+  const head = commit('QuentinExample.ts', 'clean\n');
+  assert.deepEqual(scanPush('origin', [branchRef('fixZorblaxBank', head)], git, terms, new Set(), noRelease), [
+    `${S(head)} file name:1: personal data (term #1)`, 'ref name:1: personal data (term #0)',
+  ]);
 });

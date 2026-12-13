@@ -50,8 +50,9 @@ export function commitFiles(sha: string, git: Git): { path: string; content: str
   });
 }
 
-// Multi-word terms are written with spaces; names use - _ . / instead. Each line holds the name and its spaced form.
-const names = (list: string[]) => list.map((n) => `${n} ${n.replace(/[-_./]+/g, ' ')}`).join('\n');
+// Multi-word terms are written with spaces; names use - _ . / or camelCase instead. Each line holds the name and its spaced form.
+const names = (list: string[]) =>
+  list.map((n) => `${n} ${n.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[-_./]+/g, ' ')}`).join('\n');
 
 export function scanPush(remote: string, refs: PushRef[], git: Git, terms: string[], allow: Set<string>, checkRelease: (v: string) => string[]): string[] {
   const out: string[] = [];
@@ -70,12 +71,14 @@ export function scanPush(remote: string, refs: PushRef[], git: Git, terms: strin
     const name = r.remoteRef.replace(/^refs\/(heads|tags)\//, '');
     out.push(...scan('ref name', names([name])));
     if (!r.remoteRef.startsWith('refs/tags/')) continue;
-    if (git(['cat-file', '-t', r.localSha]).trim() === 'tag') {
-      const tag = git(['cat-file', 'tag', r.localSha]);
+    // The tag object's own name can differ from the pushed ref name, and a tag can point at another tag.
+    for (let obj = r.localSha; git(['cat-file', '-t', obj]).trim() === 'tag';) {
+      const tag = git(['cat-file', 'tag', obj]);
       const at = tag.indexOf('\n\n');
-      const header = at < 0 ? tag : tag.slice(0, at);
-      out.push(...scan('tagger', header.split('\n').filter((l) => l.startsWith('tagger ')).join('\n')));
+      const header = (at < 0 ? tag : tag.slice(0, at)).split('\n');
+      out.push(...scan('tag header', names(header.filter((l) => /^(tag|tagger) /.test(l)))));
       out.push(...scan('tag message', stripSignature(at < 0 ? '' : tag.slice(at + 2))));
+      obj = header.find((l) => l.startsWith('object '))!.slice(7);
     }
     const v = name.match(/^v(\d+\.\d+\.\d+)$/);
     if (v) out.push(...checkRelease(v[1]!));
@@ -84,9 +87,11 @@ export function scanPush(remote: string, refs: PushRef[], git: Git, terms: strin
 }
 
 // A signed tag ends with a base64 signature block, which can spell short terms by chance; only that trailing block is dropped.
+// An SSH signature's body must start with base64 "SSHSIG".
 function stripSignature(message: string): string {
-  const m = message.match(/\n-----BEGIN ([A-Z ]+ )?SIGNATURE-----\n[A-Za-z0-9+/=\n]*-----END \1?SIGNATURE-----\n?$/);
-  return m ? message.slice(0, m.index! + 1) : message;
+  const m = message.match(/(?:^|\n)-----BEGIN ([A-Z ]+ )?SIGNATURE-----\n([A-Za-z0-9+/=\n]*)-----END \1?SIGNATURE-----\n?$/);
+  if (!m || (m[1] === 'SSH ' && !m[2]!.startsWith('U1NIU0lH'))) return message;
+  return message.slice(0, m.index! + (m[0].startsWith('\n') ? 1 : 0));
 }
 
 function main(): void {
