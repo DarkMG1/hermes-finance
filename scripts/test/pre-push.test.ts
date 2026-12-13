@@ -4,7 +4,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { outgoingCommits, parsePushLines, scanCommit, scanPush, type PushRef } from '../pre-push.ts';
+import { commitFiles, outgoingCommits, parsePushLines, scanCommit, scanPush, type PushRef } from '../pre-push.ts';
 
 const terms = ['Zorblax Bank', 'Quentin Example'];
 const ZERO = '0'.repeat(40);
@@ -112,7 +112,7 @@ test('release-like tags: only annotated vX.Y.Z on the remote main pass to the re
   commit('b.txt', 'clean\n');
   git(['tag', '-a', 'v3.1.0', '-m', 'x']);
   const off = scanPush('origin', [tagRef(git, 'v3.1.0')], git, terms, new Set(), ran);
-  assert.equal(off.at(-1), 'refs/tags/v3.1.0: push refused, its commit is not on origin/main (fetch, or push to the named remote)');
+  assert.equal(off.at(-1), 'refs/tags/v3.1.0: push refused, its commit is not on origin/main (fetch first)');
 });
 
 test('a tag on a blob or tree is refused', (t) => {
@@ -122,12 +122,39 @@ test('a tag on a blob or tree is refused', (t) => {
   assert.deepEqual(scanPush('origin', [tagRef(git, 'blobtag')], git, terms, new Set(), noRelease), ['refs/tags/blobtag: push refused, it does not point at a commit']);
 });
 
-test('a push by URL treats every remote ref as public', (t) => {
+test('a push by URL counts only the matching named remote as public; an unknown URL is refused', (t) => {
   const { git, commit, root } = repo(t);
   commit('pub.txt', 'Zorblax Bank\n');
   git(['push', '-q', 'origin', 'main']);
   const head = commit('b.txt', 'clean\n');
-  assert.deepEqual(outgoingCommits(branchRef('feat', head), join(root, 'remote.git'), git), [head]);
+  assert.deepEqual(scanPush(join(root, 'remote.git'), [branchRef('feat', head)], git, terms, new Set(), noRelease), []);
+  assert.throws(() => scanPush(join(root, 'elsewhere.git'), [branchRef('feat', head)], git, terms, new Set(), noRelease), /push to a named remote/);
+});
+
+test('a push to main is refused: main changes only through a merged PR', (t) => {
+  const { git, commit } = repo(t);
+  const head = commit('a.txt', 'clean\n');
+  assert.deepEqual(scanPush('origin', [branchRef('main', head)], git, terms, new Set(), noRelease), ['refs/heads/main: push refused, main changes only through a merged PR']);
+});
+
+test('a UTF-16 file shown as text by a diff attribute is still decoded', (t) => {
+  const { git, dir } = repo(t);
+  writeFileSync(join(dir, '.gitattributes'), '*.txt diff\n');
+  writeFileSync(join(dir, 'u.txt'), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('ok\nZorblax Bank\n', 'utf16le')]));
+  git(['add', '-A']);
+  git(['commit', '-q', '-m', 'u']);
+  const head = git(['rev-parse', 'HEAD']).trim();
+  assert.deepEqual(scanPush('origin', [branchRef('feat', head)], git, terms, new Set(), noRelease), [`${S(head)} u.txt:2: personal data (term #0)`]);
+});
+
+test('an unreadable blob is reported as file#n, never by its path', () => {
+  const sha = 'c'.repeat(40);
+  const git = (a: string[]) => {
+    if (a[0] === 'rev-list') return `${sha} ${'d'.repeat(40)}`;
+    if (a[0] === 'rev-parse') return '/nonexistent-git-dir';
+    return a.includes('--name-only') ? 'zorblax-secret.txt\0' : 'diff --git a/x b/x\nBinary files /dev/null and b/x differ\n';
+  };
+  assert.throws(() => commitFiles(sha, git), (e: Error) => e.message === `personal-data check: cannot read file#1 of ${sha}`);
 });
 
 test('a typechange (file to symlink) is scanned, not refused', (t) => {
@@ -177,7 +204,7 @@ test('root commit is scanned whole', (t) => {
   const { git, commit } = repo(t);
   const head = commit('r.txt', 'x\nQuentin Example\n');
   assert.equal(git(['rev-list', '--count', 'HEAD']).trim(), '1');
-  assert.deepEqual(scanPush('origin', [branchRef('main', head)], git, terms, new Set(), noRelease), [`${S(head)} r.txt:2: personal data (term #1)`]);
+  assert.deepEqual(scanPush('origin', [branchRef('feat', head)], git, terms, new Set(), noRelease), [`${S(head)} r.txt:2: personal data (term #1)`]);
 });
 
 test('octopus merge is refused', (t) => {
@@ -192,7 +219,7 @@ test('octopus merge is refused', (t) => {
   git(['merge', '-q', '--no-edit', 'o1', 'o2']);
   assert.equal(git(['rev-list', '--parents', '-n1', 'HEAD']).trim().split(' ').length, 4);
   const head = git(['rev-parse', 'HEAD']).trim();
-  assert.throws(() => scanPush('origin', [branchRef('main', head)], git, terms, new Set(), noRelease),
+  assert.throws(() => scanPush('origin', [branchRef('feat', head)], git, terms, new Set(), noRelease),
     { message: `personal-data check: ${head} is an octopus merge, which cannot be scanned; merge one branch at a time` });
 });
 

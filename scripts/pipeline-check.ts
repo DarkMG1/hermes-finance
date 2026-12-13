@@ -28,8 +28,9 @@ export function ghEvidence(run: (args: string[]) => string = sh('gh')): Evidence
     },
     prMerged: (pr) => json(pr, 'view', 'state').state === 'MERGED',
     prChecksGreen(pr) {
-      const checks = json(pr, 'checks', 'name,bucket') as { name: string; bucket: string }[];
-      return checks.some((c) => c.name === 'personal-data' && c.bucket === 'pass') && checks.every((c) => c.bucket === 'pass' || c.bucket === 'skipping');
+      // the PR's own personal-data run (the push trigger adds another on the same head)
+      const checks = json(pr, 'checks', 'name,bucket,event') as { name: string; bucket: string; event: string }[];
+      return checks.some((c) => c.name === 'personal-data' && c.event === 'pull_request' && c.bucket === 'pass') && checks.every((c) => c.bucket === 'pass' || c.bucket === 'skipping');
     },
     // gh pr view --json files stops at 100 files; a renamed file counts at its old path too
     prFiles: (pr) =>
@@ -40,7 +41,12 @@ export function ghEvidence(run: (args: string[]) => string = sh('gh')): Evidence
 
 function finished(file: string, text: string): boolean {
   try {
-    if (file.endsWith('.jsonl')) return text.split('\n').some((l) => l.trim() && JSON.parse(l).type === 'turn.completed');
+    if (file.endsWith('.jsonl')) {
+      // every line parses, the run ended on a completed turn, and it said something
+      const events = text.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
+      return events.at(-1)?.type === 'turn.completed' &&
+        events.some((e) => e.type === 'item.completed' && e.item?.type === 'agent_message' && typeof e.item.text === 'string' && e.item.text.trim() !== '');
+    }
     const j = JSON.parse(text);
     const out = j.result ?? j.response;
     return !j.is_error && typeof out === 'string' && out.trim() !== '';
@@ -90,18 +96,23 @@ export function runCli(argv: string[], deps: Deps): string[] {
   return [...runChecks(argv, { ...deps, ev: failClosed(deps.ev, errors) }), ...errors];
 }
 
+// The PRs merged since the previous release: the highest vX.Y.Z tag (other than this one) reachable from `to`.
+export function releasePrs(version: string, to: string, git: (args: string[]) => string = sh('git')): number[] {
+  const num = (t: string) => t.slice(1).split('.').map(Number);
+  const tags = git(['tag', '--merged', to, '--list', 'v*']).split('\n').map((t) => t.trim()).filter((t) => /^v\d+\.\d+\.\d+$/.test(t) && t !== `v${version}`);
+  const prev = tags.sort((a, b) => { const [x, y] = [num(a), num(b)]; return x[0]! - y[0]! || x[1]! - y[1]! || x[2]! - y[2]!; }).at(-1);
+  if (!prev) throw new Error(`pipeline: no release tag before v${version} reachable from ${to}`);
+  return prsBetween(prev, git, to);
+}
+
 function runChecks(argv: string[], deps: Deps): string[] {
   const [mode, arg, flag, through] = argv;
   if (mode === 'ledger' && arg) {
     const l = parseLedger(arg, readFileSync(arg, 'utf8'));
-    return checkLedger(l, deps.ev, flag === '--through' ? through : undefined);
+    const prs = l.kind === 'release' ? releasePrs(l.release!, 'HEAD', deps.git) : undefined;
+    return checkLedger(l, deps.ev, flag === '--through' ? through : undefined, prs);
   }
-  if (mode === 'release' && arg) {
-    const git = deps.git ?? sh('git');
-    const to = flag ?? 'HEAD';
-    const prev = git(['describe', '--tags', '--abbrev=0', '--match', 'v*', '--exclude', `v${arg}`, to]).trim();
-    return checkRelease(arg, loadLedgers(deps.dir), deps.ev, prsBetween(prev, git, to));
-  }
+  if (mode === 'release' && arg) return checkRelease(arg, loadLedgers(deps.dir), deps.ev, releasePrs(arg, flag ?? 'HEAD', deps.git));
   if (mode === 'deploy' && arg) return checkDeploy(prsBetween(arg, deps.git), loadLedgers(deps.dir), deps.ev);
   if (mode === 'merge' && /^\d+$/.test(arg ?? '')) return checkMerge(Number(arg), loadLedgers(deps.dir), deps.ev);
   throw new Error('pipeline: usage: pipeline-check.ts ledger <path> [--through <stage>] | release <x.y.z> [<commit>] | deploy <fromSha> | merge <pr>');

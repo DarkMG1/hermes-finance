@@ -14,6 +14,9 @@ if [ -n "$(git status --porcelain)" ]; then
   exit 1
 fi
 SHA="$(git rev-parse HEAD)"
+# only what is on GitHub's main ships: a local commit with a PR-like subject cannot pass the gate
+git fetch -q origin main
+git merge-base --is-ancestor HEAD refs/remotes/origin/main || { echo "deploy: HEAD is not on origin/main" >&2; exit 1; }
 echo "deploy: $SHA -> $HOST"
 
 # shellcheck disable=SC2016 # $HOME must expand on the host, not here

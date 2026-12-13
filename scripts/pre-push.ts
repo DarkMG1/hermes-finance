@@ -24,9 +24,15 @@ export function outgoingCommits(r: PushRef, remote: string, git: Git): string[] 
     }
   }
   const not = isZero(r.remoteSha) ? [] : [r.remoteSha];
-  // a push by URL has no remote-tracking refs of its own, so every remote's refs count as public
-  const named = git(['remote']).split('\n').includes(remote);
-  return git(['rev-list', r.localSha, '--not', ...not, named ? `--remotes=${remote}` : '--remotes']).split('\n').filter(Boolean);
+  return git(['rev-list', r.localSha, '--not', ...not, `--remotes=${remote}`]).split('\n').filter(Boolean);
+}
+
+// git passes a URL as the remote for a push by URL; only a named remote's own refs count as public
+export function remoteName(remote: string, git: Git): string {
+  const names = git(['remote']).split('\n').filter(Boolean);
+  const name = names.includes(remote) ? remote : names.find((n) => git(['remote', 'get-url', '--push', n]).trim() === remote);
+  if (!name) throw new Error('personal-data check: push refused, push to a named remote');
+  return name;
 }
 
 // Added lines only, at their new-file line numbers. A merge shows only what differs from git's own
@@ -42,10 +48,14 @@ export function commitFiles(sha: string, git: Git): { path: string; content: str
   const sections = git([...args, '--unified=0']).split(/^diff --git .*$/m).slice(1).filter((d) => !/^deleted file mode /m.test(d));
   if (sections.length !== names.length) throw new Error(`personal-data check: cannot map the diff of ${sha} to file names`);
   return names.map((path, i) => {
-    // git shows UTF-16 as binary; its whole blob is decoded and scanned
-    if (/^Binary files /m.test(sections[i]!)) {
+    // git shows UTF-16 as binary (or, with a diff attribute, as NUL-split text); its whole blob is decoded and scanned
+    if (/^Binary files /m.test(sections[i]!) || sections[i]!.includes('\0')) {
       const gitDir = git(['rev-parse', '--absolute-git-dir']).trim();
-      return { path, content: decodeText(execFileSync('git', ['--git-dir', gitDir, 'cat-file', 'blob', `${sha}:${path}`], { maxBuffer: 256 * 1024 * 1024 })) };
+      try {
+        return { path, content: decodeText(execFileSync('git', ['--git-dir', gitDir, 'cat-file', 'blob', `${sha}:${path}`], { maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] })) };
+      } catch {
+        throw new Error(`personal-data check: cannot read file#${i + 1} of ${sha}`);
+      }
     }
     const lines: string[] = [];
     let at = 0;
@@ -69,34 +79,41 @@ export function scanCommit(sha: string, git: Git, terms: string[], allow?: Set<s
   ].map((f) => `${sha.slice(0, 12)} ${f}`);
 }
 
+// An annotated tag's header (its own name, the tagger) and message, down to the object it finally points at.
+export function scanTag(obj: string, git: Git, terms: string[], allow?: Set<string>): { out: string[]; obj: string } {
+  const out: string[] = [];
+  while (git(['cat-file', '-t', obj]).trim() === 'tag') {
+    const tag = git(['cat-file', 'tag', obj]);
+    const at = tag.indexOf('\n\n');
+    const header = (at < 0 ? tag : tag.slice(0, at)).split('\n');
+    out.push(...findPersonalData([{ path: 'tag header', content: header.filter((l) => /^(tag|tagger) /.test(l)).join('\n') }], terms, allow).map(formatFinding));
+    out.push(...findMessagePersonalData(stripSignature(at < 0 ? '' : tag.slice(at + 2)), terms, allow, 'tag message').map(formatFinding));
+    obj = header.find((l) => l.startsWith('object '))!.slice(7);
+  }
+  return { out, obj };
+}
+
 export function scanPush(remote: string, refs: PushRef[], git: Git, terms: string[], allow: Set<string>, checkRelease: (v: string, commit: string) => string[]): string[] {
   const out: string[] = [];
   const scan = (path: string, content: string) => findPersonalData([{ path, content }], terms, allow).map(formatFinding);
-  const type = (o: string) => git(['cat-file', '-t', o]).trim();
+  const name = remoteName(remote, git);
   for (const r of refs) {
+    // main changes only by a PR merged on GitHub
+    if (r.remoteRef === 'refs/heads/main') { out.push('refs/heads/main: push refused, main changes only through a merged PR'); continue; }
     if (isZero(r.localSha)) continue;
     // The tag object's own name can differ from the pushed ref name, and a tag can point at another tag.
-    const tagOut: string[] = [];
-    let obj = r.localSha;
-    for (; type(obj) === 'tag';) {
-      const tag = git(['cat-file', 'tag', obj]);
-      const at = tag.indexOf('\n\n');
-      const header = (at < 0 ? tag : tag.slice(0, at)).split('\n');
-      tagOut.push(...scan('tag header', header.filter((l) => /^(tag|tagger) /.test(l)).join('\n')));
-      tagOut.push(...scan('tag message', stripSignature(at < 0 ? '' : tag.slice(at + 2))));
-      obj = header.find((l) => l.startsWith('object '))!.slice(7);
-    }
-    if (type(obj) !== 'commit') {
+    const { out: tagOut, obj } = scanTag(r.localSha, git, terms, allow);
+    if (git(['cat-file', '-t', obj]).trim() !== 'commit') {
       out.push(`${r.remoteRef}: push refused, it does not point at a commit`);
       continue;
     }
-    for (const sha of outgoingCommits(r, remote, git)) out.push(...scanCommit(sha, git, terms, allow));
+    for (const sha of outgoingCommits(r, name, git)) out.push(...scanCommit(sha, git, terms, allow));
     out.push(...scan('ref name', r.remoteRef.replace(/^refs\/(heads|tags)\//, '')), ...tagOut);
     if (!/^refs\/tags\/[vV]/.test(r.remoteRef)) continue;
     const v = r.remoteRef.match(/^refs\/tags\/v(\d+\.\d+\.\d+)$/);
     if (!v) out.push(`${r.remoteRef}: push refused, release tags are vX.Y.Z`);
     else if (obj === r.localSha) out.push(`${r.remoteRef}: push refused, a release tag must be annotated (git tag -s)`);
-    else if (!onMain(obj, remote, git)) out.push(`${r.remoteRef}: push refused, its commit is not on ${remote}/main (fetch, or push to the named remote)`);
+    else if (!onMain(obj, name, git)) out.push(`${r.remoteRef}: push refused, its commit is not on ${name}/main (fetch first)`);
     else out.push(...checkRelease(v[1]!, obj));
   }
   return out;

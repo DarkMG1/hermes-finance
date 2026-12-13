@@ -24,7 +24,8 @@ function hasTerm(line: string, term: string): boolean {
 export const splitCamel = (s: string) => s.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z])([A-Z][a-z])/g, '$1 $2');
 // Multi-word terms are written with one space; text joins words with - _ . / camelCase or several spaces.
 export const spaced = (s: string) => splitCamel(s).replace(/[-_./\s]+/g, ' ');
-const matches = (text: string, sp: string, term: string) => hasTerm(text, term) || (sp !== text && hasTerm(sp, term));
+// st: the term spaced the same way, so a term written Zorblax-Bank matches zorblax bank
+const matches = (text: string, sp: string, term: string, st: string) => hasTerm(text, term) || hasTerm(sp, st);
 
 // UTF-16 text (with its BOM) is decoded; any other file with a NUL byte is binary and gives no text, so only its name is checked.
 export function decodeText(buf: Buffer): string {
@@ -51,6 +52,7 @@ export function findPersonalData(
   allow: Set<string> = new Set(),
 ): Finding[] {
   const out: Finding[] = [];
+  const st = terms.map(spaced);
   for (const { path, content } of files) {
     if (path.startsWith('docs/')) out.push({ path, line: 0, kind: 'docs' });
     if (/\.(csv|pdf|age|db|sqlite\w*)$/i.test(path)) out.push({ path, line: 0, kind: 'file' });
@@ -59,7 +61,7 @@ export function findPersonalData(
       const split = spaced(text);
       if (allow.has(`${path}\t${text.replace(/\r$/, '')}`)) return;
       terms.forEach((term, termIndex) => {
-        if (term && matches(text, split, term)) out.push({ path, line, kind: 'term', termIndex });
+        if (term && matches(text, split, term, st[termIndex]!)) out.push({ path, line, kind: 'term', termIndex });
       });
       if (text.includes('@') && (text.match(EMAIL) ?? []).some((m) => !ALLOWED_EMAIL.test(m))) {
         out.push({ path, line, kind: 'email' });
@@ -69,17 +71,21 @@ export function findPersonalData(
   return out;
 }
 
-export function findMessagePersonalData(message: string, terms: string[], allow?: Set<string>): Finding[] {
-  const out = findPersonalData([{ path: 'commit message', content: message }], terms, allow);
-  // a multi-word term wrapped onto the next line, reported at the second line
+// A multi-word term can wrap over as many lines as it has words: each window of 2..w lines that matches while
+// neither of its shorter sub-windows does is reported at its last line. A window of allowlisted lines is skipped.
+export function findMessagePersonalData(message: string, terms: string[], allow: Set<string> = new Set(), path = 'commit message'): Finding[] {
+  const out = findPersonalData([{ path, content: message }], terms, allow);
   const lines = message.split('\n');
-  const has = (s: string, term: string) => matches(s, spaced(s), term);
-  for (let i = 1; i < lines.length; i++) {
-    const pair = `${lines[i - 1]} ${lines[i]}`;
-    terms.forEach((term, termIndex) => {
-      if (term && has(pair, term) && !has(lines[i - 1]!, term) && !has(lines[i]!, term)) out.push({ path: 'commit message', line: i + 1, kind: 'term', termIndex });
-    });
-  }
+  terms.forEach((term, termIndex) => {
+    const st = spaced(term);
+    const has = (a: number, b: number) => { const t = lines.slice(a, b).join(' '); return matches(t, spaced(t), term, st); };
+    for (let k = 2; term && k <= st.split(' ').length; k++) {
+      for (let i = 0; i + k <= lines.length; i++) {
+        if (lines.slice(i, i + k).every((l) => allow.has(`${path}\t${l.replace(/\r$/, '')}`))) continue;
+        if (has(i, i + k) && !has(i + 1, i + k) && !has(i, i + k - 1)) out.push({ path, line: i + k, kind: 'term', termIndex });
+      }
+    }
+  });
   return out;
 }
 
@@ -103,7 +109,7 @@ export function loadLists(): { terms: string[]; allow: Set<string> } {
 }
 
 function stagedFiles(): { path: string; content: string }[] {
-  const names = execFileSync('git', ['diff', '--cached', '--name-only', '--diff-filter=ACMR', '-z'], {
+  const names = execFileSync('git', ['diff', '--cached', '--name-only', '--diff-filter=ACMRT', '-z'], {
     encoding: 'utf8',
   })
     .split('\0')

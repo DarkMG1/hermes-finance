@@ -94,3 +94,15 @@ test('release events: name, notes and tag name', () => {
   assert.equal(r.range, null);
   assert.deepEqual(scanEvent({ release: { name: 'N', body: 'about Zorblax Bank', tag_name: 'v1.0.0' } }, () => '', terms), ['release notes:1: personal data (term #0)']);
 });
+
+test('a force-push is ranged from the default branch (the old tip may be missing)', () => {
+  assert.deepEqual(eventTexts(push({ forced: true })).range, ['refs/remotes/origin/main', 'h']);
+});
+
+test('a pushed annotated tag has its tagger and message scanned', (t) => {
+  const { git, commit } = repo(t);
+  const base = commit('one\n');
+  git(['-c', 'tag.gpgsign=false', '-c', 'user.name=Synthetic Quill', '-c', 'user.email=synthetic@example.com', 'tag', '-a', 'rel', '-m', 'notes about Zorblax\nBank']);
+  const tag = git(['rev-parse', 'rel']).trim();
+  assert.deepEqual(scanEvent(push({ ref: 'refs/tags/rel', before: base, after: tag }), git, terms), ['tag message:2: personal data (term #0)']);
+});

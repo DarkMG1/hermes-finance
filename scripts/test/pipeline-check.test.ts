@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { STAGES, type Evidence } from '../pipeline.ts';
-import { ghEvidence, loadLedgers, prsBetween, runCli } from '../pipeline-check.ts';
+import { ghEvidence, loadLedgers, prsBetween, releasePrs, runCli } from '../pipeline-check.ts';
 import { appendOwnerOk, ownerOkLine } from '../owner-ok.ts';
 
 const ev: Evidence = { seatHash: () => null, prMerged: () => true, prChecksGreen: () => true, prFiles: () => [], prHead: () => '' };
@@ -36,7 +36,7 @@ test('deploy mode: PR without ledger refused, PR <=117 exempt', () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-const noPrs = (a: string[]) => (a[0] === 'describe' ? 'v9.9.8\n' : '');
+const noPrs = (a: string[]) => (a[0] === 'tag' ? 'v9.9.8\n' : 'a Merge pull request #100 from x/y\n');
 
 test('release mode needs exactly one release ledger', () => {
   const dir = tmp();
@@ -54,7 +54,7 @@ test('release mode needs exactly one release ledger', () => {
 test('ghEvidence reads merged, checks and touched files from gh', () => {
   const g = ghEvidence((a) => {
     if (a[0] === 'api') return 'server/x.ts\napp-ios/x.swift\n';
-    if (a[1] === 'checks') return JSON.stringify([{ name: 'personal-data', bucket: 'pass' }, { name: 'x', bucket: 'skipping' }]);
+    if (a[1] === 'checks') return JSON.stringify([{ name: 'personal-data', bucket: 'pass', event: 'pull_request' }, { name: 'x', bucket: 'skipping' }]);
     return JSON.stringify({ state: 'MERGED', headRefOid: 'abc' });
   });
   assert.ok(g.prMerged(5) && g.prChecksGreen(5));
@@ -72,7 +72,9 @@ test('ci needs the personal-data check itself to pass, not skip or be missing', 
   const checks = (c: object[]) => ghEvidence(() => JSON.stringify(c)).prChecksGreen(5);
   assert.ok(!checks([{ name: 'check', bucket: 'pass' }]));
   assert.ok(!checks([{ name: 'check', bucket: 'pass' }, { name: 'personal-data', bucket: 'skipping' }]));
-  assert.ok(checks([{ name: 'check', bucket: 'pass' }, { name: 'personal-data', bucket: 'pass' }]));
+  assert.ok(checks([{ name: 'check', bucket: 'pass' }, { name: 'personal-data', bucket: 'pass', event: 'pull_request' }]));
+  // a passing push run does not stand in for the PR's own run
+  assert.ok(!checks([{ name: 'personal-data', bucket: 'pass', event: 'push' }, { name: 'personal-data', bucket: 'skipping', event: 'pull_request' }]));
 });
 
 test('prFiles pages through every changed file, old names of renames included', () => {
@@ -95,8 +97,16 @@ test('seatHash: only one finished, non-empty seat output counts', () => {
     put('mythos.json', '');
     put('astra.jsonl', JSON.stringify({ type: 'thread.started' }));
     for (const s of ['fable', 'hydrogen', 'mythos', 'astra']) assert.equal(h(s), null, s);
-    put('astra.jsonl', JSON.stringify({ type: 'turn.completed' }));
+    const msg = JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'findings' } });
+    const done = JSON.stringify({ type: 'turn.completed' });
+    put('astra.jsonl', `${msg}\n${done}\n`);
     assert.match(h('astra') ?? '', /^[0-9a-f]{64}$/);
+    // a failed turn after the completion, a truncated line, or no message: not a finished run
+    for (const bad of [`${msg}\n${done}\n${JSON.stringify({ type: 'turn.failed' })}`, `${msg}\n${done}\n{"type":`, done]) {
+      put('astra.jsonl', bad);
+      assert.equal(h('astra'), null, bad);
+    }
+    put('astra.jsonl', `${msg}\n${done}`);
     put('astra.json', JSON.stringify({ result: 'x' }));
     assert.equal(h('astra'), null);
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -106,10 +116,10 @@ test('release mode also holds every PR since the previous tag to the deploy rule
   const dir = tmp();
   try {
     const calls: string[][] = [];
-    const git = (a: string[]) => { calls.push(a); return a[0] === 'describe' ? 'v9.9.8\n' : 'a Merge pull request #130 from x/y\n'; };
+    const git = (a: string[]) => { calls.push(a); return a[0] === 'tag' ? 'v9.9.8\n' : 'a Merge pull request #130 from x/y\n'; };
     const out = runCli(['release', '9.9.9', 'c0ffee'], { ev, git, dir });
     assert.ok(out.includes('pipeline: PR #130 has no ledger'), out.join('\n'));
-    assert.deepEqual(calls[0], ['describe', '--tags', '--abbrev=0', '--match', 'v*', '--exclude', 'v9.9.9', 'c0ffee']);
+    assert.deepEqual(calls[0], ['tag', '--merged', 'c0ffee', '--list', 'v*']);
     assert.deepEqual(calls[1], ['log', '--first-parent', '--format=%h %s', 'v9.9.8..c0ffee']);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -147,5 +157,34 @@ test('owner-ok refuses unknown stage', () => {
     assert.throws(() => appendOwnerOk(p, 'waive-merge', 'x'), /not a decision stage/);
     assert.equal(appendOwnerOk(p, 'waive-decide', 'x', new Date(at)), `owner-ok waive-decide ${at} l.md "x"`);
     assert.match(readFileSync(p, 'utf8'), /\nowner-ok waive-decide .* l\.md "x"\n$/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('releasePrs starts at the highest published-form vX.Y.Z tag below the release, by version', () => {
+  const calls: string[][] = [];
+  const git = (a: string[]) => { calls.push(a); return a[0] === 'tag' ? 'v2.10.0\nv2.9.0\nv2.6.0-rc1\nv2.11.0\nvnext\n' : ''; };
+  releasePrs('2.11.0', 'HEAD', git);
+  assert.deepEqual(calls[1], ['log', '--first-parent', '--format=%h %s', 'v2.10.0..HEAD']);
+  assert.throws(() => releasePrs('1.0.0', 'HEAD', () => 'v1.0.0\n'), /no release tag before v1\.0\.0/);
+});
+
+test('ledger mode passes a release ledger its release PRs, so a proven n/a holds', () => {
+  const dir = tmp();
+  try {
+    const p = join(dir, 'r.md');
+    const lines = ['kind: release', 'release: 9.9.9', '- [x] bump: v', '- [x] merge: v', '- [-] deploy: n/a', '- [-] health: n/a', `owner-ok merge ${at} r.md "ok"`];
+    writeFileSync(p, lines.join('\n'));
+    assert.deepEqual(runCli(['ledger', p, '--through', 'health'], { ev, git: noPrs }), []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('owner-ok records the checked commit on device and merge stamps', () => {
+  const dir = tmp();
+  try {
+    const p = join(dir, 'l.md');
+    writeFileSync(p, 'kind: feature\nrelease: 1.0.0\n');
+    const head = 'a'.repeat(40);
+    assert.equal(appendOwnerOk(p, 'device', 'x', new Date(at), () => head), `owner-ok device ${at} l.md head=${head} "x"`);
+    assert.equal(appendOwnerOk(p, 'design', 'x', new Date(at), () => { throw new Error('not read'); }), `owner-ok design ${at} l.md "x"`);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

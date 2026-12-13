@@ -34,7 +34,9 @@ jobs:
           printf '%s\n' "$DENYLIST_TERMS" > "$RUNNER_TEMP/denylist"
           # a PR runs the base branch's scanner when it has one, so a PR cannot weaken the scan of itself
           scanner=scripts/ci-personal-data.ts
-          if [ -n "$BASE_SHA" ] && git worktree add -q --detach "$RUNNER_TEMP/base" "$BASE_SHA" && [ -f "$RUNNER_TEMP/base/scripts/ci-personal-data.ts" ]; then
-            scanner="$RUNNER_TEMP/base/scripts/ci-personal-data.ts"
+          # a worktree failure fails the step (bash -e) instead of falling back to the PR's own scanner
+          if [ -n "$BASE_SHA" ]; then
+            git worktree add -q --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+            if [ -f "$RUNNER_TEMP/base/scripts/ci-personal-data.ts" ]; then scanner="$RUNNER_TEMP/base/scripts/ci-personal-data.ts"; fi
           fi
           HERMES_DENYLIST="$RUNNER_TEMP/denylist" node "$scanner"

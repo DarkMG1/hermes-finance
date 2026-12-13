@@ -196,7 +196,7 @@ test('the pipeline gate requires the pipeline: ok line, not just exit 0', () => 
 });
 
 // Run deploy.sh itself up to the upload, with stub ssh and node on PATH in a throwaway repo.
-function runGate(live: string, node: { out: string; rc?: number }, env: Record<string, string> = {}) {
+function runGate(live: string, node: { out: string; rc?: number }, env: Record<string, string> = {}, onMain = true) {
   const dir = mkdtempSync(join(tmpdir(), 'hermes-gate-'));
   try {
     const bin = join(dir, 'bin');
@@ -208,6 +208,11 @@ function runGate(live: string, node: { out: string; rc?: number }, env: Record<s
     execFileSync('git', ['init', '-q', repo]);
     execFileSync('git', [...cfg, 'add', '-A']);
     execFileSync('git', [...cfg, 'commit', '-q', '-m', 'x']);
+    if (onMain) execFileSync('git', ['-C', repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD']);
+    // git fetch is stubbed (no network); everything else is the real git
+    const realGit = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    writeFileSync(join(bin, 'git'), `#!/bin/bash\nif [ "$1" = fetch ]; then echo "$*" >> "${join(dir, 'fetch.log')}"; exit 0; fi\nexec "${realGit}" "$@"\n`);
+    chmodSync(join(bin, 'git'), 0o755);
     // the first ssh call reads the live link; any later one is the upload, past the gate
     writeFileSync(join(bin, 'ssh'), `#!/bin/bash\nin=$(cat)\nif [[ "$in" == *readlink* ]]; then printf '%s\\n' "$LIVE"; else echo upload-reached >&2; exit 3; fi\n`);
     writeFileSync(join(bin, 'node'), `#!/bin/sh\necho "$*" > "${join(dir, 'node.args')}"\nprintf '%s\\n' "$NODE_OUT"\nexit "\${NODE_RC:-0}"\n`);
@@ -219,7 +224,9 @@ function runGate(live: string, node: { out: string; rc?: number }, env: Record<s
     });
     let nodeArgs = '';
     try { nodeArgs = readFileSync(join(dir, 'node.args'), 'utf8').trim(); } catch { /* node never ran */ }
-    return { status: r.status, stderr: r.stderr, nodeArgs };
+    let fetched = '';
+    try { fetched = readFileSync(join(dir, 'fetch.log'), 'utf8').trim(); } catch { /* no fetch */ }
+    return { status: r.status, stderr: r.stderr, nodeArgs, fetched };
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
@@ -249,4 +256,13 @@ test('deploy gate: no live release is refused unless HERMES_DEPLOY_FIRST=1; a no
   assert.equal(odd.status, 1);
   assert.equal(odd.nodeArgs, '');
   assert.match(odd.stderr, /not a commit sha/);
+});
+
+test('deploy gate: HEAD must be on origin/main after a fetch', () => {
+  const ok = runGate(`/home/synthetic/hermes/releases/${LIVE_SHA}`, { out: 'pipeline: ok' });
+  assert.equal(ok.fetched, 'fetch -q origin main');
+  const off = runGate(`/home/synthetic/hermes/releases/${LIVE_SHA}`, { out: 'pipeline: ok' }, {}, false);
+  assert.equal(off.status, 1);
+  assert.match(off.stderr, /HEAD is not on origin\/main/);
+  assert.equal(off.nodeArgs, '');
 });

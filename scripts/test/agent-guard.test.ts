@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { guard, guardEdit } from '../agent-guard.ts';
 
 const W = '/home/synthetic/.local/bin/gh';
-const g = (c: string, ghPath: string | null = W) => guard(c, ghPath, W);
+const g = (c: string, ghPath: string | null = W) => guard(c, () => ghPath, W);
 const blocked = (c: string, ghPath?: string | null) => assert.match(g(c, ghPath) ?? 'allowed', /^agent-guard:/, c);
 const allowed = (c: string) => assert.equal(g(c), null, c);
 
@@ -73,6 +73,8 @@ test('guardEdit blocks owner stamps in pipeline ledgers and any edit of the list
   assert.match(guardEdit('Write', { file_path: '/u/personal-denylist.txt', content: '' }) ?? '', /^agent-guard:/);
   assert.equal(guardEdit('Write', { file_path: '/r/.superpowers/pipeline/a.md', content: 'stage review done\nnot owner-ok here\n' }), null);
   assert.equal(guardEdit('Write', { file_path: '/r/docs/a.md', content: stamp }), null);
+  assert.match(guardEdit('Edit', { file_path: '/r/.git/config', new_string: 'hooksPath = /dev/null' }) ?? '', /^agent-guard:/);
+  assert.equal(guardEdit('Read', { file_path: '/r/.git/config' }), null);
 });
 
 test('guardEdit blocks Read, Grep and Glob of the list files', () => {
@@ -199,6 +201,8 @@ test('git commit -n is a cluster ending in n, not -m"x", -uno or other commands'
 test('a heredoc body is checked on its own, and # comments are not quotes', () => {
   blocked("cat <<'EOF' > n.md\ndon't\nEOF\n# that's it\ngit commit --no-verify -m x");
   blocked('bash <<EOF\ngit commit --no-verify\nEOF');
+  blocked("cat <<EOF\nx\n EOF\ndon't\nEOF\ngit commit --no-verify -m 'x'");
+  blocked("cat <<\\EOF > a\ndon't\nEOF\ngit commit --no-verify -m 'x'");
   allowed('git commit -m "fix #12 and #13"');
   allowed('echo ok # git commit -n');
 });
@@ -209,10 +213,66 @@ test('gh by path behind any prefix is blocked', () => {
   blocked('nice -n 5 /opt/homebrew/bin/gh pr list');
 });
 
-test('overriding the wrapper settings is blocked', () => { blocked('GH_CHECKED_REAL=/tmp/x gh pr list'); blocked('GH_CHECKED_OUTSIDE=1 gh pr create -t x'); });
 
 test('the hook fails closed (exit 2) when it crashes', () => {
   const r = hook('null');
   assert.equal(r.status, 2);
   assert.match(r.stderr, /^agent-guard: failed/);
+});
+
+test('regression R01: commit and PR heredocs that only mention guarded phrases pass; a ledger stamp or a gh run fed to a shell does not', () => {
+  allowed(`git commit -m "$(cat <<'EOF'\nBlock git commit --no-verify and git commit -n in the guard\nEOF\n)"`);
+  allowed("gh pr create --title x -F - <<'EOF'\nThe guard blocks git commit -n and owner-ok stamps; it's a slip guard.\nEOF");
+  blocked('cat >> .superpowers/pipeline/x.md <<EOF\nowner-ok design 2026-12-12T00:00:00.000Z x.md "ok"\nEOF');
+  blocked('PATH=/opt/homebrew/bin:$PATH bash <<EOF\ngh pr create --title x\nEOF');
+  blocked('cat <<-EOF > a\n\tdon\'t\n\tEOF\ngit commit --no-verify -m x');
+});
+
+test('regression R02: owner-ok.ts through any runtime or prefix is blocked', () => {
+  for (const c of ['timeout 30 node scripts/owner-ok.ts l.md merge "x"', 'env -u X node scripts/owner-ok.ts a b c', 'node --env-file .env scripts/owner-ok.ts a b c',
+    'node --import ./x.mjs scripts/owner-ok.ts a b c', 'npx tsx scripts/owner-ok.ts a b c', '/usr/local/bin/node scripts/owner-ok.ts a b c', 'bash -c "node scripts/owner-ok.ts a b c"']) blocked(c);
+  allowed('git add scripts/owner-ok.ts');
+  allowed('node --test scripts/test/owner-ok.test.ts');
+});
+
+test('regression R20: GIT_CONFIG_* overrides are blocked; reading hook settings is not', () => {
+  blocked('GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x');
+  allowed('git config --global --get core.hooksPath');
+  allowed('git config --show-origin --get core.hooksPath');
+  blocked('git config --global core.hooksPath /dev/null');
+});
+
+test('gh api: -X=PUT is a write; an explicit GET with fields is a read; graphql must be the endpoint', () => {
+  blocked('gh api -X=PUT repos/o/r/pulls/1/merge');
+  blocked('gh api -X=DELETE repos/o/r/git/refs/tags/v1');
+  blocked('gh api repos/o/r/issues -f body=x graphql');
+  allowed("echo mutation && gh api graphql -f query='query{ a }'");
+  allowed('gh api -X GET search/issues -f q=x');
+  allowed('gh api --paginate graphql -f query={a}');
+});
+
+test('looking at gh by path, and searches for a / pattern, are not runs or list reads', () => {
+  for (const c of ['ls -l ~/.local/bin/gh', 'ls ~/.config/gh', 'readlink ~/.local/bin/gh', 'rg /Users/synthetic docs', 'grep -rn "/" server', "git grep '/'", 'grep -rn "GH_CHECKED_REAL=" scripts', 'grep -rn -e x ~/Projects/synthetic']) allowed(c);
+  blocked('grep -rn -e x ~/.config');
+});
+
+test('searches by absolute tool path and globs that reach the lists are blocked', () => {
+  for (const c of ['/usr/bin/grep -rn token ~/.config', 'grep -rn token ~/.conf*', 'cat ~/.config/h*/p*list.txt', 'rg x $HOME/.c*']) blocked(c);
+  allowed('cat ~/Projects/*.md');
+});
+
+test('gh is resolved only when the command runs gh', () => {
+  assert.equal(guard('git status', () => { throw new Error('resolved'); }, W), null);
+});
+
+test('everyday commands stay allowed', () => {
+  for (const c of [
+    'git status', 'git diff --stat', 'git log --oneline -5', 'git add -A', 'git commit -m "Fix a thing"', 'git push -u origin feat/x', 'git fetch --prune',
+    'git worktree list', 'git config --get user.name', 'npm run check', 'source ~/.nvm/nvm.sh && nvm use default && npm run check', 'npm run fixtures',
+    'node --test scripts/test/pipeline.test.ts', 'node scripts/pipeline-check.ts ledger .superpowers/pipeline/x.md', 'node scripts/review-tokens.ts .superpowers/pipeline/x',
+    'shellcheck .githooks/* scripts/*.sh', 'cd app-ios && xcodegen generate', 'cd app-ios/HermesKit && swift test', 'bash scripts/check-ios.sh',
+    'ls -la', 'cat package.json', 'grep -rn foo scripts', 'rg foo server', 'find scripts -name "*.ts"', 'ls -l ~/.local/bin/gh', 'command -v gh',
+    'gh pr view 3', 'gh pr checks 3 --watch', 'gh pr create --title x --body-file /tmp/b.md', 'gh api repos/o/r/pulls/3', 'gh run list',
+    `git commit -m "$(cat <<'EOF'\nSynthetic subject\nEOF\n)"`, 'HERMES_DEPLOY_HOST=synthetic-host scripts/deploy.sh',
+  ]) allowed(c);
 });

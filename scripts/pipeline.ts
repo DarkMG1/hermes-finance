@@ -12,7 +12,7 @@ export const STAGES: Record<Kind, readonly string[]> = {
 export const OWNER_STAGES: ReadonlySet<string> = new Set(['design', 'decide', 'approve', 'device', 'merge', 'tag']);
 
 export type Stage = { id: string; mark: 'x' | ' ' | '-'; text: string };
-export type OwnerOk = { stage: string; at: string; ledger: string; note: string };
+export type OwnerOk = { stage: string; at: string; ledger: string; head?: string; note: string };
 export type Ledger = { path: string; kind: Kind; release: string | null; pr: number | null; stages: Stage[]; owner: OwnerOk[] };
 export type Evidence = {
   seatHash(ledgerPath: string, seat: string): string | null;
@@ -23,10 +23,12 @@ export type Evidence = {
 };
 
 const STAGE_LINE = /^- \[([x \-])\] ([\w-]+):[ \t]*(.*)$/;
-const OWNER_LINE = /^owner-ok (\S+) (\S+) (\S+) "(.*)"\s*$/;
+const OWNER_LINE = /^owner-ok (\S+) (\S+) (\S+)(?: head=([0-9a-f]{40}))? "(.*)"\s*$/;
 const NEEDS_RELEASE = new Set<Kind>(['feature', 'bugfix', 'release']);
 // a stage marked `[-] <id>: n/a` needs no waiver when none of the PRs touched these folders
-const NA: Record<string, string[]> = { device: ['app-ios/'], deploy: ['server/', 'shared/', 'ops/'], health: ['server/', 'shared/', 'ops/'] };
+// (deploy.sh also ships package.json, package-lock.json and .nvmrc)
+const SHIPPED = ['server/', 'shared/', 'ops/', 'package.json', 'package-lock.json', '.nvmrc'];
+const NA: Record<string, string[]> = { device: ['app-ios/'], deploy: SHIPPED, health: SHIPPED };
 const HEAD = /\bhead=([0-9a-f]{40})\b/;
 
 export function parseLedger(path: string, text: string): Ledger {
@@ -36,7 +38,7 @@ export function parseLedger(path: string, text: string): Ledger {
   for (const line of text.split(/\r?\n/)) {
     let m: RegExpMatchArray | null;
     if ((m = line.match(STAGE_LINE))) stages.push({ id: m[2]!, mark: m[1] as Stage['mark'], text: m[3]!.trim() });
-    else if ((m = line.match(OWNER_LINE))) owner.push({ stage: m[1]!, at: m[2]!, ledger: m[3]!, note: m[4]! });
+    else if ((m = line.match(OWNER_LINE))) owner.push({ stage: m[1]!, at: m[2]!, ledger: m[3]!, ...(m[4] ? { head: m[4] } : {}), note: m[5]! });
     else if (!stages.length && (m = line.match(/^(kind|release|pr):(.*)$/))) {
       const key = m[1]!;
       if (key in head) throw new Error(`pipeline: ${path}: duplicate ${key}: line`);
@@ -55,6 +57,10 @@ export function parseLedger(path: string, text: string): Ledger {
 
 // A stamp counts only in the ledger it names, so a copied ledger does not carry its stamps over.
 const stamps = (l: Ledger) => l.owner.filter((o) => o.ledger === basename(l.path));
+// The commit ci and merge must be on: the owner's device stamp records it (owner-ok.ts writes head=); before the
+// device check, the head= the agent recorded on fixes.
+const reviewedHead = (l: Ledger) =>
+  stamps(l).findLast((o) => o.stage === 'device')?.head ?? l.stages.find((s) => s.id === 'fixes' && s.mark === 'x')?.text.match(HEAD)?.[1];
 
 // releasePrs: the PRs merged in a release ledger's release, which may prove its deploy/health/device n/a.
 export function checkLedger(l: Ledger, ev: Evidence, through?: string, releasePrs?: number[]): string[] {
@@ -67,8 +73,7 @@ export function checkLedger(l: Ledger, ev: Evidence, through?: string, releasePr
   const own = stamps(l);
   const ok = (id: string) => own.some((o) => o.stage === id);
   const bound = order.includes('fixes');
-  // the latest head= of fixes and device (device comes later) is the commit that ci and merge must be on
-  const reviewed = ['device', 'fixes'].map((id) => l.stages.find((s) => s.id === id && s.mark === 'x')?.text.match(HEAD)?.[1]).find(Boolean);
+  const reviewed = reviewedHead(l);
   for (const id of order.slice(0, last + 1)) {
     const found = l.stages.filter((s) => s.id === id);
     if (found.length === 0) { p(`${id} missing`); continue; }
@@ -78,13 +83,15 @@ export function checkLedger(l: Ledger, ev: Evidence, through?: string, releasePr
     if (s.mark === '-') {
       const prs = l.kind === 'release' ? releasePrs : l.pr === null ? undefined : [l.pr];
       const na = NA[id] && (l.kind === 'release' || id === 'device') && s.text === 'n/a' && prs !== undefined &&
-        !prs.some((n) => ev.prFiles(n).some((f) => NA[id]!.some((d) => f.startsWith(d))));
+        // a release's version bump edits app-ios/project.yml, which is no app change for the release device check
+        !prs.some((n) => ev.prFiles(n).some((f) => NA[id]!.some((d) => f.startsWith(d)) && !(l.kind === 'release' && id === 'device' && f === 'app-ios/project.yml')));
       if (!na && !ok(`waive-${id}`)) { p(`${id} waived without owner-ok waive-${id}`); continue; }
     } else if (OWNER_STAGES.has(id) && !ok(id)) p(`${id} needs owner-ok`);
     if (id === 'review') checkReview(l, s, p, ev);
     if (s.mark !== 'x') continue;
-    if (bound && (id === 'fixes' || id === 'device') && !HEAD.test(s.text)) p(`${id} needs head=<sha>`);
-    if (id === 'fixes' && !/\bopen=0\b/.test(s.text) && !ok('fixes')) p('fixes needs open=0 or owner-ok fixes');
+    if (bound && id === 'fixes' && !HEAD.test(s.text)) p('fixes needs head=<sha>');
+    const open = [...s.text.matchAll(/\bopen=(\d+)\b/g)];
+    if (id === 'fixes' && !(open.length && open.every((m) => Number(m[1]) === 0)) && !ok('fixes')) p('fixes needs open=0 or owner-ok fixes');
     if (id === 'ci') {
       if (l.pr === null) p('ci needs pr');
       else if (!ev.prChecksGreen(l.pr)) p('ci checks not green');
@@ -92,7 +99,7 @@ export function checkLedger(l: Ledger, ev: Evidence, through?: string, releasePr
       if (l.pr === null) { if (l.kind !== 'release') p('merge needs pr'); }
       else if (!ev.prMerged(l.pr)) p('merge PR not merged');
     }
-    if (bound && (id === 'ci' || id === 'merge') && l.pr !== null && reviewed && ev.prHead(l.pr) !== reviewed) p(`${id} PR head is not the head= recorded on fixes/device`);
+    if (bound && (id === 'ci' || id === 'merge') && l.pr !== null && reviewed && ev.prHead(l.pr) !== reviewed) p(`${id} PR head is not the reviewed head (device stamp, else fixes)`);
   }
   return out;
 }
@@ -119,12 +126,14 @@ const throughMerge = (l: Ledger) => (STAGES[l.kind].includes('merge') ? 'merge' 
 const coded = (l: Ledger) => l.kind === 'feature' || l.kind === 'bugfix';
 
 // prs: every PR merged since the previous release tag, each held to the deploy rule as well
-export function checkRelease(version: string, ledgers: Ledger[], ev: Evidence, prs: number[] = []): string[] {
+export function checkRelease(version: string, ledgers: Ledger[], ev: Evidence, prs: number[]): string[] {
   const mine = ledgers.filter((l) => l.release === version);
   const rel = mine.filter((l) => l.kind === 'release');
   const out = mine.filter(coded).flatMap((l) => checkLedger(l, ev, 'merge'));
   if (rel.length !== 1) out.push(`pipeline: release ${version} has ${rel.length === 0 ? 'no release ledger' : `${rel.length} release ledgers`}`);
   else out.push(...checkLedger(rel[0]!, ev, 'tag', prs));
+  // an empty range would prove every n/a
+  if (!prs.length) out.push(`pipeline: release ${version} has no PRs since the previous release tag`);
   return [...new Set([...out, ...checkDeploy(prs, ledgers, ev)])];
 }
 
@@ -142,5 +151,13 @@ export function checkDeploy(prs: number[], ledgers: Ledger[], ev: Evidence): str
 export function checkMerge(pr: number, ledgers: Ledger[], ev: Evidence): string[] {
   const ls = ledgers.filter((l) => l.pr === pr && coded(l));
   if (!ls.length) return [`pipeline: PR #${pr} has no feature/bugfix ledger`];
-  return ls.flatMap((l) => [...checkLedger(l, ev, 'device'), ...(stamps(l).some((o) => o.stage === 'merge') ? [] : [`pipeline: ${l.path}: merge needs owner-ok`])]);
+  return ls.flatMap((l) => {
+    const out = checkLedger(l, ev, 'device');
+    const merge = stamps(l).findLast((o) => o.stage === 'merge');
+    if (!merge) out.push(`pipeline: ${l.path}: merge needs owner-ok`);
+    // whatever ci's mark (a waived ci skips its own head check)
+    const head = ev.prHead(pr);
+    if (head !== reviewedHead(l) || (merge?.head && merge.head !== head)) out.push(`pipeline: ${l.path}: PR head is not the reviewed head`);
+    return [...new Set(out)];
+  });
 }

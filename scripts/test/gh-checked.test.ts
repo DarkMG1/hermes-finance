@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { command, mergePr, messageArgs, namesHermes, refusal } from '../gh-checked.ts';
@@ -52,30 +52,31 @@ test('an empty = value is the value; it does not take the next arg', () => {
 test('gh\'s built-in new aliases are read as create', () => {
   assert.equal(command(['pr', 'new']), 'pr create');
   assert.deepEqual(messageArgs(['issue', 'new', '-t', 'X']), { ...none, inline: ['X'] });
-  assert.match(refusal(['gist', 'new', 'f'], true) ?? '', /gist create\/edit is not allowed/);
+  assert.match(refusal(['gist', 'new', 'f']) ?? '', /gist create\/edit is not allowed/);
 });
 
 test('refusal: api writes (graphql queries pass), aliases, extensions', () => {
   for (const a of [['api', '-iX', 'POST', 'repos/o/r/issues'], ['api', 'x', '-if', 'body=x'], ['api', 'x', '--method=DELETE'], ['api', 'x', '-XPUT'], ['api', 'graphql', '-f', 'query=mutation{x}'], ['api', 'graphql', '-F', 'query=@q'], ['alias', 'set', 'x', 'y'], ['ext', 'install', 'o/r']]) {
-    assert.ok(refusal(a, false), a.join(' '));
+    assert.ok(refusal(a), a.join(' '));
   }
-  assert.equal(refusal(['api', 'graphql', '-f', 'query=query{viewer{login}}'], true), null);
-  assert.equal(refusal(['api', 'repos/o/r/pulls', '-X', 'GET'], true), null);
+  assert.equal(refusal(['api', 'graphql', '-f', 'query=query{viewer{login}}']), null);
+  assert.equal(refusal(['api', 'repos/o/r/pulls', '-X', 'GET']), null);
 });
 
 test('default-deny in a checkout: scanned and read-only commands run, other writes are refused', () => {
   for (const a of [['pr', 'view', '3'], ['issue', 'list'], ['pr', 'checks', '3'], ['run', 'watch', '9'], ['auth', 'status'], ['pr', 'checkout', '3'], ['repo', 'clone', 'o/r'], ['search', 'prs', 'x'], ['browse'], ['pr', 'create', '-t', 'x'], ['release', 'delete', '--help'], []]) {
-    assert.equal(refusal(a, true), null, a.join(' '));
+    assert.equal(refusal(a), null, a.join(' '));
   }
   for (const a of [['release', 'delete', 'v1'], ['repo', 'delete', 'o/r'], ['issue', 'develop', '3', '--name', 'x'], ['release', 'upload', 'v1', 'f'], ['workflow', 'run', 'x']]) {
-    assert.equal(refusal(a, true), 'gh-checked: not allowed in this checkout; the owner runs it with /opt/homebrew/bin/gh', a.join(' '));
+    assert.equal(refusal(a), 'gh-checked: not allowed in this checkout; the owner runs it with /opt/homebrew/bin/gh', a.join(' '));
   }
-  assert.equal(refusal(['release', 'delete', 'v1'], false), null);
+  // outside a checkout the checker runs only for Hermes-naming args, under the same rules
+  assert.equal(refusal(['issue', 'develop', '1', '-R', 'synthetic/hermes-finance', '--name', 'x']), 'gh-checked: not allowed in this checkout; the owner runs it with /opt/homebrew/bin/gh');
 });
 
 test('mergePr reads exactly one PR number or URL past text flag values', () => {
   assert.equal(mergePr(['pr', 'merge', '118', '--squash', '-t', '5']), 118);
-  assert.equal(mergePr(['pr', 'merge', 'https://github.com/o/r/pull/119']), 119);
+  assert.equal(mergePr(['pr', 'merge', 'https://github.com/synthetic/hermes-finance/pull/119']), 119);
   assert.equal(mergePr(['pr', 'merge', '--squash']), null);
   assert.equal(mergePr(['pr', 'merge', 'feat/x']), null);
 });
@@ -150,7 +151,8 @@ test('CLI adds --verify-tag to release create', (t) => {
   const r = cli(t, ['release', 'create', 'v1.0.0', '-n', 'ok']);
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout, 'release\0create\0--verify-tag\0v1.0.0\0-n\0ok\0');
-  assert.equal(cli(t, ['release', 'create', 'v1.0.0', '--verify-tag']).stdout, 'release\0create\0v1.0.0\0--verify-tag\0');
+  // always inserted: text that only looks like the flag does not stop it
+  assert.equal(cli(t, ['release', 'create', 'v1.0.0', '--notes=--verify-tag']).stdout, 'release\0create\0--verify-tag\0v1.0.0\0--notes=--verify-tag\0');
 });
 
 test('CLI fails closed without a denylist, but only when there is text to check', () => {
@@ -179,7 +181,7 @@ test('CLI outside a checkout checks only when the repo is Hermes', (t) => {
 const STUB_GH = `#!/bin/sh
 echo "$*" >> "$(dirname "$0")/gh.log"
 case "$*" in
-  *checks*) echo '[{"name":"personal-data","bucket":"pass"}]' ;;
+  *checks*) echo '[{"name":"personal-data","bucket":"pass","event":"pull_request"}]' ;;
   api*) echo server/a.ts ;;
   *) echo '{"state":"OPEN","headRefOid":"${'1'.repeat(40)}"}' ;;
 esac
@@ -192,7 +194,7 @@ test('CLI pr merge needs the ledger through device and the owner merge stamp', (
     chmodSync(join(d, 'gh'), 0o755);
     const ledgers = join(d, '.superpowers', 'pipeline');
     mkdirSync(join(ledgers, 'l'), { recursive: true });
-    const seat = JSON.stringify({ type: 'turn.completed' });
+    const seat = [{ type: 'item.completed', item: { type: 'agent_message', text: 'no findings' } }, { type: 'turn.completed' }].map((e) => JSON.stringify(e)).join('\n');
     writeFileSync(join(ledgers, 'l', 'astra.jsonl'), seat);
     const hash = createHash('sha256').update(seat).digest('hex');
     const at = '2026-12-12T18:00:00.000Z';
@@ -215,19 +217,24 @@ test('CLI pr merge needs the ledger through device and the owner merge stamp', (
   assert.match(refused.stderr, /merge needs owner-ok/);
   const good = merge(true);
   assert.equal(good.status, 0, good.stderr);
-  assert.equal(good.stdout, 'pr\0merge\x00140\0--squash\0');
+  assert.equal(good.stdout, `pr\0merge\x00140\0--squash\0--match-head-commit\0${'1'.repeat(40)}\0`);
   assert.equal(cli(t, ['pr', 'merge', '--squash']).status, 1);
 });
 
 // gh-checked.sh end to end, with a stub gh in place of the real one
-function wrapper(t: { after: (f: () => void) => void }, args: string[], cwd: string, input = '') {
+// a copy of gh-checked.sh whose hardcoded real gh is a stub; gh-checked.ts beside it is a link to the real one
+function wrapper(t: { after: (f: () => void) => void }, args: string[], cwd: string, input = '', env: Record<string, string> = {}) {
   const d = mkdtempSync(join(tmpdir(), 'gh-sh-'));
   t.after(() => rmSync(d, { recursive: true, force: true }));
   writeFileSync(join(d, 'gh'), '#!/bin/sh\nfor a in "$@"; do printf "[%s]" "$a"; done\n[ -t 0 ] || cat\n');
   chmodSync(join(d, 'gh'), 0o755);
+  const sh = readFileSync(join(import.meta.dirname, '..', 'gh-checked.sh'), 'utf8');
+  assert.match(sh, /^real=\/opt\/homebrew\/bin\/gh$/m);
+  writeFileSync(join(d, 'gh-checked.sh'), sh.replace(/^real=.*$/m, `real=${join(d, 'gh')}`));
+  symlinkSync(join(import.meta.dirname, '..', 'gh-checked.ts'), join(d, 'gh-checked.ts'));
   writeFileSync(join(d, 'deny.txt'), 'Zorblax Bank\n');
-  const env = { ...process.env, HERMES_DENYLIST: join(d, 'deny.txt'), HERMES_ALLOWLIST: join(d, 'none'), GH_CHECKED_REAL: join(d, 'gh'), GH_REPO: '' };
-  return spawnSync('bash', [join(import.meta.dirname, '..', 'gh-checked.sh'), ...args], { cwd, env, input, encoding: 'utf8' });
+  const e = { ...process.env, HERMES_DENYLIST: join(d, 'deny.txt'), HERMES_ALLOWLIST: join(d, 'none'), GH_REPO: '', ...env };
+  return spawnSync('bash', [join(d, 'gh-checked.sh'), ...args], { cwd, env: e, input, encoding: 'utf8' });
 }
 
 test('gh-checked.sh in this checkout passes checked args through and refuses findings', (t) => {
@@ -249,4 +256,78 @@ test('gh-checked.sh outside a checkout runs gh directly unless the args name Her
   t.after(() => rmSync(out, { recursive: true, force: true }));
   assert.equal(wrapper(t, ['repo', 'delete', 'synthetic/other'], out).stdout, '[repo][delete][synthetic/other]');
   assert.equal(wrapper(t, ['issue', 'create', '-R', 'synthetic/hermes-finance', '-t', 'Zorblax Bank'], out).status, 1);
+});
+
+test('gh-checked.sh ignores a GH_CHECKED_REAL from the caller', (t) => {
+  const repoRoot = join(import.meta.dirname, '..', '..');
+  const r = wrapper(t, ['pr', 'view', '3'], repoRoot, '', { GH_CHECKED_REAL: '/bin/false' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, '[pr][view][3]');
+});
+
+test('refusal: -X=PUT is a write; an explicit GET with fields reads; --paginate takes no value', () => {
+  assert.ok(refusal(['api', '-X=PUT', 'repos/o/r/pulls/1/merge']));
+  assert.ok(refusal(['api', '-X=DELETE', 'repos/o/r/git/refs/tags/v1']));
+  assert.equal(refusal(['api', '-X', 'GET', 'search/issues', '-f', 'q=x']), null);
+  assert.equal(refusal(['api', '--paginate', 'graphql', '-f', 'query={a}']), null);
+  assert.equal(command(['pr', '--draft', 'create']), 'pr create');
+});
+
+test('help skips default-deny only as the last arg after plain words', () => {
+  for (const a of [['repo', 'create', 'x', '-h', 'http://a'], ['workflow', 'run', 'deploy.yml', '--ref', '-h'], ['release', 'delete', 'v1', '--', '-h']]) assert.ok(refusal(a), a.join(' '));
+  assert.equal(refusal(['repo', 'create', '--help']), null);
+});
+
+test('CLI: gh pr merge --help passes without the merge gate', (t) => {
+  const r = cli(t, ['pr', 'merge', '--help']);
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('read commands are gh\'s own groups only; gh status reads', () => {
+  assert.ok(refusal(['foo', 'list']));
+  assert.equal(refusal(['status']), null);
+});
+
+test('mergePr: flag values are not the PR; only a hermes-finance PR URL', () => {
+  assert.equal(mergePr(['pr', 'merge', '118', '--match-head-commit', 'abc']), 118);
+  assert.equal(mergePr(['pr', 'merge', '118', '-R', 'synthetic/hermes-finance']), 118);
+  assert.equal(mergePr(['pr', 'merge', '--author-email', '118']), null);
+  assert.equal(mergePr(['pr', 'merge', '-A', '118', '--squash']), null);
+  assert.equal(mergePr(['pr', 'merge', 'feature/pull/118']), null);
+  assert.equal(mergePr(['pr', 'merge', 'https://github.com/evil/x/pull/118']), null);
+  assert.deepEqual(messageArgs(['pr', 'merge', '1', '--author-email=x']), { ...none, inline: ['x'] });
+});
+
+test('release: --verify-tag=… is refused; release edit --tag and release assets are refused', () => {
+  for (const a of [['release', 'create', 'v9.9.9', '--verify-tag=false'], ['release', 'edit', 'v1', '--tag', 'v9.9.9'], ['release', 'edit', 'v1', '--tag=v9.9.9'], ['release', 'create', 'v1', 'hermes.db#label']]) assert.ok(refusal(a), a.join(' '));
+  assert.equal(refusal(['release', 'create', 'v1', '--target', 'main', '-n', 'x']), null);
+});
+
+test('repo edit --add-topic is checked; --attach, --recover and --editor are refused', () => {
+  assert.deepEqual(messageArgs(['repo', 'edit', '--add-topic', 'T']), { ...none, inline: ['T'] });
+  for (const a of [['pr', 'create', '--attach', 'f#alt'], ['pr', 'create', '--recover', 'x'], ['issue', 'create', '-e'], ['pr', 'create', '-de'], ['pr', 'review', '3', '--editor']]) assert.ok(refusal(a), a.join(' '));
+});
+
+test('a separately written text value that starts with - is refused', () => {
+  assert.throws(() => messageArgs(['pr', 'create', '-l', '-t', '--body', 'S']), /=value/);
+  assert.deepEqual(messageArgs(['pr', 'comment', '1', '-F', '-']), { ...none, stdin: true });
+});
+
+test('CLI: a term wrapped across lines of a body is refused; docs/ paths are not a gh rule', (t) => {
+  const wrapped = cli(t, ['pr', 'comment', '1', '-F', '-'], 'about Zorblax\nBank today\n');
+  assert.equal(wrapped.status, 1);
+  assert.match(wrapped.stderr, /^gh stdin:2: personal data/m);
+  const docs = cli(t, ['pr', 'create', '-F', 'docs/notes.md'], '', {}, (d) => { mkdirSync(join(d, 'docs')); writeFileSync(join(d, 'docs', 'notes.md'), 'fine\n'); });
+  assert.equal(docs.status, 0, docs.stderr);
+});
+
+test('CLI pr merge refuses a --match-head-commit other than the PR head', (t) => {
+  const d = mkdtempSync(join(tmpdir(), 'gh-mhc-'));
+  t.after(() => rmSync(d, { recursive: true, force: true }));
+  writeFileSync(join(d, 'gh'), STUB_GH);
+  chmodSync(join(d, 'gh'), 0o755);
+  const env = { ...process.env, HERMES_DENYLIST: join(d, 'none'), GH_CHECKED_STDIN: join(d, 'stdin'), GH_CHECKED_REAL: join(d, 'gh') };
+  const r = spawnSync(process.execPath, [join(import.meta.dirname, '..', 'gh-checked.ts'), 'pr', 'merge', '140', '--match-head-commit', 'abc'], { cwd: d, env, encoding: 'utf8' });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /differs from the PR head/);
 });

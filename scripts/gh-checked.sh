@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installed as ~/.local/bin/gh: in a Hermes checkout, or with -R/GH_REPO naming it, gh text must pass the personal-data check first.
 set -euo pipefail
-real=${GH_CHECKED_REAL:-/opt/homebrew/bin/gh}
+real=/opt/homebrew/bin/gh
 top=$(git rev-parse --show-toplevel 2>/dev/null) || top=
 outside=
 if [ -n "$top" ] && [ -f "$top/scripts/check-personal-data.ts" ]; then

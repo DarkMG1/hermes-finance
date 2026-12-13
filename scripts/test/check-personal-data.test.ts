@@ -140,3 +140,19 @@ test('decodeText reads UTF-16 with a BOM; other NUL files give no text', () => {
   assert.equal(decodeText(Buffer.from([0x41, 0, 0x42])), '');
   assert.equal(decodeText(Buffer.from('plain')), 'plain');
 });
+
+test('a three-word term wrapped over three lines is found once; the path is the caller\'s', () => {
+  const t3 = ['Synthetic Wren Moss'];
+  assert.deepEqual(findMessagePersonalData('a Synthetic\nWren\nMoss b', t3, undefined, 'gh stdin'), [{ path: 'gh stdin', line: 3, kind: 'term', termIndex: 0 }]);
+  assert.deepEqual(findMessagePersonalData('Synthetic Wren\nMoss', t3), [{ path: 'commit message', line: 2, kind: 'term', termIndex: 0 }]);
+});
+
+test('a wrapped term whose lines are all allowlisted is not reported', () => {
+  const allow = parseAllowlist('commit message\tpaid Zorblax\ncommit message\tBank today\n');
+  assert.deepEqual(findMessagePersonalData('paid Zorblax\nBank today', terms, allow), []);
+  assert.equal(findMessagePersonalData('paid Zorblax\nBank today', terms).length, 1);
+});
+
+test('a term written with a hyphen matches its spaced forms', () => {
+  assert.equal(findPersonalData(f('a.ts', 'see zorblax bank'), ['Zorblax-Bank']).length, 1);
+});
