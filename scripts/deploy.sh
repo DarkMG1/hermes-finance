@@ -14,6 +14,11 @@ if [ -n "$(git status --porcelain)" ]; then
   exit 1
 fi
 SHA="$(git rev-parse HEAD)"
+# only what is on GitHub's main ships: a local commit with a PR-like subject cannot pass the gate
+git fetch -q origin main
+# first-parent: a merged branch's inner commit (main^2) is on main but never went through a merge on its own
+# grep reads to the end (no -q): an early exit would SIGPIPE rev-list and fail the pipeline under pipefail
+git rev-list --first-parent refs/remotes/origin/main | grep -Fx "$SHA" >/dev/null || { echo "deploy: $SHA is not on origin/main's first-parent line" >&2; exit 1; }
 echo "deploy: $SHA -> $HOST"
 
 # shellcheck disable=SC2016 # $HOME must expand on the host, not here
@@ -23,28 +28,48 @@ if [[ "$live" == */releases/"$SHA" ]]; then
   exit 1
 fi
 
+if [ -n "$live" ]; then
+  [[ "${live##*/}" =~ ^[0-9a-f]{40}$ ]] || { echo "deploy: live release ${live##*/} is not a commit sha; refusing" >&2; exit 1; }
+  gate="$(node scripts/pipeline-check.ts deploy "${live##*/}" "$SHA" 2>&1)" || { echo "$gate" >&2; exit 1; }
+  echo "$gate"
+  grep -qx 'pipeline: ok' <<<"$gate" || { echo "deploy: pipeline check did not report ok" >&2; exit 1; }
+elif [ "${HERMES_DEPLOY_FIRST:-}" = 1 ]; then
+  echo "deploy: no live release; first deploy (HERMES_DEPLOY_FIRST=1), skipping the pipeline check" >&2
+else
+  echo "deploy: no live release found; for a first deploy on a new host set HERMES_DEPLOY_FIRST=1" >&2
+  exit 1
+fi
+
 # bash reads a piped script a byte at a time, so tar gets the archive that follows the first line
+tok="$(date +%s).$$"
 {
-  echo "set -e; d=\"\$HOME/hermes/releases/$SHA.tmp\"; rm -rf \"\$d\"; mkdir -p \"\$d\"; exec tar -x -C \"\$d\""
+  # the lock and a per-deploy staging dir: a second deploy of the same sha must not wipe or cut this one's tree
+  echo "set -e; mkdir -p \"\$HOME/hermes/releases\"; exec 9>\"\$HOME/hermes/.deploy.lock\"; flock -n 9 || { echo 'deploy: another deploy is running' >&2; exit 1; }; d=\"\$HOME/hermes/releases/$SHA.tmp.$tok\"; rm -rf \"\$d\"; mkdir -p \"\$d\"; exec tar -x -C \"\$d\""
   git archive --format=tar "$SHA" package.json package-lock.json .nvmrc shared server ops
 } | "${SSH[@]}"
 
-"${SSH[@]}" "$SHA" <<'REMOTE'
+"${SSH[@]}" "$SHA" "$tok" "$live" <<'REMOTE'
 set -euo pipefail
 sha="$1"
 root="$HOME/hermes"
 rel="$root/releases/$sha"
+# held to the end: a second deploy gated against the same live release must not switch current back
+exec 9>"$root/.deploy.lock"
+flock -n 9 || { echo "deploy: another deploy is running" >&2; exit 1; }
+[ "$(readlink "$root/current" 2>/dev/null || true)" = "${3:-}" ] || { echo "deploy: current changed since the pipeline check; rerun" >&2; exit 1; }
 envfile="$HOME/.config/hermes/hermes.env"
 test -f "$envfile" || { echo "deploy: missing $envfile" >&2; exit 1; }
 # before anything changes: the service is installed and this user may restart it, so a failure later lands in the rollback
 test -f /etc/systemd/system/hermes.service || { echo "deploy: hermes.service is not installed in /etc/systemd/system (see README)" >&2; exit 1; }
 sudo -n -l /usr/bin/systemctl restart hermes.service >/dev/null || { echo "deploy: no sudo rule to restart hermes.service (see README)" >&2; exit 1; }
 
-cd "$rel.tmp"
+cd "$rel.tmp.$2"
 /usr/bin/npm ci --omit=dev --no-audit --no-fund --loglevel=error
 cd "$root"
 rm -rf "$rel"
-mv "$rel.tmp" "$rel"
+mv "$rel.tmp.$2" "$rel"
+# still under the lock: failed uploads' staging dirs
+rm -rf "$root"/releases/*.tmp.*
 
 mkdir -p "$root/data" "$root/backups"
 chmod 700 "$root/data" "$root/backups"
@@ -82,7 +107,7 @@ for _ in $(seq 1 30); do
   [ "$restarted" = 1 ] || break
   if curl -fsS -H @- "http://127.0.0.1:${port:-5010}/v1/health" 2>/dev/null <<<"authorization: Bearer $HERMES_API_TOKEN" | grep -q "\"gitSha\":\"$sha\""; then
     echo "deploy: healthy at $sha (previous: ${prev:-none})"
-    find "$root/releases" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | sort -rn | tail -n +6 | cut -d' ' -f2- | xargs -r rm -rf
+    find "$root/releases" -mindepth 1 -maxdepth 1 -type d ! -name '*.tmp.*' -printf '%T@ %p\n' | sort -rn | tail -n +6 | cut -d' ' -f2- | xargs -r rm -rf
     exit 0
   fi
   sleep 1

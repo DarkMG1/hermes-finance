@@ -1,0 +1,42 @@
+name: personal-data
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+  issue_comment:
+    types: [created, edited]
+  issues:
+    types: [opened, edited]
+  pull_request_review:
+    types: [submitted, edited]
+  pull_request_review_comment:
+    types: [created, edited]
+  push:
+  release:
+    types: [published, created, edited]
+permissions:
+  contents: read
+jobs:
+  personal-data:
+    # the denylist secret is used only on the owner's own events: anyone else's text would test guesses against it
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # head sha, not the merge ref, which does not exist for a conflicted PR; empty on other events = default checkout
+        with: { fetch-depth: 0, ref: '${{ github.event.pull_request.head.sha }}' }
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with: { node-version-file: .nvmrc }
+      - name: Scan commits and text
+        env:
+          DENYLIST_TERMS: ${{ secrets.HERMES_DENYLIST_TERMS }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          printf '%s\n' "$DENYLIST_TERMS" > "$RUNNER_TEMP/denylist"
+          # a PR runs the base branch's scanner when it has one, so a PR cannot weaken the scan of itself
+          scanner=scripts/ci-personal-data.ts
+          # a worktree failure fails the step (bash -e) instead of falling back to the PR's own scanner
+          if [ -n "$BASE_SHA" ]; then
+            git worktree add -q --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+            if [ -f "$RUNNER_TEMP/base/scripts/ci-personal-data.ts" ]; then scanner="$RUNNER_TEMP/base/scripts/ci-personal-data.ts"; fi
+          fi
+          HERMES_DENYLIST="$RUNNER_TEMP/denylist" node "$scanner"
