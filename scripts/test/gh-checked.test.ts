@@ -165,10 +165,20 @@ test('CLI adds --verify-tag to release create', (t) => {
 });
 
 test('CLI fails closed without a denylist, but only when there is text to check', () => {
-  const env = { ...process.env, HERMES_DENYLIST: join(tmpdir(), 'no-such-denylist-xyz.txt') };
+  const env = { ...process.env, HERMES_DENYLIST: join(tmpdir(), 'no-such-denylist-xyz.txt'), HERMES_ALLOWLIST: join(tmpdir(), 'no-such-allowlist-xyz.txt') };
   const run = (a: string[]) => spawnSync(process.execPath, [join(import.meta.dirname, '..', 'gh-checked.ts'), ...a], { env, encoding: 'utf8' });
   assert.equal(run(['pr', 'create', '--title', 'x']).status, 1);
   assert.equal(run(['pr', 'view', '3']).status, 0);
+});
+
+test('CLI names an unreadable denylist as unreadable, not missing', (t) => {
+  const d = mkdtempSync(join(tmpdir(), 'gh-locked-'));
+  t.after(() => rmSync(d, { recursive: true, force: true }));
+  writeFileSync(join(d, 'deny.txt'), 'x');
+  chmodSync(join(d, 'deny.txt'), 0o000);
+  const r = cli(t, ['pr', 'create', '--title', 'x'], '', { HERMES_DENYLIST: join(d, 'deny.txt') });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /denylist not found or not readable at /);
 });
 
 test('CLI refuses gist create/edit inside a checkout', (t) => {
@@ -344,7 +354,7 @@ test('CLI pr merge refuses a --match-head-commit other than the PR head', (t) =>
   t.after(() => rmSync(d, { recursive: true, force: true }));
   writeFileSync(join(d, 'gh'), STUB_GH);
   chmodSync(join(d, 'gh'), 0o755);
-  const env = { ...process.env, HERMES_DENYLIST: join(d, 'none'), GH_CHECKED_STDIN: join(d, 'stdin'), GH_CHECKED_REAL: join(d, 'gh') };
+  const env = { ...process.env, HERMES_DENYLIST: join(d, 'none'), HERMES_ALLOWLIST: join(d, 'none'), GH_CHECKED_STDIN: join(d, 'stdin'), GH_CHECKED_REAL: join(d, 'gh') };
   const r = spawnSync(process.execPath, [join(import.meta.dirname, '..', 'gh-checked.ts'), 'pr', 'merge', '140', '--match-head-commit', 'abc'], { cwd: d, env, encoding: 'utf8' });
   assert.equal(r.status, 1);
   assert.match(r.stderr, /differs from the PR head/);

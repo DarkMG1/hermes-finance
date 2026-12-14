@@ -171,8 +171,9 @@ export function formatFinding(f: Finding): string {
 export function loadLists(): { terms: string[]; allow: Set<string> } {
   const denylist =
     process.env['HERMES_DENYLIST'] ?? join(homedir(), '.config', 'hermes', 'personal-denylist.txt');
-  if (!existsSync(denylist)) throw new Error(`personal-data check: denylist not found at ${denylist}`);
-  const terms = parseDenylist(readFileSync(denylist, 'utf8'));
+  let text: string;
+  try { text = readFileSync(denylist, 'utf8'); } catch { throw new Error(`personal-data check: denylist not found or not readable at ${denylist}`); }
+  const terms = parseDenylist(text);
   if (!terms.length) throw new Error(`personal-data check: denylist at ${denylist} has no terms`);
   const allowlist =
     process.env['HERMES_ALLOWLIST'] ?? join(homedir(), '.config', 'hermes', 'personal-allowlist.txt');
