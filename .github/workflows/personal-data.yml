@@ -1,42 +1,39 @@
 name: personal-data
+# The denylist secret lives in the `personal-data` environment, which only main may use, so every run that has it is main's
+# copy of this file and of the scanner; a branch's own workflows get no secret. PR heads are fetched and read as data only.
 on:
-  pull_request:
+  pull_request_target:
+    branches: [main]
     types: [opened, edited, synchronize, reopened]
   issue_comment:
     types: [created, edited]
   issues:
     types: [opened, edited]
-  pull_request_review:
-    types: [submitted, edited]
-  pull_request_review_comment:
-    types: [created, edited]
   push:
-  release:
-    types: [published, created, edited]
+    branches: [main]
 permissions:
   contents: read
 jobs:
   personal-data:
     # the denylist secret is used only on the owner's own events: anyone else's text would test guesses against it
     if: github.actor == github.repository_owner
+    environment: personal-data
     runs-on: ubuntu-latest
     steps:
+      # the default checkout: main on every trigger, never the PR head
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        # head sha, not the merge ref, which does not exist for a conflicted PR; empty on other events = default checkout
-        with: { fetch-depth: 0, ref: '${{ github.event.pull_request.head.sha }}' }
+        with: { fetch-depth: 0 }
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with: { node-version-file: .nvmrc }
       - name: Scan commits and text
         env:
           DENYLIST_TERMS: ${{ secrets.HERMES_DENYLIST_TERMS }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          # the PR's commits into the object store only (no checkout); the scanner reads them with git rev-list/show/cat-file.
+          # the event's head sha too, so a force-push since the event cannot leave it missing
+          if [ -n "$PR" ]; then git fetch -q origin "refs/pull/$PR/head" "$HEAD_SHA"; fi
+          # an absent secret leaves an empty denylist, which the scanner fails closed on
           printf '%s\n' "$DENYLIST_TERMS" > "$RUNNER_TEMP/denylist"
-          # a PR runs the base branch's scanner when it has one, so a PR cannot weaken the scan of itself
-          scanner=scripts/ci-personal-data.ts
-          # a worktree failure fails the step (bash -e) instead of falling back to the PR's own scanner
-          if [ -n "$BASE_SHA" ]; then
-            git worktree add -q --detach "$RUNNER_TEMP/base" "$BASE_SHA"
-            if [ -f "$RUNNER_TEMP/base/scripts/ci-personal-data.ts" ]; then scanner="$RUNNER_TEMP/base/scripts/ci-personal-data.ts"; fi
-          fi
-          HERMES_DENYLIST="$RUNNER_TEMP/denylist" node "$scanner"
+          HERMES_DENYLIST="$RUNNER_TEMP/denylist" node scripts/ci-personal-data.ts

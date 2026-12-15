@@ -200,7 +200,7 @@ test('CLI outside a checkout checks only when the repo is Hermes', (t) => {
 const STUB_GH = `#!/bin/sh
 echo "$*" >> "$(dirname "$0")/gh.log"
 case "$*" in
-  *checks*) echo '[{"name":"personal-data","bucket":"pass","event":"pull_request"}]' ;;
+  *checks*) echo '[{"name":"personal-data","bucket":"pass","event":"pull_request_target"}]' ;;
   api*) echo server/a.ts ;;
   *) echo '{"state":"OPEN","headRefOid":"${'1'.repeat(40)}"}' ;;
 esac

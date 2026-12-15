@@ -59,10 +59,10 @@ test('release mode needs exactly one release ledger', () => {
 test('ghEvidence reads merged, checks and touched files from gh', () => {
   const g = ghEvidence((a) => {
     if (a[0] === 'api') return 'server/x.ts\napp-ios/x.swift\n';
-    if (a[1] === 'checks') return JSON.stringify([{ name: 'personal-data', bucket: 'pass', event: 'pull_request' }, { name: 'x', bucket: 'skipping' }]);
+    if (a[1] === 'checks') return JSON.stringify([{ name: 'personal-data', bucket: 'pass', event: 'pull_request_target' }, { name: 'x', bucket: 'skipping' }]);
     return JSON.stringify({ state: 'MERGED', headRefOid: 'abc', mergeCommit: { oid: 'm1' } });
   });
-  assert.ok(g.prMerged(5) && g.prChecksGreen(5));
+  assert.ok(g.prMerged(5) && g.prChecksGreen(140));
   assert.equal(g.prMergeCommit(5), 'm1');
   assert.deepEqual(g.prFiles(5), ['server/x.ts', 'app-ios/x.swift']);
   assert.equal(g.prHead(5), 'abc');
@@ -75,12 +75,18 @@ test('ghEvidence reads merged, checks and touched files from gh', () => {
 });
 
 test('ci needs the personal-data check itself to pass, not skip or be missing', () => {
-  const checks = (c: object[]) => ghEvidence(() => JSON.stringify(c)).prChecksGreen(5);
+  const checks = (c: object[]) => ghEvidence(() => JSON.stringify(c)).prChecksGreen(140);
   assert.ok(!checks([{ name: 'check', bucket: 'pass' }]));
   assert.ok(!checks([{ name: 'check', bucket: 'pass' }, { name: 'personal-data', bucket: 'skipping' }]));
-  assert.ok(checks([{ name: 'check', bucket: 'pass' }, { name: 'personal-data', bucket: 'pass', event: 'pull_request' }]));
+  assert.ok(checks([{ name: 'check', bucket: 'pass' }, { name: 'personal-data', bucket: 'pass', event: 'pull_request_target' }]));
   // a passing push run does not stand in for the PR's own run
-  assert.ok(!checks([{ name: 'personal-data', bucket: 'pass', event: 'push' }, { name: 'personal-data', bucket: 'skipping', event: 'pull_request' }]));
+  assert.ok(!checks([{ name: 'personal-data', bucket: 'pass', event: 'push' }, { name: 'personal-data', bucket: 'skipping', event: 'pull_request_target' }]));
+  // nor does a same-named job a branch's own workflow adds on pull_request
+  assert.ok(!checks([{ name: 'personal-data', bucket: 'pass', event: 'pull_request' }]));
+  // PRs before the cutoff ran the old workflow on pull_request, and stay green for deploy and release
+  const at = (pr: number, event: string) => ghEvidence(() => JSON.stringify([{ name: 'personal-data', bucket: 'pass', event }])).prChecksGreen(pr);
+  assert.ok(at(119, 'pull_request') && !at(119, 'pull_request_target'));
+  assert.ok(at(120, 'pull_request_target') && !at(120, 'pull_request'));
 });
 
 test('prFiles pages through every changed file, old names of renames included', () => {
