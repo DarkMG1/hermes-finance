@@ -29,6 +29,24 @@ test('the current lockfile passes the personal-data rules', () => {
   assert.deepEqual(findPersonalData([{ path: 'package-lock.json', content: read('package-lock.json') }], terms), []);
 });
 
+test('only main\'s copy of the personal-data workflow and scanner gets the denylist secret, and runs no head code', () => {
+  const w = read('.github/workflows/personal-data.yml');
+  const on = w.slice(w.indexOf('\non:'), w.indexOf('\npermissions:'));
+  // each trigger runs main's copy: PRs into main by pull_request_target, issue events on the default branch, pushes to main
+  assert.deepEqual([...on.matchAll(/^ {2}(\w+):/gm)].map((m) => m[1]), ['pull_request_target', 'issue_comment', 'issues', 'push']);
+  assert.match(on, /pull_request_target:\n {4}branches: \[main\]/);
+  assert.match(on, /push:\n {4}branches: \[main\]/);
+  // the secret lives in an environment only main may use, so a branch's own workflow cannot read it
+  assert.match(w, /^ {4}environment: personal-data$/m);
+  // the default checkout (main) only; the head is fetched as data, nothing installed, no event text spliced into the shell
+  assert.doesNotMatch(w, /\bref:|npm|worktree|head\.ref/);
+  // the head sha appears only as the object to fetch
+  assert.deepEqual(w.match(/^.*head\.sha.*$/gm), ['          HEAD_SHA: ${{ github.event.pull_request.head.sha }}']);
+  const run = w.slice(w.indexOf('run: |'));
+  assert.doesNotMatch(run, /\$\{\{/);
+  assert.match(run, /^ +HERMES_DENYLIST=\S+ node scripts\/ci-personal-data\.ts$/m);
+});
+
 test('gitleaks stdin scans the current lockfile and detects a synthetic credential in lockfile JSON', (t) => {
   const args = ['stdin', '--no-banner', '--redact', '--log-level', 'error'];
   const clean = spawnSync('gitleaks', args, { encoding: 'utf8', input: read('package-lock.json') });

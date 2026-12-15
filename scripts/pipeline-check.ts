@@ -28,9 +28,9 @@ export function ghEvidence(run: (args: string[]) => string = sh('gh')): Evidence
     },
     prMerged: (pr) => json(pr, 'view', 'state').state === 'MERGED',
     prChecksGreen(pr) {
-      // the PR's own personal-data run (the push trigger adds another on the same head)
+      // the PR's own personal-data run: main's workflow, never a same-named job a branch adds on pull_request
       const checks = json(pr, 'checks', 'name,bucket,event') as { name: string; bucket: string; event: string }[];
-      return checks.some((c) => c.name === 'personal-data' && c.event === 'pull_request' && c.bucket === 'pass') && checks.every((c) => c.bucket === 'pass' || c.bucket === 'skipping');
+      return checks.some((c) => c.name === 'personal-data' && c.event === 'pull_request_target' && c.bucket === 'pass') && checks.every((c) => c.bucket === 'pass' || c.bucket === 'skipping');
     },
     // gh pr view --json files stops at 100 files; a renamed file counts at its old path too
     prFiles: (pr) =>

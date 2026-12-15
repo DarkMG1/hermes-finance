@@ -1,15 +1,13 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { findMessagePersonalData, formatFinding, loadLists } from './check-personal-data.ts';
-import { scanCommit, scanTag } from './pre-push.ts';
+import { scanCommit } from './pre-push.ts';
 
 type Texts = { path: string; content: string }[];
 type Ev = {
   pull_request?: { title?: unknown; body?: unknown; head?: { ref?: unknown; sha?: unknown }; base?: { sha?: unknown } };
   issue?: { title?: unknown; body?: unknown };
   comment?: { body?: unknown };
-  review?: { body?: unknown };
-  release?: { name?: unknown; body?: unknown; tag_name?: unknown };
   ref?: unknown; before?: unknown; after?: unknown; deleted?: unknown; forced?: unknown;
   repository?: { default_branch?: unknown };
 };
@@ -20,16 +18,14 @@ export function eventTexts(event: unknown): { texts: Texts; range: [string, stri
   const e = event as Ev;
   let pairs: [string, unknown][];
   let range: [string, string] | null = null;
-  // comment and review events also carry pull_request/issue, so they are matched first
+  // comment events also carry issue, so they are matched first
   if (e.comment) pairs = [['comment', e.comment.body]];
-  else if (e.review) pairs = [['review', e.review.body]];
   else if (e.pull_request) {
     const { title, body, head, base } = e.pull_request;
     if (typeof head?.ref !== 'string' || typeof head.sha !== 'string' || typeof base?.sha !== 'string') throw bad('pull_request lacks head or base');
     pairs = [['PR title', title], ['PR body', body], ['branch name', head.ref]];
     range = [base.sha, head.sha];
   } else if (e.issue) pairs = [['issue title', e.issue.title], ['issue body', e.issue.body]];
-  else if (e.release) pairs = [['release name', e.release.name], ['release notes', e.release.body], ['tag name', e.release.tag_name]];
   else if (typeof e.ref === 'string') {
     // a push: the ref name, and the commits it adds; a new or force-pushed ref (whose old tip the clone may lack): those not on the default branch
     const { before, after, deleted } = e;
@@ -48,9 +44,6 @@ export function scanEvent(event: unknown, git: (a: string[]) => string, terms: s
   const { texts, range } = eventTexts(event); // no allowlist in CI
   const out = texts.flatMap((t) => findMessagePersonalData(t.content, terms, undefined, t.path).map(formatFinding));
   if (range) for (const sha of git(['rev-list', `${range[0]}..${range[1]}`]).split('\n').filter(Boolean)) out.push(...scanCommit(sha, git, terms, undefined, true, false));
-  // an annotated tag's tagger and message, as pre-push scans them
-  const e = event as Ev;
-  if (typeof e.ref === 'string' && e.ref.startsWith('refs/tags/') && e.deleted !== true && typeof e.after === 'string') out.push(...scanTag(e.after, git, terms).out);
   return out;
 }
 

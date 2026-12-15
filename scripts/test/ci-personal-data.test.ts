@@ -24,9 +24,8 @@ test('issue_comment yields comment body', () => {
   assert.deepEqual(eventTexts({ comment: { body: 'hi' }, issue: { title: 'x' } }), { texts: [{ path: 'comment', content: 'hi' }], range: null });
 });
 
-test('issue, review and review comment events yield their text, no range', () => {
+test('issue and comment events yield their text, no range', () => {
   assert.deepEqual(eventTexts({ issue: { title: 'a', body: 'b' } }).texts.map((t) => t.path), ['issue title', 'issue body']);
-  assert.deepEqual(eventTexts({ review: { body: 'r' }, pull_request: {} }), { texts: [{ path: 'review', content: 'r' }], range: null });
   assert.equal(eventTexts({ comment: { body: 'c' }, pull_request: {} }).range, null);
 });
 
@@ -89,23 +88,8 @@ test('push events: ref name and the pushed range; a new ref is ranged from the d
   assert.throws(() => eventTexts({ ref: 'refs/heads/x' }), /malformed event/);
 });
 
-test('release events: name, notes and tag name', () => {
-  const r = eventTexts({ release: { name: 'N', body: 'about Zorblax Bank', tag_name: 'v1.0.0' } });
-  assert.deepEqual(r.texts.map((x) => x.path), ['release name', 'release notes', 'tag name']);
-  assert.equal(r.range, null);
-  assert.deepEqual(scanEvent({ release: { name: 'N', body: 'about Zorblax Bank', tag_name: 'v1.0.0' } }, () => '', terms), ['release notes:1: personal data (term #0)']);
-});
-
 test('a force-push is ranged from the default branch (the old tip may be missing)', () => {
   assert.deepEqual(eventTexts(push({ forced: true })).range, ['refs/remotes/origin/main', 'h']);
-});
-
-test('a pushed annotated tag has its tagger and message scanned', (t) => {
-  const { git, commit } = repo(t);
-  const base = commit('one\n');
-  git(['-c', 'tag.gpgsign=false', '-c', 'user.name=Synthetic Quill', '-c', 'user.email=synthetic@example.com', 'tag', '-a', 'rel', '-m', 'notes about Zorblax\nBank']);
-  const tag = git(['rev-parse', 'rel']).trim();
-  assert.deepEqual(scanEvent(push({ ref: 'refs/tags/rel', before: base, after: tag }), git, terms), ['tag message:2: personal data (term #0)']);
 });
 
 test('a force-push to the default branch fails closed (it would scan nothing)', () => {
