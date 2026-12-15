@@ -252,8 +252,11 @@ function fit(e: Entry, deps: Deps, input: Record<string, unknown>, today: string
     while (s.length > RESULT_MAX && arrays().length) {
       const k = arrays().sort((x, y) => (obj[y] as unknown[]).length - (obj[x] as unknown[]).length)[0]!;
       const a = obj[k] as unknown[];
-      const n = Math.floor(a.length * 0.8);
-      obj[k] = k === 'points' || k === 'messages' ? a.slice(a.length - n) : a.slice(0, n);
+      // a lone entry (one person's open charges) keeps itself and gives up its own list first
+      const one = a.length === 1 && a[0] && typeof a[0] === 'object' ? a[0] as Record<string, unknown> : null;
+      const inner = one && ARRAY_KEYS.find((x) => Array.isArray(one[x]) && (one[x] as unknown[]).length);
+      const n = Math.floor(((inner ? one[inner] : a) as unknown[]).length * 0.8);
+      obj[k] = inner ? [{ ...one, [inner]: (one[inner] as unknown[]).slice(0, n) }] : k === 'points' || k === 'messages' ? a.slice(a.length - n) : a.slice(0, n);
       s = JSON.stringify(obj);
     }
     if (s.length <= RESULT_MAX) return s;

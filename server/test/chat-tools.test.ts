@@ -190,6 +190,15 @@ test('open_items matches the person screen and lists only people with something 
   assert.equal(toolLabel('open_items', {}), 'Open IOUs');
 });
 
+test('open_items over the cap keeps a lone person and trims their charges', () => {
+  const { deps, db } = setup();
+  for (let i = 0; i < 300; i++) seedTxn(db, { id: `o${i}`, accountId: 'a1', date: '2026-03-06', amountCents: -2000, personId: 'p1', payee: 'SYNTHETIC CONCERT' });
+  const out = call(deps, 'open_items', {});
+  assert.equal(out.truncated, true);
+  assert.equal(out.items.length, 1);
+  assert.ok(out.items[0].items.length > 0 && out.items[0].items.length < 300, String(out.items[0].items.length));
+});
+
 test('profile tools match the profile functions and never write', () => {
   const { deps, db, today } = setup();
   db.prepare("INSERT INTO jobs (id, employer, status, created_at, updated_at) VALUES ('j1', 'SYNTHETIC EMPLOYER', 'current', 'x', 'x')").run();
@@ -484,9 +493,10 @@ test('bank and reader text is always capped and flagged, owner notes stay whole,
 test('an oversized page is re-run with half the limit each time', () => {
   const { deps, db } = setup();
   for (let i = 0; i < 300; i++) seedTxn(db, { id: `m${String(i).padStart(3, '0')}`, accountId: 'a1', date: '2026-02-01', amountCents: -100, payee: 'SYNTHETIC GROCER WITH A LONG NAME' });
-  const r = JSON.parse(runTool(deps, 'transactions', { limit: 200, from: '2026-02-01', to: '2026-02-01' }).content);
+  // rows of ~460 characters: 150 halves to 75 (too big) then 37; a 0.8 step would stop at 38
+  const r = JSON.parse(runTool(deps, 'transactions', { limit: 150, from: '2026-02-01', to: '2026-02-01' }).content);
   assert.equal(r.truncated, true);
-  assert.ok([100, 50, 25, 12, 6, 3, 1].includes(r.transactions.length), String(r.transactions.length));
+  assert.equal(r.transactions.length, 37);
   const next = JSON.parse(runTool(deps, 'transactions', { limit: 200, from: '2026-02-01', to: '2026-02-01', cursor: r.nextCursor }).content);
   const last = Number(r.transactions.at(-1).id.slice(1));
   assert.equal(next.transactions[0].id, `m${String(last - 1).padStart(3, '0')}`, 'the next page starts right after the last row returned');
