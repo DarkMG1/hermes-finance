@@ -20,7 +20,7 @@ const itemLimitReached = (deps: Deps) =>
 
 function bankById(deps: Deps, itemId: string) {
   const b = listBanks(deps).find((x) => x.itemId === itemId);
-  if (!b) throw new Error('item vanished');
+  if (!b) throw new ApiError(404, 'NOT_FOUND', 'bank not found');
   return b;
 }
 

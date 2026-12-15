@@ -236,7 +236,8 @@ test('open years switch on Apr 15', () => {
 
 test('empty year', () => {
   const { deps } = makeTestDeps();
-  const p = project(deps, 2030, TODAY);
+  assert.throws(() => project(deps, 2028, TODAY), /year: at most next year/);
+  const p = project(deps, 2030, '2029-03-15');
   assert.deepEqual(p.returns.map((r) => [r.jurisdiction, r.taxCents, r.withheldCents, r.balanceCents]), [['federal', 0, 0, 0]]);
   assert.equal(p.combinedBalanceCents, 0);
   assert.deepEqual(p.figures, { federalYear: 2027, fallback: true });

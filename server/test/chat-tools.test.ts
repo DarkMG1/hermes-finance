@@ -149,17 +149,15 @@ test('a cut net worth history keeps the newest points', () => {
   assert.ok(got.points.length < full.points.length);
 });
 
-test('a single transaction over the cap is delivered with its amounts and shortened text, and the cursor goes on from it', () => {
+test('a transaction with very long text is delivered with its amounts and its text cut, on the same page as the rest', () => {
   const { deps, db } = setup();
   seedTxn(db, { id: 'huge', accountId: 'a1', date: '2026-02-02', amountCents: -4321, payee: 'SYNTHETIC GROCER', bankDescription: 'SYNTHETIC '.repeat(3000) });
   seedTxn(db, { id: 'older', accountId: 'a1', date: '2026-02-01', amountCents: -100, payee: 'SYNTHETIC GROCER' });
   const first = JSON.parse(runTool(deps, 'transactions', { to: '2026-02-28', limit: 200 }).content);
-  assert.equal(first.truncated, true);
-  assert.deepEqual(first.transactions.map((t: { id: string }) => t.id), ['huge']);
+  assert.deepEqual(first.transactions.map((t: { id: string }) => t.id), ['huge', 'older']);
   assert.equal(first.transactions[0].amountCents, -4321);
-  assert.ok(first.transactions[0].bankDescription.length < 600);
-  const next = JSON.parse(runTool(deps, 'transactions', { to: '2026-02-28', limit: 200, cursor: first.nextCursor }).content);
-  assert.deepEqual(next.transactions.map((t: { id: string }) => t.id), ['older']);
+  assert.equal(first.transactions[0].bankDescription.length, 501);
+  assert.equal(first.truncated, true);
 });
 
 test('show_chart validates its input and returns only shown; its label names the title', () => {
@@ -467,4 +465,67 @@ test('investment_activity says which rows the owner imported', () => {
   ins.run('own', -42000, 'broker');
   const rows = (call(deps, 'investment_activity', {}, UNLOCKED) as { transactions: { id: string; imported: boolean; cashCents: number }[] }).transactions;
   assert.deepEqual(rows.map((r) => [r.id, r.imported, r.cashCents]).sort(), [['match', false, 420], ['own', true, 42000]]);
+});
+
+test('bank and reader text is always capped and flagged, owner notes stay whole, and every string loses its control characters', () => {
+  const { deps, db } = setup();
+  db.prepare('UPDATE transactions SET notes = ?, payee = ? WHERE id = ?').run('A'.repeat(1200), 'SYNTHETIC\u0007 GROCER\u001b\r\n\tX', 't1');
+  const whole = JSON.parse(runTool(deps, 'transaction', { id: 't1' }).content);
+  assert.deepEqual([whole.truncated, whole.notes, whole.payee], [undefined, 'A'.repeat(1200), 'SYNTHETIC GROCER\n\tX']);
+  db.prepare('UPDATE transactions SET bank_description = ? WHERE id = ?').run('B'.repeat(800), 't1');
+  const cut = JSON.parse(runTool(deps, 'transaction', { id: 't1' }).content);
+  assert.deepEqual([cut.truncated, cut.bankDescription, cut.notes.length], [true, `${'B'.repeat(500)}…`, 1200]);
+  assert.match(cut.cutNote, /cut/);
+  db.prepare("INSERT INTO jobs (id, employer, note, status, created_at, updated_at) VALUES ('j1', ?, ?, 'current', 'x', 'x')").run('E'.repeat(800), 'N'.repeat(1200));
+  const jobs = call(deps, 'jobs', {}, UNLOCKED);
+  assert.deepEqual([jobs.truncated, jobs.items[0].employer, jobs.items[0].note], [true, `${'E'.repeat(500)}…`, 'N'.repeat(1200)]);
+});
+
+test('an oversized page is re-run with half the limit each time', () => {
+  const { deps, db } = setup();
+  for (let i = 0; i < 300; i++) seedTxn(db, { id: `m${String(i).padStart(3, '0')}`, accountId: 'a1', date: '2026-02-01', amountCents: -100, payee: 'SYNTHETIC GROCER WITH A LONG NAME' });
+  const r = JSON.parse(runTool(deps, 'transactions', { limit: 200, from: '2026-02-01', to: '2026-02-01' }).content);
+  assert.equal(r.truncated, true);
+  assert.ok([100, 50, 25, 12, 6, 3, 1].includes(r.transactions.length), String(r.transactions.length));
+  const next = JSON.parse(runTool(deps, 'transactions', { limit: 200, from: '2026-02-01', to: '2026-02-01', cursor: r.nextCursor }).content);
+  const last = Number(r.transactions.at(-1).id.slice(1));
+  assert.equal(next.transactions[0].id, `m${String(last - 1).padStart(3, '0')}`, 'the next page starts right after the last row returned');
+});
+
+test('the tax tools refuse a year past next year; a what-if move must fall in its year', () => {
+  const { deps } = setup();
+  assert.match(runTool(deps, 'tax_projection', { year: 2100 }, UNLOCKED).content, /next year/);
+  assert.match(runTool(deps, 'tax_what_if', { year: 2028, change: {} }, UNLOCKED).content, /next year/);
+  assert.equal(runTool(deps, 'tax_projection', { year: 2027 }, UNLOCKED).isError, false);
+  const moved = runTool(deps, 'tax_what_if', { year: 2027, change: { scenario: { moveDate: '2028-02-01', moveTo: 'XA' } } }, UNLOCKED);
+  assert.deepEqual([moved.isError, JSON.parse(moved.content).error], [true, 'change.scenario.moveDate: must be within the year']);
+});
+
+test('a result keeps its own note when it is cut; an oversized result cuts owner notes to 500 before 100', () => {
+  const { deps, db } = setup();
+  db.prepare("INSERT INTO jobs (id, employer, note, status, created_at, updated_at) VALUES ('j1', ?, ?, 'current', 'x', 'x')").run('E'.repeat(800), 'N'.repeat(300));
+  assert.equal(call(deps, 'jobs', { id: 'j1' }, UNLOCKED).note, 'N'.repeat(300));
+  const own = call(deps, 'tax_reference', { year: 2031 }, UNLOCKED);
+  assert.equal(own.note, 'no 2031 figures in Hermes yet');
+  db.prepare("UPDATE jobs SET note = ? WHERE id = 'j1'").run('N'.repeat(30_000));
+  assert.ok(runTool(deps, 'jobs', { id: 'j1' }, UNLOCKED).content.length <= RESULT_MAX);
+  assert.equal(call(deps, 'jobs', { id: 'j1' }, UNLOCKED).note, `${'N'.repeat(500)}…`, 'an oversized job note is cut, to 500 first');
+});
+
+test('the tax tools say how far ahead they go', () => {
+  for (const n of ['tax_projection', 'tax_what_if']) assert.match(TOOLS.find((t) => t.name === n)!.description, /at most next year/);
+});
+
+test('a list result over the cap shortens owner notes, 500 then 100, before dropping anything', () => {
+  const { deps, db } = setup();
+  const ins = db.prepare("INSERT INTO jobs (id, employer, note, status, created_at, updated_at) VALUES (?, 'SYNTHETIC EMPLOYER', ?, 'current', 'x', 'x')");
+  for (let i = 0; i < 9; i++) ins.run(`j${i}`, 'N'.repeat(2000));
+  const out = call(deps, 'jobs', {}, UNLOCKED);
+  assert.equal(out.truncated, true);
+  assert.equal(out.items.length, 9);
+  assert.ok(out.items.every((j: { note: string }) => j.note === `${'N'.repeat(500)}…`));
+  for (let i = 9; i < 30; i++) ins.run(`j${i}`, 'N'.repeat(2000));
+  const more = call(deps, 'jobs', {}, UNLOCKED);
+  assert.equal(more.items.length, 30);
+  assert.ok(more.items.every((j: { note: string }) => j.note === `${'N'.repeat(100)}…`), 'past the cap at 500: cut to 100');
 });
