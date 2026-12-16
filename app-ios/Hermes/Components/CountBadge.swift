@@ -6,7 +6,7 @@ struct CountBadge: View {
 
     var body: some View {
         if count > 0 {
-            Text("\(count)").font(.caption2).foregroundStyle(.white)
+            Text("\(count)").textStyle(.caption2, color: Palette.onAccent)
                 .padding(.horizontal, Space.xs).background(Palette.accent, in: Capsule())
         }
     }

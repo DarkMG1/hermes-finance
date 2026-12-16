@@ -30,10 +30,7 @@ public struct PatchTransactionBody: Encodable, Sendable, Equatable {
         self.date = date
     }
 
-    public var isEmpty: Bool {
-        categoryId == .unchanged && payee == .unchanged && notes == .unchanged && personId == .unchanged && paidByPersonId == .unchanged
-            && repaymentDismissed == nil && date == .unchanged
-    }
+    public var isEmpty: Bool { self == Self() }
 
     private enum Keys: String, CodingKey { case categoryId, payee, notes, personId, paidByPersonId, repaymentDismissed, date }
 
@@ -41,8 +38,7 @@ public struct PatchTransactionBody: Encodable, Sendable, Equatable {
         var container = encoder.container(keyedBy: Keys.self)
         for (key, update) in [(Keys.categoryId, categoryId), (.payee, payee), (.notes, notes), (.personId, personId), (.paidByPersonId, paidByPersonId),
                               (.date, date)] {
-            guard case .set(let value) = update else { continue }
-            if let value { try container.encode(value, forKey: key) } else { try container.encodeNil(forKey: key) }
+            if case .set(let value) = update { try container.encode(value, forKey: key) }
         }
         try container.encodeIfPresent(repaymentDismissed, forKey: .repaymentDismissed)
     }
@@ -72,7 +68,7 @@ public struct PatchAccountBody: Encodable, Sendable, Equatable {
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: Keys.self)
-        if let name { try container.encode(name, forKey: .name) } else { try container.encodeNil(forKey: .name) }
+        try container.encode(name, forKey: .name)
     }
 }
 
@@ -102,7 +98,7 @@ public struct SplitLineBody: Encodable, Sendable, Equatable {
         var container = encoder.container(keyedBy: Keys.self)
         try container.encodeIfPresent(id, forKey: .id)
         try container.encode(amountCents, forKey: .amountCents)
-        if let categoryId { try container.encode(categoryId, forKey: .categoryId) } else { try container.encodeNil(forKey: .categoryId) }
+        try container.encode(categoryId, forKey: .categoryId)
         try container.encodeIfPresent(notes, forKey: .notes)
         try container.encode(personId, forKey: .personId)
         try container.encode(payee, forKey: .payee)
@@ -124,16 +120,10 @@ public struct PatchSplitLineBody: Encodable, Sendable, Equatable {
         self.notes = notes
     }
 
-    public var isEmpty: Bool { payee == .unchanged && categoryId == .unchanged && personId == .unchanged && notes == .unchanged }
-
-    private enum Keys: String, CodingKey { case payee, categoryId, personId, notes }
+    public var isEmpty: Bool { self == Self() }
 
     public func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: Keys.self)
-        for (key, update) in [(Keys.payee, payee), (.categoryId, categoryId), (.personId, personId), (.notes, notes)] {
-            guard case .set(let value) = update else { continue }
-            if let value { try container.encode(value, forKey: key) } else { try container.encodeNil(forKey: key) }
-        }
+        try PatchTransactionBody(categoryId: categoryId, payee: payee, notes: notes, personId: personId).encode(to: encoder)
     }
 }
 
@@ -256,9 +246,7 @@ public struct PatchPersonBody: Encodable, Sendable, Equatable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: Keys.self)
         try container.encodeIfPresent(name, forKey: .name)
-        if case .set(let value) = matchText {
-            if let value { try container.encode(value, forKey: .matchText) } else { try container.encodeNil(forKey: .matchText) }
-        }
+        if case .set(let value) = matchText { try container.encode(value, forKey: .matchText) }
         try container.encodeIfPresent(archived, forKey: .archived)
     }
 }

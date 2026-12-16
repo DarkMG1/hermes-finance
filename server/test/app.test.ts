@@ -124,6 +124,21 @@ test('API responses are marked no-store', async () => {
   for (const [url, headers] of [['/v1/accounts', AUTH], ['/v1/health', {}]] as const) {
     const res = await app.inject({ method: 'GET', url, headers });
     assert.equal(res.headers['cache-control'], 'no-store', url);
+    assert.equal(res.headers['x-content-type-options'], 'nosniff', url);
+  }
+});
+
+test('ordinary errors carry both response headers and never echo parser details', async () => {
+  const app = buildApp(makeTestDeps().deps);
+  for (const [headers, status, body] of [
+    [{}, 401, { code: 'UNAUTHORIZED', message: 'missing or invalid token' }],
+    [AUTH, 400, { code: 'INVALID_REQUEST', message: 'invalid request' }],
+  ] as const) {
+    const res = await app.inject({ method: 'POST', url: '/v1/transactions', headers: { ...headers, 'content-type': 'application/json' }, payload: '{' });
+    assert.equal(res.statusCode, status);
+    assert.deepEqual(res.json(), body);
+    assert.equal(res.headers['cache-control'], 'no-store');
+    assert.equal(res.headers['x-content-type-options'], 'nosniff');
   }
 });
 

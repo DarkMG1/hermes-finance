@@ -13,6 +13,18 @@ func formats(cents: Int, expected: String) {
     #expect(Money.format(-300, showPlus: true) == "\u{2212}$3.00")
 }
 
+@Test func moneyBoundariesStayExact() {
+    #expect(Money.format(Int.min) == "−$92,233,720,368,547,758.08")
+    #expect(Money.format(Int.max, showPlus: true) == "+$92,233,720,368,547,758.07")
+    #expect(Money.format(0, showPlus: true) == "$0.00")
+    for cents in [1, 9, 99, 100, 1_000_000_000, 99_999_999_999] {
+        #expect(Money.parse(Money.format(cents)) == cents)
+    }
+    #expect(Money.parse("$1,000.") == 100_000)
+    #expect(Money.parse(".01") == 1)
+    #expect(Money.parse(String(repeating: "9", count: 100_000)) == nil)
+}
+
 @Test(arguments: [
     ("12", 1200), ("12.3", 1230), ("12.34", 1234), (".5", 50), ("1,234.50", 123_450), ("$7", 700), (" 8.00 ", 800), ("0", 0), ("0.07", 7),
 ])

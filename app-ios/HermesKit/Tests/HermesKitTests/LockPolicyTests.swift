@@ -54,3 +54,29 @@ import Testing
     session.set("t")
     #expect(await session.value() == "t")
 }
+
+@Test func cancellationBeforeAuthorizationDoesNotSendAWrite() async {
+    let transport = FakeTransport([FakeTransport.json(200, "{}")])
+    let client = APIClient(baseURL: testBase, token: "t", transport: transport)
+    let write = Task {
+        withUnsafeCurrentTask { $0?.cancel() }
+        try await client.deleteTransaction(id: "t1", idempotencyKey: "k")
+    }
+    await #expect(throws: ClientError.self) { try await write.value }
+    #expect(transport.requests.isEmpty)
+}
+
+@Test func multipleWaitersSurviveRelockAndSignOutIsTerminal() async {
+    let token = SessionToken()
+    let waiters = (0..<16).map { _ in Task { await token.value() } }
+    token.set(nil)
+    token.set("first")
+    for waiter in waiters { #expect(await waiter.value == "first") }
+    token.set(nil)
+    let locked = Task { await token.value() }
+    token.end()
+    token.end()
+    token.set("second")
+    #expect(await locked.value == nil)
+    #expect(await token.value() == nil)
+}

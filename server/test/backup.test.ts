@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -30,6 +30,17 @@ test('backupName is a sortable UTC stamp', () => {
   assert.equal(backupName(new Date('2026-10-08T03:45:07.123Z')), 'hermes-20261008T034507Z.db.age');
 });
 
+test('prune respects the exact 48-hour cutoff and separate day and month limits', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hermes-prune-'));
+  const names = ['20240302T000000', '20240229T000001', '20240229T000000', '20240131T235959', '20240101T000000']
+    .map((stamp) => `hermes-${stamp}Z.db.age`);
+  for (const n of names) writeFileSync(join(dir, n), '');
+  const now = new Date('2024-03-02T00:00:00Z');
+  assert.deepEqual(pruneBackups(dir, 1, 3, now), [names[2], names[4]]);
+  assert.deepEqual(pruneBackups(dir, 0, 0, now), [names[3]]);
+  assert.deepEqual(readdirSync(dir).sort().reverse(), names.slice(0, 2));
+});
+
 test('backup of a live WAL database round-trips through age and restore', async () => {
   const { dir, out, file, identity } = await liveDbWithBackup();
   assert.equal(file, join(out, 'hermes-20261008T034500Z.db.age'));
@@ -50,6 +61,65 @@ test('restore refuses to overwrite an existing file and leaves it untouched', as
   writeFileSync(target, 'keep');
   assert.throws(() => restoreBackup({ archive: file, identity, out: target }), /refusing to overwrite/);
   assert.equal(readFileSync(target, 'utf8'), 'keep');
+});
+
+test('restore leaves another restore in progress alone', async () => {
+  const { dir, file, identity } = await liveDbWithBackup();
+  const out = join(dir, 'restored.db');
+  writeFileSync(`${out}.partial`, 'in progress');
+  assert.throws(() => restoreBackup({ archive: file, identity, out }));
+  assert.equal(readFileSync(`${out}.partial`, 'utf8'), 'in progress');
+  assert.equal(existsSync(out), false);
+});
+
+test('restore refuses a leftover SQLite log at either destination', async () => {
+  const { deps, dir, file, identity } = await liveDbWithBackup();
+  deps.db.prepare("UPDATE transactions SET amount_cents = -2 WHERE id = 't1'").run();
+  for (const suffix of ['-wal', '.partial-wal', '-shm', '-journal']) {
+    const out = join(dir, `restore${suffix}.db`);
+    copyFileSync(`${deps.config.dbPath}-wal`, out + suffix);
+    assert.throws(() => restoreBackup({ archive: file, identity, out }), /refusing to overwrite/);
+    assert.ok(existsSync(out + suffix) && !existsSync(out) && !existsSync(out + '.partial'));
+  }
+});
+
+test('a second backup in the same second cannot claim or clean the first copy', async () => {
+  const { deps } = makeTestDeps();
+  const dir = mkdtempSync(join(tmpdir(), 'hermes-backup-'));
+  const { recipient } = ageKeys(dir);
+  const opts = { dbPath: deps.config.dbPath, dir, recipient, now: deps.now() };
+  const first = createBackup(opts);
+  const second = createBackup(opts);
+  const results = await Promise.allSettled([first, second]);
+  assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected']);
+  assert.deepEqual(readdirSync(dir).sort(), [backupName(opts.now), 'identity.txt']);
+  const final = join(dir, backupName(opts.now));
+  const archive = readFileSync(final);
+  await assert.rejects(createBackup(opts), /already exists/);
+  assert.deepEqual(readFileSync(final), archive);
+});
+
+test('backup refuses to overwrite an active encryption output', async () => {
+  const { deps } = makeTestDeps();
+  const dir = mkdtempSync(join(tmpdir(), 'hermes-backup-'));
+  const { recipient } = ageKeys(dir);
+  const partial = join(dir, backupName(deps.now()) + '.partial');
+  writeFileSync(partial, 'in progress');
+  await assert.rejects(createBackup({ dbPath: deps.config.dbPath, dir, recipient, now: deps.now() }));
+  assert.equal(readFileSync(partial, 'utf8'), 'in progress');
+});
+
+test('stale files without a Hermes archive name survive backup cleanup', async () => {
+  const { deps } = makeTestDeps();
+  const dir = mkdtempSync(join(tmpdir(), 'hermes-backup-'));
+  const { recipient } = ageKeys(dir);
+  const other = ['synthetic.partial', 'synthetic.tmp-db', 'synthetic.tmp-db-wal'];
+  for (const name of other) {
+    writeFileSync(join(dir, name), 'keep');
+    utimesSync(join(dir, name), 1, 1);
+  }
+  await createBackup({ dbPath: deps.config.dbPath, dir, recipient, now: deps.now() });
+  for (const name of other) assert.equal(readFileSync(join(dir, name), 'utf8'), 'keep');
 });
 
 test('restore with the wrong identity fails and leaves no output behind', async () => {

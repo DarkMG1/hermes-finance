@@ -37,6 +37,19 @@ private func referenceReader(_ transport: ReferenceTransport, directory: URL) ->
     Reader(client: APIClient(baseURL: testBase, token: "t", transport: transport), cache: ResponseCache(directory: directory))
 }
 
+@MainActor @Test func cancelledRefreshDoesNotSwallowTheNextLaunch() async {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let client = APIClient(baseURL: testBase, token: "t", transport: FakeTransport([]))
+    let reader = Reader(client: client, cache: ResponseCache(directory: root))
+    let refresh = ReferenceDataRefresh()
+    let first = refresh.request(using: reader, coalescing: true)
+    first.cancel()
+    #expect(await first.value == nil)
+    let next = await refresh.request(using: reader, coalescing: true).value
+    #expect(next != nil)
+}
+
 @Test(.timeLimit(.minutes(1))) func supersededReadersCannotOverwriteNewestOfflineResponse() async throws {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }

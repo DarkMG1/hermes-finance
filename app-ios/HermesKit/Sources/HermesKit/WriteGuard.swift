@@ -12,10 +12,10 @@ public struct WriteGuard: Sendable {
         key = makeKey()
     }
 
-    /// After an unknown outcome, 401 or a reused-key conflict says nothing about whether the first attempt committed.
+    // A rejected retry can fail before the server checks the original key.
     private static func mayHideEarlierCommit(_ error: ClientError) -> Bool {
         guard case .api(let status, let body) = error else { return false }
-        return status == 401 || (status == 409 && body.code == "IDEMPOTENCY_KEY_REUSED")
+        return status == 401 || status == 408 || status == 429 || (status == 409 && body.code == "IDEMPOTENCY_KEY_REUSED")
     }
 
     public mutating func didSucceed() {

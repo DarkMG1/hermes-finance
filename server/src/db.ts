@@ -18,7 +18,7 @@ export function openDb(path: string): Db {
 
 export function migrate(db: Db): number {
   db.exec('CREATE TABLE IF NOT EXISTS migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)');
-  const applied = new Set(db.prepare('SELECT version FROM migrations').all().map((r) => (r as { version: number }).version));
+  const applied = new Set(db.prepare('SELECT version FROM migrations').pluck().all());
   const files = readdirSync(MIGRATIONS_DIR).filter((f) => /^\d{3}_.+\.sql$/.test(f)).sort();
   for (const file of files) {
     const version = Number(file.slice(0, 3));
@@ -37,6 +37,5 @@ export function migrate(db: Db): number {
       if (fkOff) db.pragma('foreign_keys = ON');
     }
   }
-  const row = db.prepare('SELECT MAX(version) AS v FROM migrations').get() as { v: number | null };
-  return row.v ?? 0;
+  return db.prepare('SELECT COALESCE(MAX(version), 0) FROM migrations').pluck().get() as number;
 }

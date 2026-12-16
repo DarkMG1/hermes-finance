@@ -11,6 +11,13 @@ test('round trip', () => {
   assert.equal(decryptToken(enc, key), 'access-sandbox-123');
 });
 
+test('tokens round-trip Unicode and reject truncated envelopes', () => {
+  const token = 'Synthetic Quill 🪶'.repeat(256);
+  assert.equal(decryptToken(encryptToken(token, key), key), token);
+  assert.throws(() => decryptToken('', key), /too short/);
+  assert.throws(() => decryptToken(Buffer.alloc(28).toString('base64'), key), /too short/);
+});
+
 test('each encryption uses a fresh nonce', () => {
   assert.notEqual(encryptToken('same', key), encryptToken('same', key));
 });

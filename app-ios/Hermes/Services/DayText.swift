@@ -1,16 +1,10 @@
 import Foundation
+import HermesKit
 
 @MainActor
 enum DayText {
-    // built on every call, so a time-zone change while the app runs can't shift a day
-    private static var gregorian: Calendar {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = .current
-        return calendar
-    }
-
     static func ymd(_ date: Date) -> String {
-        let day = gregorian.dateComponents([.year, .month, .day], from: date)
+        let day = DateBounds.gregorian.dateComponents([.year, .month, .day], from: date)
         return String(format: "%04d-%02d-%02d", day.year ?? 0, day.month ?? 0, day.day ?? 0)
     }
 
@@ -18,7 +12,7 @@ enum DayText {
     static func date(_ ymd: String) -> Date? {
         let parts = ymd.split(separator: "-").compactMap { Int($0) }
         guard parts.count == 3 else { return nil }
-        return gregorian.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2], hour: 12))
+        return DateBounds.gregorian.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2], hour: 12))
     }
 
     static func display(_ ymd: String) -> String {

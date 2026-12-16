@@ -179,7 +179,7 @@ test('stop() before the first tick prevents any scheduled sync', async () => {
   }
 });
 
-test('stop() while a scheduled sync is in flight resolves only after it finishes', async () => {
+test('stop() drains a slow scheduled sync even after later ticks finish', async () => {
   mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   try {
     const { deps, plaid, item } = setup();
@@ -189,6 +189,7 @@ test('stop() while a scheduled sync is in flight resolves only after it finishes
     plaid.transactionsSync = async (tok, cursor) => { await gate; return orig(tok, cursor); };
     const stop = startScheduler(deps);
     mock.timers.tick(5_000);
+    mock.timers.tick(2 * deps.config.syncIntervalMs);
     await new Promise((r) => setImmediate(r));
     assert.equal(plaid.syncCalls.length, 0); // blocked inside the fake
     let stopped = false;
