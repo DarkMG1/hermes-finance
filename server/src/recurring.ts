@@ -4,7 +4,8 @@ import type { Deps } from './deps.ts';
 import { PlaidError } from './plaid/port.ts';
 import { addDays } from './days.ts';
 
-const cents = (dollars: number) => Math.round(dollars * 100);
+// toFixed drops float noise (16.025 * 100 = 1602.4999…) so a half cent rounds away from zero
+const cents = (dollars: number) => { const c = Number((dollars * 100).toFixed(6)); return Math.sign(c) * Math.round(Math.abs(c)) || 0; };
 // same transfer rule as cashflow/reconcile: card payments and transfers out aren't bills
 const isTransfer = (category: string | null) => category === 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT' || !!category?.startsWith('TRANSFER_OUT');
 

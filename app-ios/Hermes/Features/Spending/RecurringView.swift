@@ -86,7 +86,7 @@ struct RecurringView: View {
     }
 
     private func load() async {
-        guard let client = model.client else { return }
+        guard let client = model.client, !Task.isCancelled else { return }
         let requested = showHidden
         let gen = loadGeneration.next()
         var current: Bool { !Task.isCancelled && requested == showHidden && loadGeneration.accepts(gen, presented: false) }

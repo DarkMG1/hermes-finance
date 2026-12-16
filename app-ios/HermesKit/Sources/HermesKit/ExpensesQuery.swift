@@ -29,3 +29,8 @@ public struct ExpensesQuery: Sendable, Hashable {
         return out
     }
 }
+
+public extension SpendingCategory {
+    /// Names need not be unique; this is also what Expenses filters by.
+    var listId: String { categoryId ?? ExpensesQuery.uncategorized }
+}

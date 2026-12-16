@@ -7,9 +7,9 @@ import { bankText, moneyOut, normalizeName } from './recurring.ts';
 // Sharing the owner's lines and split differences keeps each drill-down equal to its total.
 const LINES = `
   WITH lines AS (
-    SELECT t.id AS transaction_id, sl.id AS line_id, t.date, t.created_at, t.rowid AS row_order,
+    SELECT t.id AS transaction_id, sl.id AS line_id, t.date AS date, t.created_at AS created_at, t.rowid AS row_order,
            COALESCE(sl.payee, t.payee, t.merchant_name, t.bank_description) AS name,
-           sl.category_id, sl.amount_cents AS amount, t.plaid_category, 0 AS drift, 1 AS is_split, t.pending
+           sl.category_id AS category_id, sl.amount_cents AS amount, t.plaid_category AS plaid_category, 0 AS drift, 1 AS is_split, t.pending AS pending
       FROM split_lines sl JOIN transactions t ON t.id = sl.transaction_id
      WHERE t.removed_at IS NULL AND t.date >= @from AND t.date < @toExclusive AND sl.person_id IS NULL
     UNION ALL
@@ -35,6 +35,7 @@ const OUT = `((lines.category_id IS NOT NULL AND c.is_transfer = 0 AND c.is_inco
         OR lines.plaid_category GLOB 'TRANSFER_OUT*' OR lines.plaid_category = 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT'))))`;
 
 // Payee history includes unsplit reimbursed charges but excludes paybacks and lines fronted for others.
+// shortcut: found by category name, add a category flag if the owner ever renames it
 export const REIMBURSEMENT = "(c.is_transfer = 1 AND lower(c.name) LIKE 'reimburs%')";
 const REIMBURSED = `(${REIMBURSEMENT} AND lines.is_split = 0 AND lines.amount < 0)`;
 
@@ -150,6 +151,7 @@ export function getPayeeHistory(db: Db, q: PayeeHistoryQuery, today: string): Pa
   const names = new Map<string, { name: string; excluded: boolean }>();
   const hit = (s: string | null) => !!s && (q.recurringId ? keys.includes(normalizeName(s)) : `${normalizeName(s)} `.startsWith(`${keys[0]} `));
   // Match the full history before paging so every page has the same totals and names.
+  // shortcut: full-ledger scan in JS, push the match into SQL if the ledger outgrows it
   const lines = db.prepare(`${LINES}
     SELECT lines.transaction_id, lines.date, lines.created_at, lines.row_order, lines.name, lines.amount, lines.is_split, t.amount_cents AS total,
            t.source, t.source_id, t.pending, t.payee, t.merchant_name, t.bank_description, COALESCE(${REIMBURSED}, 0) AS reimbursed
@@ -162,10 +164,12 @@ export function getPayeeHistory(db: Db, q: PayeeHistoryQuery, today: string): Pa
     }[];
   const rows = new Map<string, { row: PayeeHistoryRow; at: Cursor }>();
   for (const l of lines) {
+    // pre-cutover imports and pending charges are never in the stream's ids
     const byId = ids.size > 0 && l.source === 'plaid' && !l.pending;
     if (byId && !ids.has(l.source_id!)) continue;
     const parent = byId ? undefined : [l.payee, l.merchant_name, l.bank_description].find(hit);
     const found = !q.recurringId && hit(l.name) ? l.name : parent;
+    // a charge renamed away from its bank text was set apart on purpose (APPLE.COM/BILL: iCloud vs Music)
     const bankHit = !!bankKey && bankText(l.bank_description) === bankKey && (l.payee === null || bankText(l.payee) === bankKey);
     const whole = byId || !!parent || bankHit || l.transaction_id === source;
     const named = found ?? (whole ? l.name || name : undefined);

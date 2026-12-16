@@ -107,12 +107,14 @@ struct SpendingView: View {
     }
 
     private func loadDue() async {
+        guard !Task.isCancelled else { return }
         let gen = dueGeneration.next()
         guard let list = try? await model.client?.recurring(), !Task.isCancelled, dueGeneration.accepts(gen, presented: false) else { return }
         dueThisWeek = list.dueThisWeek
     }
 
     private func loadUnpaid() async {
+        guard !Task.isCancelled else { return }
         let gen = unpaidGeneration.next()
         guard let loaded = try? await model.reader?.read("/v1/reimbursements", as: Reimbursements.self),
               !Task.isCancelled, unpaidGeneration.accepts(gen, presented: false) else { return }
@@ -143,7 +145,7 @@ struct SpendingView: View {
     }
 
     private func load() async {
-        guard let reader = model.reader else { return }
+        guard let reader = model.reader, !Task.isCancelled else { return }
         let requested = period
         let gen = loadGeneration.next()
         let result: LoadState<Spending>
@@ -154,9 +156,4 @@ struct SpendingView: View {
         state = result
         loadedPeriod = requested
     }
-}
-
-private extension SpendingCategory {
-    /// Names need not be unique; this is also what Expenses filters by.
-    var listId: String { categoryId ?? ExpensesQuery.uncategorized }
 }

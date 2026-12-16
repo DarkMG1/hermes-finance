@@ -41,6 +41,7 @@ struct ReimbursementsView: View {
         }
         .task { await load() }
         .refreshable { await load() }
+        .onDisappear { _ = openGeneration.next() }
         .sheet(item: $opened) { transaction in TransactionDetailSheet(transaction: transaction) { await load() } }
     }
 

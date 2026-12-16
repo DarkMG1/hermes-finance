@@ -89,7 +89,8 @@ struct RecurringSheet: View {
         }
     }
 
-    // A fresh cancellation key could cancel a bill revived by a newer charge.
+    /// Hide/show sets the state outright, so it takes a fresh key. Cancel stamps a date on the server, so an uncertain retry
+    /// replays the first attempt: a fresh key would re-cancel a bill that a newer charge has since brought back.
     private func send(_ body: PatchRecurringBody, guard writeGuard: Binding<WriteGuard>? = nil) async {
         let key = writeGuard?.wrappedValue.key ?? UUID().uuidString
         await run(writeGuard) { _ = try await $0.patchRecurring(id: item.id, body: body, idempotencyKey: key) }

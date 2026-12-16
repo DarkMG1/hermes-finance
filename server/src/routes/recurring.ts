@@ -34,6 +34,7 @@ export function recurringRoutes(app: FastifyInstance, deps: Deps): void {
       if (body.hidden !== undefined) set('hidden', Number(body.hidden));
       if (body.name !== undefined && (stream || body.name !== null)) set('name', body.name);
       if (body.frequency !== undefined) set('frequency', body.frequency);
+      // cancelled as of today (or a later last charge): only a charge dated after the cancel brings the bill back, never a pending one posting
       if (body.ended !== undefined) set('ended_on', body.ended ? [find(id).lastDate, today()].sort()[1]! : null);
       return { status: 200, body: find(id) };
     });

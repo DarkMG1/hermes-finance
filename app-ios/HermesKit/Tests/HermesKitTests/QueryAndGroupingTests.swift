@@ -77,3 +77,9 @@ import Testing
     let second = line("b", "2026-03-01")
     #expect([first].appendingPage([line("a", "2026-03-01"), second]) == [first, second])
 }
+
+@Test func aCategoryNamedUncategorizedKeepsItsOwnListId() throws {
+    let json = Data(#"[{"categoryId":null,"name":"Uncategorized","spentCents":81},{"categoryId":"q","name":"Uncategorized","spentCents":73}]"#.utf8)
+    let categories = try JSONDecoder().decode([SpendingCategory].self, from: json)
+    #expect(categories.map(\.listId) == [ExpensesQuery.uncategorized, "q"])
+}

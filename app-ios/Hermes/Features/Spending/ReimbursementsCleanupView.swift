@@ -11,11 +11,11 @@ struct ReimbursementsCleanupView: View {
     @State private var writes: [String: WriteGuard] = [:]
     @State private var busyIds: Set<String> = []
     @State private var paying: PaybackTarget?
-    @State private var error: String?
+    @State private var errors = RequestErrors()
 
     var body: some View {
         List {
-            InlineError(message: error)
+            InlineError(message: errors.message)
             if let entries {
                 let shown = entries.filter { !hidden.contains($0.id) }
                 if shown.isEmpty { Text("Nothing left to move").textStyle(.subhead, color: Palette.secondaryText) }
@@ -32,7 +32,7 @@ struct ReimbursementsCleanupView: View {
                     .disabled(busyIds.contains(entry.id))
                     .swipeActions { Button("Skip") { hidden.insert(entry.id) } }
                 }
-            } else if error == nil {
+            } else if errors.message == nil {
                 ProgressView().frame(maxWidth: .infinity)
             }
         }
@@ -69,27 +69,27 @@ struct ReimbursementsCleanupView: View {
                 hidden.insert(entry.id)
             }
             writeGuard.didSucceed()
-            error = nil
+            errors.write = nil
         } catch let error as PaybackChoicesUnavailable {
-            self.error = error.localizedDescription
+            errors.write = error.localizedDescription
         } catch {
             writeGuard.didFail(error)
-            self.error = writeGuard.unresolved ? "Couldn't confirm. Try again." : errorMessage(error)
+            errors.write = writeGuard.unresolved ? "Couldn't confirm. Try again." : errorMessage(error)
         }
         writes[slot] = writeGuard
     }
 
     private func load() async {
-        guard let reader = model.reader else { return }
+        guard let reader = model.reader, !Task.isCancelled else { return }
         let gen = loadGeneration.next()
         var current: Bool { !Task.isCancelled && loadGeneration.accepts(gen, presented: false) }
         do {
             let rows = try await reader.read("/v1/people/reimbursements-cleanup", as: ReimbursementsCleanup.self).value.rows
             guard current else { return }
             entries = rows
-            error = nil
+            errors.read = nil
         } catch {
-            if current { self.error = errorMessage(error) }
+            if current { errors.read = errorMessage(error) }
         }
     }
 }

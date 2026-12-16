@@ -27,6 +27,14 @@ test('refresh replaces an item’s streams in positive cents with lowercase enum
   assert.deepEqual((deps.db.prepare('SELECT stream_id FROM recurring_streams').all() as { stream_id: string }[]).map((r) => r.stream_id), ['s3']);
 });
 
+test('half-cent Plaid amounts round to the nearest cent, half away from zero', async () => {
+  const { deps, plaid } = makeTestDeps();
+  seedItem(deps, { id: 'item-1', plaidItemId: 'p1', institutionName: 'Synthetic Bank', accessToken: 'tok' });
+  plaid.recurring = [stream('s1', { averageAmount: 16.025, lastAmount: -16.025 })];
+  await refreshRecurring(deps, 'item-1', 'tok');
+  assert.deepEqual(deps.db.prepare('SELECT average_cents, last_cents FROM recurring_streams').get(), { average_cents: 1603, last_cents: -1603 });
+});
+
 test('normalizeName and addInterval', () => {
   assert.equal(normalizeName('SYNTHETIC.COM #1234 555-012*X'), 'synthetic com x');
   assert.equal(addInterval('2026-01-31', 'monthly'), '2026-02-28');
