@@ -4,20 +4,19 @@ import { ApiError } from './errors.ts';
 import { periodRange } from './days.ts';
 import { bankText, moneyOut, normalizeName } from './recurring.ts';
 
-// Every amount that can count toward Out or In, one row each: the owner's split lines, unsplit untagged transactions, and
-// split differences. Bound with (from, toExclusive) three times.
+// Sharing the owner's lines and split differences keeps each drill-down equal to its total.
 const LINES = `
   WITH lines AS (
-    SELECT t.id AS transaction_id, sl.id AS line_id, t.date AS date, t.created_at AS created_at, t.rowid AS row_order,
+    SELECT t.id AS transaction_id, sl.id AS line_id, t.date, t.created_at, t.rowid AS row_order,
            COALESCE(sl.payee, t.payee, t.merchant_name, t.bank_description) AS name,
-           sl.category_id AS category_id, sl.amount_cents AS amount, t.plaid_category AS plaid_category, 0 AS drift, 1 AS is_split, t.pending AS pending
+           sl.category_id, sl.amount_cents AS amount, t.plaid_category, 0 AS drift, 1 AS is_split, t.pending
       FROM split_lines sl JOIN transactions t ON t.id = sl.transaction_id
-     WHERE t.removed_at IS NULL AND t.date >= ? AND t.date < ? AND sl.person_id IS NULL
+     WHERE t.removed_at IS NULL AND t.date >= @from AND t.date < @toExclusive AND sl.person_id IS NULL
     UNION ALL
     SELECT t.id, NULL, t.date, t.created_at, t.rowid, COALESCE(t.payee, t.merchant_name, t.bank_description),
            t.category_id, t.amount_cents, t.plaid_category, 0, 0, t.pending
       FROM transactions t
-     WHERE t.removed_at IS NULL AND t.date >= ? AND t.date < ?
+     WHERE t.removed_at IS NULL AND t.date >= @from AND t.date < @toExclusive
        AND NOT EXISTS (SELECT 1 FROM split_lines sl WHERE sl.transaction_id = t.id)
        AND t.person_id IS NULL
     UNION ALL
@@ -25,49 +24,38 @@ const LINES = `
     SELECT t.id, NULL, t.date, t.created_at, t.rowid, COALESCE(t.payee, t.merchant_name, t.bank_description),
            NULL, t.amount_cents - SUM(sl.amount_cents), t.plaid_category, 1, 1, t.pending
       FROM split_lines sl JOIN transactions t ON t.id = sl.transaction_id
-     WHERE t.removed_at IS NULL AND t.date >= ? AND t.date < ?
+     WHERE t.removed_at IS NULL AND t.date >= @from AND t.date < @toExclusive
      GROUP BY t.id HAVING t.amount_cents != SUM(sl.amount_cents)
   )`;
 
-// Out: spending categories, plus uncategorized rows that aren't income, transfers or card payments by Plaid's category. Inflows
-// only net when the bank categorized them (refunds), so manual/unknown inflows don't offset spending (a split's drift always nets,
-// so a smaller bank amount lowers spending, but keeps the Plaid exclusions).
+// Only bank-classified refunds and split corrections can offset uncategorized spending.
 const OUT = `((lines.category_id IS NOT NULL AND c.is_transfer = 0 AND c.is_income = 0)
   OR (lines.category_id IS NULL AND (lines.drift = 1 OR lines.amount < 0 OR lines.plaid_category IS NOT NULL) AND (lines.plaid_category IS NULL OR NOT (
         lines.plaid_category GLOB 'INCOME*' OR lines.plaid_category GLOB 'TRANSFER_IN*'
         OR lines.plaid_category GLOB 'TRANSFER_OUT*' OR lines.plaid_category = 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT'))))`;
 
-// Reimbursed charges (work pays them back) are money movement, not spending, but they still belong in a payee's History: an unsplit
-// charge only, never the payback deposit or a split line fronted for someone else.
-// ponytail: found by category name, add a category flag if the owner ever renames it
+// Payee history includes unsplit reimbursed charges but excludes paybacks and lines fronted for others.
 export const REIMBURSEMENT = "(c.is_transfer = 1 AND lower(c.name) LIKE 'reimburs%')";
 const REIMBURSED = `(${REIMBURSEMENT} AND lines.is_split = 0 AND lines.amount < 0)`;
 
-// A bill's History counts every charge for it, whatever the category (a monthly investment transfer, an uncategorized Plaid TRANSFER_OUT)
-const BILL = `(${OUT} OR ${REIMBURSED} OR lines.amount < 0)`;
-
-// In: income categories only; an uncategorized inflow is never income
-const IN = '(lines.category_id IS NOT NULL AND c.is_income = 1)';
-
-function bounds(q: SpendingQuery): { from: string; toExclusive: string; args: string[] } {
-  const { from, toExclusive } = periodRange(q);
-  return { from, toExclusive, args: [from, toExclusive, from, toExclusive, from, toExclusive] };
-}
+const PAYEE = `(${OUT} OR ${REIMBURSED})`;
+const BILL = `(${OUT} OR lines.amount < 0)`;
+const IN = 'c.is_income = 1';
 
 export function getSpending(db: Db, q: SpendingQuery): Spending {
-  const { from, toExclusive, args } = bounds(q);
+  const range = periodRange(q);
   const categories = db.prepare(`${LINES}
     SELECT lines.category_id AS categoryId, COALESCE(c.name, 'Uncategorized') AS name, -SUM(lines.amount) AS spentCents
       FROM lines LEFT JOIN categories c ON c.id = lines.category_id
      WHERE ${OUT}
      GROUP BY lines.category_id
     HAVING spentCents != 0
-     ORDER BY spentCents DESC, name`).all(...args) as { categoryId: string | null; name: string; spentCents: number }[];
-  const { inCents } = db.prepare(`${LINES}
-    SELECT COALESCE(SUM(lines.amount), 0) AS inCents FROM lines LEFT JOIN categories c ON c.id = lines.category_id WHERE ${IN}`)
-    .get(...args) as { inCents: number };
+     ORDER BY spentCents DESC, name`).all(range) as Spending['categories'];
+  const inCents = db.prepare(`${LINES}
+    SELECT COALESCE(SUM(lines.amount), 0) FROM lines JOIN categories c ON c.id = lines.category_id WHERE ${IN}`)
+    .pluck().get(range) as number;
   const outCents = categories.reduce((s, r) => s + r.spentCents, 0);
-  return { from, toExclusive, inCents, outCents, netCents: inCents - outCents, totalCents: outCents, categories };
+  return { ...range, inCents, outCents, netCents: inCents - outCents, totalCents: outCents, categories };
 }
 
 type Cursor = [string, string, number, string];
@@ -84,17 +72,15 @@ function decodeCursor(s: string): Cursor {
 
 /** The rows behind a Spending number, newest first; a split transaction's lines stay in entry order and its difference comes last. */
 export function getExpenses(db: Db, q: ExpensesQuery): ExpensesPage {
-  const { args } = bounds({ period: q.period, date: q.date } as SpendingQuery);
+  const args: unknown[] = [periodRange(q)];
   const filters = [q.kind === 'in' ? IN : OUT];
-  const filterArgs: unknown[] = [];
   if (q.categoryId === 'uncategorized') filters.push('lines.category_id IS NULL');
-  else if (q.categoryId) { filters.push('lines.category_id = ?'); filterArgs.push(q.categoryId); }
+  else if (q.categoryId) { filters.push('lines.category_id = ?'); args.push(q.categoryId); }
   let after = '';
-  const afterArgs: unknown[] = [];
   if (q.cursor) {
     const [d, c, r, k] = decodeCursor(q.cursor);
     after = 'WHERE ((date, created_at, row_order) < (?, ?, ?) OR ((date, created_at, row_order) = (?, ?, ?) AND line_key > ?))';
-    afterArgs.push(d, c, r, d, c, r, k);
+    args.push(d, c, r, d, c, r, k);
   }
   // line ids are "NN-<uuid>", so '~' sorts after them and a split's difference row comes after its lines
   const rows = db.prepare(`${LINES}, page AS (
@@ -103,12 +89,12 @@ export function getExpenses(db: Db, q: ExpensesQuery): ExpensesPage {
        WHERE ${filters.join(' AND ')})
     SELECT *, EXISTS (SELECT 1 FROM receipts rc WHERE rc.transaction_id = page.transaction_id) AS has_receipt
       FROM page ${after} ORDER BY date DESC, created_at DESC, row_order DESC, line_key LIMIT ?`)
-    .all(...args, ...filterArgs, ...afterArgs, q.limit + 1) as {
+    .all(...args, q.limit + 1) as {
       transaction_id: string; line_id: string | null; date: string; created_at: string; row_order: number; name: string;
       category_id: string | null; amount: number; drift: number; is_split: number; pending: number; line_key: string; category_name: string; has_receipt: number;
     }[];
   const page = rows.slice(0, q.limit);
-  const last = page[page.length - 1];
+  const last = page.at(-1);
   return {
     rows: page.map((r): ExpenseRow => ({
       transactionId: r.transaction_id, lineId: r.line_id, date: r.date, name: r.name, categoryId: r.category_id, categoryName: r.category_name,
@@ -120,31 +106,25 @@ export function getExpenses(db: Db, q: ExpensesQuery): ExpensesPage {
 
 const monthBack = (today: string, k: number) => new Date(Date.UTC(Number(today.slice(0, 4)), Number(today.slice(5, 7)) - 1 - k, 1)).toISOString().slice(0, 7);
 
-/** Which of these transactions have a line that can be in a payee's History (spending or reimbursed), and which a line a bill's History
- * counts; one query for the whole list. */
+// A transfer can appear in bill history even when it has no payee history.
 export function historyLines(db: Db, rows: { id: string; date: string }[]): { spending: Set<string>; billable: Set<string> } {
   if (rows.length === 0) return { spending: new Set(), billable: new Set() };
   const dates = rows.map((r) => r.date).sort();
-  const day = [dates[0]!, `${dates[dates.length - 1]}~`]; // '~' sorts after the date, so the range ends with the last day
-  const hits = db.prepare(`${LINES} SELECT lines.transaction_id AS id, MAX(${OUT} OR ${REIMBURSED}) AS spending, MAX(${BILL}) AS billable
+  const range = { from: dates[0], toExclusive: `${dates.at(-1)}~` };
+  const hits = db.prepare(`${LINES} SELECT lines.transaction_id AS id, MAX(${PAYEE}) AS spending, MAX(${BILL}) AS billable
       FROM lines LEFT JOIN categories c ON c.id = lines.category_id
       WHERE lines.transaction_id IN (SELECT value FROM json_each(?)) GROUP BY lines.transaction_id`)
-    .all(...day, ...day, ...day, JSON.stringify(rows.map((r) => r.id))) as { id: string; spending: number | null; billable: number | null }[];
+    .all(range, JSON.stringify(rows.map((r) => r.id))) as { id: string; spending: number | null; billable: number | null }[];
   return { spending: new Set(hits.filter((h) => h.spending).map((h) => h.id)), billable: new Set(hits.filter((h) => h.billable).map((h) => h.id)) };
 }
 
-/** Whether a payee's History leaves a name out: the longest rule that is a whole-word prefix of it decides ("acme gas" takes "acme gas
- * station" unless that has its own rule), and no rule keeps it in. skip ignores that name's own rule. */
+// Longest prefix wins so including one name leaves its siblings excluded.
 export function excludedBy(db: Db, payee: string): (key: string, skip?: string) => boolean {
   const rules = db.prepare('SELECT excluded_key AS k, excluded FROM history_exclusions WHERE payee_key = ? ORDER BY length(excluded_key) DESC')
     .all(payee) as { k: string; excluded: number }[];
   return (key, skip) => rules.find((r) => r.k !== skip && `${key} `.startsWith(`${r.k} `))?.excluded === 1;
 }
 
-/** One payee's or bill's spending, by the same rules as Expenses: twelve months ending this month, and every matching charge, newest
- * first and paged. A Plaid bill's posted Plaid charges are exactly its stream's; every other row of a bill matches its name exactly, as
- * Recurring does (and, like Recurring, falls back to the charge a manual bill was made from); a payee's name matches as a whole-word
- * prefix, and its bank text, when given, matches charges not renamed from that same bank text. */
 export function getPayeeHistory(db: Db, q: PayeeHistoryQuery, today: string): PayeeHistory {
   let name = q.name ?? '';
   let keys = [normalizeName(name)];
@@ -162,30 +142,40 @@ export function getPayeeHistory(db: Db, q: PayeeHistoryQuery, today: string): Pa
   keys = keys.filter(Boolean);
   const bankKey = q.bank ? bankText(q.bank) : '';
   if (!ids.size && !keys.length) throw new ApiError(400, 'NO_NAME', 'this name has nothing to match', 'name');
-  const covered = q.recurringId ? () => false : excludedBy(db, keys[0]!);
+  if (source) {
+    const out = moneyOut(db);
+    if (out.some((t) => t.names.has(keys[0]!)) || !out.some((t) => t.id === source)) source = null;
+  }
+  const covered = q.recurringId ? null : excludedBy(db, keys[0]!);
   const names = new Map<string, { name: string; excluded: boolean }>();
-  const all = ['0000-01-01', '9999-12-31'];
-  // a payee's "whole foods" matches "whole foods market", not the other way round
   const hit = (s: string | null) => !!s && (q.recurringId ? keys.includes(normalizeName(s)) : `${normalizeName(s)} `.startsWith(`${keys[0]} `));
-  // ponytail: full-ledger scan in JS, push the match into SQL if the ledger outgrows it
+  // Match the full history before paging so every page has the same totals and names.
   const lines = db.prepare(`${LINES}
     SELECT lines.transaction_id, lines.date, lines.created_at, lines.row_order, lines.name, lines.amount, lines.is_split, t.amount_cents AS total,
            t.source, t.source_id, t.pending, t.payee, t.merchant_name, t.bank_description, COALESCE(${REIMBURSED}, 0) AS reimbursed
       FROM lines JOIN transactions t ON t.id = lines.transaction_id LEFT JOIN categories c ON c.id = lines.category_id
-     WHERE ${q.recurringId ? BILL : `${OUT} OR ${REIMBURSED}`}
-     ORDER BY lines.date DESC, lines.created_at DESC, lines.row_order DESC, COALESCE(lines.line_id, '~')`).all(...all, ...all, ...all) as {
+     WHERE ${q.recurringId ? BILL : PAYEE}
+     ORDER BY lines.date DESC, lines.created_at DESC, lines.row_order DESC, COALESCE(lines.line_id, '~')`).all({ from: '0000-01-01', toExclusive: '9999-12-31' }) as {
       transaction_id: string; date: string; created_at: string; row_order: number; name: string; amount: number; is_split: number; total: number;
       source: string; source_id: string | null; pending: number; payee: string | null; merchant_name: string | null; bank_description: string;
       reimbursed: number;
     }[];
   const rows = new Map<string, { row: PayeeHistoryRow; at: Cursor }>();
-  const collect = (match: (l: (typeof lines)[number]) => { named: string | false | undefined; whole: boolean; prefix?: boolean }) => { for (const l of lines) {
-    const { named, whole, prefix } = match(l);
+  for (const l of lines) {
+    const byId = ids.size > 0 && l.source === 'plaid' && !l.pending;
+    if (byId && !ids.has(l.source_id!)) continue;
+    const parent = byId ? undefined : [l.payee, l.merchant_name, l.bank_description].find(hit);
+    const found = !q.recurringId && hit(l.name) ? l.name : parent;
+    const bankHit = !!bankKey && bankText(l.bank_description) === bankKey && (l.payee === null || bankText(l.payee) === bankKey);
+    const whole = byId || !!parent || bankHit || l.transaction_id === source;
+    const named = found ?? (whole ? l.name || name : undefined);
     if (!named) continue;
-    const key = normalizeName(named);
-    // only a longer spelling of the payee is offered, never bank-text-only titles
-    if (prefix && key && key !== keys[0] && !names.has(key)) names.set(key, { name: named, excluded: covered(key) });
-    if (covered(key)) continue;
+    if (covered) {
+      const key = normalizeName(named);
+      const excluded = covered(key);
+      if (found && key !== keys[0] && !names.has(key)) names.set(key, { name: named, excluded });
+      if (excluded) continue;
+    }
     const r = rows.get(l.transaction_id);
     if (r) { r.row.shareCents -= l.amount; r.row.reimbursed ||= l.reimbursed === 1; }
     else {
@@ -197,31 +187,15 @@ export function getPayeeHistory(db: Db, q: PayeeHistoryQuery, today: string): Pa
         at: [l.date, l.created_at, l.row_order, l.transaction_id],
       });
     }
-  } };
-  collect((l) => {
-    // pre-cutover imports and pending charges are never in the stream's ids
-    const byId = ids.size > 0 && l.source === 'plaid' && !l.pending;
-    // a charge renamed away from its bank text was set apart on purpose (APPLE.COM/BILL: iCloud vs Music)
-    const bankHit = !!bankKey && bankText(l.bank_description) === bankKey && (l.payee === null || bankText(l.payee) === bankKey);
-    const whole = byId ? ids.has(l.source_id!) : bankHit || [l.payee, l.merchant_name, l.bank_description].some(hit);
-    // the row is titled by the name that matched; a bill, like Recurring, never matches a split line's own payee
-    const found = byId ? undefined : [q.recurringId ? null : l.name, l.payee, l.merchant_name, l.bank_description].find(hit);
-    const named = byId ? whole && l.name : found ?? (bankHit ? l.name : undefined);
-    return { named, whole, prefix: !q.recurringId && !!found };
-  });
-  // Recurring's trigger exactly: no money-out charge of any category carries the bill's name
-  if (source && !moneyOut(db).some((t) => keys.some((k) => t.names.has(k)))) {
-    collect((l) => ({ named: l.transaction_id === source && l.total < 0 && l.amount < 0 && l.name, whole: true }));
   }
-  const ordered = [...rows.values()].sort((a, b) => a.at[0] < b.at[0] ? 1 : a.at[0] > b.at[0] ? -1
-    : a.at[1] < b.at[1] ? 1 : a.at[1] > b.at[1] ? -1 : b.at[2] - a.at[2]);
+  const ordered = [...rows.values()];
   const months = Array.from({ length: 12 }, (_, i) => ({ month: monthBack(today, 11 - i), cents: 0 }));
   // a row someone else paid stores the owner's share; its receipt shows the whole charge
   const paidBy = new Map((db.prepare(`SELECT ri.transaction_id AS id, SUM(ri.amount_cents) + COALESCE(MAX(r.tax_cents), 0) + COALESCE(MAX(r.tip_cents), 0)
       + COALESCE(MAX(r.fees_cents), 0) AS whole
     FROM receipt_items ri JOIN transactions t ON t.id = ri.transaction_id LEFT JOIN receipts r ON r.transaction_id = ri.transaction_id
     WHERE t.paid_by_person_id IS NOT NULL GROUP BY ri.transaction_id`).all() as { id: string; whole: number }[]).map((r) => [r.id, r.whole]));
-  for (const { row } of rows.values()) {
+  for (const { row } of ordered) {
     if (row.totalCents === row.shareCents) row.totalCents = null; // a self-only split reads as a plain charge
     const whole = paidBy.get(row.transactionId);
     if (whole !== undefined && whole > row.shareCents) row.totalCents = whole;
@@ -229,8 +203,7 @@ export function getPayeeHistory(db: Db, q: PayeeHistoryQuery, today: string): Pa
     if (m && !row.upcoming) m.cents += row.shareCents;
   }
   const totalCents = months.reduce((s, m) => s + m.cents, 0);
-  // averaged over the months from the first charge (at most 12 back) through this month, or last month while this month has no
-  // charge yet, so a new subscription shows its real monthly price
+  // Skip an uncharged current month so a new subscription keeps its monthly price.
   const first = ordered.at(-1)?.row.date.slice(0, 7) ?? months[11]!.month;
   const last = ordered.some(({ row }) => !row.upcoming && row.date.startsWith(months[11]!.month)) ? 11 : 10;
   const span = Math.max(1, last + 1 - Math.max(0, months.findIndex((m) => m.month >= first)));
@@ -247,12 +220,12 @@ export function getPayeeHistory(db: Db, q: PayeeHistoryQuery, today: string): Pa
 
 /** Reimbursement lines (the owner's own, both signs) for twelve months ending this month, newest first, and each month's charges, paybacks and gap. */
 export function getReimbursements(db: Db, today: string): Reimbursements {
-  const range = [`${monthBack(today, 11)}-01`, `${monthBack(today, -1)}-01`];
+  const range = { from: `${monthBack(today, 11)}-01`, toExclusive: `${monthBack(today, -1)}-01` };
   const lines = db.prepare(`${LINES}
     SELECT lines.transaction_id AS transactionId, lines.line_id AS lineId, lines.date, lines.name, lines.amount AS amountCents
       FROM lines JOIN categories c ON c.id = lines.category_id WHERE ${REIMBURSEMENT}
      ORDER BY lines.date DESC, lines.created_at DESC, lines.row_order DESC, COALESCE(lines.line_id, '~')`)
-    .all(...range, ...range, ...range) as Reimbursements['rows'];
+    .all(range) as Reimbursements['rows'];
   const months = Array.from({ length: 12 }, (_, i) => {
     const month = monthBack(today, i);
     const of = lines.filter((l) => l.date.startsWith(month));

@@ -20,11 +20,12 @@ struct RecurringSheet: View {
         PatchRecurringBody(item: item, name: name, frequency: frequency)
     }
     private var dirty: Bool { writes.guardState.unresolved || patch.name != nil || patch.frequency != nil }
+    private var unresolved: Bool { writes.guardState.unresolved || cancellation.guardState.unresolved }
 
     var body: some View {
         Sheet(title: "Recurring", canSave: dirty && !cancellation.guardState.unresolved, busy: busy,
-              unresolved: writes.guardState.unresolved || cancellation.guardState.unresolved, dirty: dirty,
-              onCancel: { if writes.guardState.unresolved || cancellation.guardState.unresolved { Task { await onDone() } }; dismiss() },
+              unresolved: unresolved, dirty: dirty,
+              onCancel: { if unresolved { Task { await onDone() } }; dismiss() },
               onSave: {
                   let body = writes.prepare(patch)
                   Task { await send(body, guard: $writes.guardState) }
@@ -32,12 +33,12 @@ struct RecurringSheet: View {
         ) { // swiftlint:disable:this multiple_closures_with_trailing_closure
             Section {
                 Field(label: "Name") { TextField("Name", text: $name) }
-                    .disabled(writes.guardState.unresolved || cancellation.guardState.unresolved)
+                    .disabled(unresolved)
                 Picker("Repeats", selection: $frequency) {
                     if item.frequency == "unknown" { Text(RecurringFrequency.label("unknown")).tag("unknown") }
                     ForEach(RecurringFrequency.writable, id: \.self) { Text(RecurringFrequency.label($0)).tag($0) }
                 }
-                .disabled(writes.guardState.unresolved || cancellation.guardState.unresolved)
+                .disabled(unresolved)
                 LabeledContent("Last charge") {
                     Text("\(DayText.display(item.lastDate)) · \(Money.format(item.lastCents))")
                 }
@@ -62,13 +63,13 @@ struct RecurringSheet: View {
                     HButton(title: item.hidden ? "Show again" : "Not recurring", kind: .destructive, busy: busy) {
                         Task { await send(PatchRecurringBody(hidden: !item.hidden)) }
                     }
-                    .disabled(writes.guardState.unresolved || cancellation.guardState.unresolved)
+                    .disabled(unresolved)
                 } else {
                     HButton(title: "Delete", kind: .destructive, busy: busy) { confirmDelete = true }
                         .confirmationDialog("Delete this recurring item?", isPresented: $confirmDelete, titleVisibility: .visible) {
                             Button("Delete", role: .destructive) { Task { await run(nil) { try await $0.deleteRecurring(id: item.id) } } }
                         }
-                        .disabled(writes.guardState.unresolved || cancellation.guardState.unresolved)
+                        .disabled(unresolved)
                 }
             } footer: {
                 if item.cancelled == true {
@@ -88,8 +89,7 @@ struct RecurringSheet: View {
         }
     }
 
-    /// Hide/show sets the state outright, so it takes a fresh key. Cancel stamps a date on the server, so an uncertain retry
-    /// replays the first attempt: a fresh key would re-cancel a bill that a newer charge has since brought back.
+    // A fresh cancellation key could cancel a bill revived by a newer charge.
     private func send(_ body: PatchRecurringBody, guard writeGuard: Binding<WriteGuard>? = nil) async {
         let key = writeGuard?.wrappedValue.key ?? UUID().uuidString
         await run(writeGuard) { _ = try await $0.patchRecurring(id: item.id, body: body, idempotencyKey: key) }

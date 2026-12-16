@@ -36,7 +36,7 @@ export const bankText = (b: string) => b.toLowerCase().replace(/\s+/g, ' ').trim
 
 const DAYS: Record<string, number> = { weekly: 7, biweekly: 14, semi_monthly: 15 };
 const MONTHS: Record<string, number> = { monthly: 1, annually: 12 };
-const FACTOR: Record<string, number> = { weekly: 52 / 12, biweekly: 26 / 12, semi_monthly: 2, monthly: 1, annually: 1 / 12 };
+const PER_YEAR: Record<string, number> = { weekly: 52, biweekly: 26, semi_monthly: 24, monthly: 12, annually: 1 };
 
 /** k intervals after ymd, counted from ymd so month-end days don't drift. */
 export function addInterval(ymd: string, frequency: string, k = 1): string | null {
@@ -52,31 +52,30 @@ export function addInterval(ymd: string, frequency: string, k = 1): string | nul
   return target.getUTCFullYear() > 9999 ? '9999-12-31' : target.toISOString().slice(0, 10);
 }
 
-/** A next date already past (no newer charge yet, or Plaid's prediction is stale) moves on by whole intervals from the last charge. */
-function rollForward(next: string | null, last: string, frequency: string, today: string): string | null {
-  for (let k = 1; next && next < today; k++) {
+function schedule(last: string, frequency: string, endedOn: string | null, today: string, stream?: StreamRow) {
+  const cancelled = endedOn !== null && last <= endedOn;
+  const stopped = stream?.is_active === 0;
+  const missed = addInterval(last, frequency, 2);
+  // Allow three days after the second missed charge for posting delays.
+  const ended = cancelled || stopped || (missed !== null && Date.parse(missed) + 3 * 86_400_000 < Date.parse(today));
+  const predicted = stream?.o_frequency ? null : stream?.next_date;
+  let nextDate = ended ? null : predicted ?? addInterval(last, frequency);
+  for (let k = 1; nextDate && nextDate < today; k++) {
     const d = addInterval(last, frequency, k);
     if (!d) break;
-    next = d;
+    nextDate = d;
   }
-  return next;
+  return { cancelled, stopped, ended, nextDate };
 }
 
-// cancelled by hand with no charge since, or ended with two expected charges missed (three days' grace for posting and month ends); an
-// unknown interval never ends on its own
-const endState = (last: string, frequency: string, endedOn: string | null, today: string) => {
-  const cancelled = endedOn !== null && last <= endedOn;
-  const missed = addInterval(last, frequency, 2);
-  return { cancelled, ended: cancelled || (missed !== null && Date.parse(missed) + 3 * 86_400_000 < Date.parse(today)) };
-};
-
-const monthly = (cents: number, frequency: string) => (FACTOR[frequency] ? Math.round(cents * FACTOR[frequency]!) : null);
+const monthly = (cents: number, frequency: string) => (PER_YEAR[frequency] ? Math.round(cents * PER_YEAR[frequency]! / 12) : null);
 const priceUp = (last: number, avg: number) => (last - avg > Math.max(avg * 0.05, 100) ? last - avg : 0);
 
-type StreamRow = { stream_id: string; name: string; frequency: string; average_cents: number; last_cents: number; last_date: string; next_date: string | null;
+type StreamRow = { stream_id: string; name: string; frequency: string; average_cents: number; last_cents: number; last_date: string; next_date: string | null; is_active: number;
   status: string; transaction_ids: string; o_hidden: number | null; o_name: string | null; o_frequency: string | null; o_ended_on: string | null };
-type ManualRow = { id: string; name: string; match_text: string; frequency: string; source_transaction_id: string | null; hidden: number; ended_on: string | null };
+type ManualRow = { id: string; name: string; match_text: string; frequency: RecurringItem['frequency']; source_transaction_id: string | null; hidden: number; ended_on: string | null };
 type OutRow = { id: string; date: string; amount_cents: number; names: Set<string> };
+type Bill = { item: RecurringItem; keys: string[]; ids: Set<string>; source: string | null };
 
 /** Every live money-out row, newest first, with its names normalized once. */
 // ponytail: one full scan of money-out rows per call; filter in SQL or index a normalized column if it gets slow
@@ -90,53 +89,45 @@ export function moneyOut(db: Db): OutRow[] {
     .map((t) => ({ id: t.id, date: t.date, amount_cents: t.amount_cents, names: new Set([t.payee, t.merchant_name, t.bank_description].map((n) => (n ? normalizeName(n) : ''))) }));
 }
 
-/** fallback: no money-out row carries the item's text, so it goes by the charge it was made from (History does the same). */
-function manualItem(db: Db, m: ManualRow, out: OutRow[], today: string): { item: RecurringItem; fallback: boolean } | null {
+function manualBill(m: ManualRow, out: OutRow[], today: string): Bill | null {
   let rows = out.filter((t) => t.names.has(m.match_text)).slice(0, 6);
-  const fallback = !rows.length;
-  if (fallback && m.source_transaction_id) {
-    rows = out.filter((t) => t.id === m.source_transaction_id);
-  }
-  if (!rows.length) return null;
+  const source = rows.length ? null : m.source_transaction_id;
+  if (source) rows = out.filter((t) => t.id === source);
+  const last = rows[0];
+  if (!last) return null;
   const amounts = rows.map((r) => -r.amount_cents).sort((a, b) => a - b);
   const median = Math.round((amounts[Math.floor((amounts.length - 1) / 2)]! + amounts[Math.floor(amounts.length / 2)]!) / 2);
-  const { cancelled, ended } = endState(rows[0]!.date, m.frequency, m.ended_on, today);
-  return { fallback, item: {
-    id: m.id, source: 'manual', name: m.name, frequency: m.frequency as RecurringItem['frequency'], amountCents: median,
-    variable: amounts[amounts.length - 1]! - amounts[0]! > median * 0.2, lastDate: rows[0]!.date, lastCents: -rows[0]!.amount_cents,
-    nextDate: ended ? null : rollForward(addInterval(rows[0]!.date, m.frequency), rows[0]!.date, m.frequency, today), monthlyCents: monthly(median, m.frequency),
-    priceUpCents: priceUp(-rows[0]!.amount_cents, median), isNew: false, hidden: m.hidden === 1, ended, cancelled, stopped: false,
+  const { cancelled, ended, nextDate, stopped } = schedule(last.date, m.frequency, m.ended_on, today);
+  return { source, keys: [m.match_text], ids: new Set(), item: {
+    id: m.id, source: 'manual', name: m.name, frequency: m.frequency, amountCents: median,
+    variable: amounts.at(-1)! - amounts[0]! > median * 0.2, lastDate: last.date, lastCents: -last.amount_cents,
+    nextDate, monthlyCents: monthly(median, m.frequency), priceUpCents: priceUp(-last.amount_cents, median), isNew: false, hidden: m.hidden === 1, ended, cancelled, stopped,
   } };
 }
 
-type Bill = { item: RecurringItem; keys: string[]; ids: Set<string>; source: string | null; active: boolean };
-
-/** Every Recurring item with what its charges match, as History matches them: a Plaid stream's charge ids and names, a manual item's text,
- * and its source charge only while no money-out row carries that text. */
 function bills(db: Db, today: string): Bill[] {
   // a stream Plaid stopped (inactive, not tombstoned) stays listed as ended
   const streams = db.prepare(`SELECT s.*, o.hidden AS o_hidden, o.name AS o_name, o.frequency AS o_frequency, o.ended_on AS o_ended_on FROM recurring_streams s
-      LEFT JOIN recurring_overrides o ON o.stream_id = s.stream_id WHERE s.status != 'tombstoned'`).all() as (StreamRow & { is_active: number })[];
+      LEFT JOIN recurring_overrides o ON o.stream_id = s.stream_id WHERE s.status != 'tombstoned'`).all() as StreamRow[];
   const all: Bill[] = streams.map((s) => {
     const frequency = (s.o_frequency ?? s.frequency) as RecurringItem['frequency'];
-    const { cancelled, ended: missed } = endState(s.last_date, frequency, s.o_ended_on, today);
-    const ended = missed || s.is_active === 0;
+    const { cancelled, ended, nextDate, stopped } = schedule(s.last_date, frequency, s.o_ended_on, today, s);
     const item: RecurringItem = {
       id: s.stream_id, source: 'plaid', name: s.o_name ?? s.name, frequency, amountCents: s.average_cents,
       variable: Math.abs(s.last_cents - s.average_cents) > s.average_cents * 0.2, lastDate: s.last_date, lastCents: s.last_cents,
-      nextDate: ended ? null : rollForward(s.o_frequency ? addInterval(s.last_date, frequency) : (s.next_date ?? addInterval(s.last_date, frequency)), s.last_date, frequency, today),
-      monthlyCents: monthly(s.average_cents, frequency), priceUpCents: priceUp(s.last_cents, s.average_cents), isNew: s.status === 'early_detection',
-      hidden: s.o_hidden === 1, ended, cancelled, stopped: s.is_active === 0,
+      nextDate, monthlyCents: monthly(s.average_cents, frequency), priceUpCents: priceUp(s.last_cents, s.average_cents), isNew: s.status === 'early_detection',
+      hidden: s.o_hidden === 1, ended, cancelled, stopped,
     };
-    return { item, keys: [s.name, item.name].map(normalizeName), ids: new Set(JSON.parse(s.transaction_ids) as string[]), source: null, active: s.is_active === 1 };
+    return { item, keys: [s.name, item.name].map(normalizeName), ids: new Set(JSON.parse(s.transaction_ids) as string[]), source: null };
   });
   // a bill Plaid also finds shows once, as Plaid's; the manual row comes back if that stream is hidden, stopped or gone
-  const plaidKeys = new Set(all.filter((b) => !b.item.hidden && b.active).flatMap((b) => b.keys));
+  const plaidKeys = new Set(all.filter((b) => !b.item.hidden && !b.item.stopped).flatMap((b) => b.keys));
   const manual = db.prepare('SELECT * FROM recurring_manual').all() as ManualRow[];
   const out = manual.length ? moneyOut(db) : [];
   for (const m of manual) {
-    const made = plaidKeys.has(m.match_text) ? null : manualItem(db, m, out, today);
-    if (made) all.push({ item: made.item, keys: [m.match_text], ids: new Set(), source: made.fallback ? m.source_transaction_id : null, active: true });
+    if (plaidKeys.has(m.match_text)) continue;
+    const bill = manualBill(m, out, today);
+    if (bill) all.push(bill);
   }
   return all;
 }

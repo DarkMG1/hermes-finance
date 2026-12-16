@@ -53,7 +53,7 @@ public struct PatchRecurringBody: Codable, Sendable {
 
     public init(item: RecurringItem, name: String, frequency: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.init(name: !trimmed.isEmpty && trimmed != item.name ? trimmed : nil,
+        self.init(name: name != item.name && !trimmed.isEmpty && trimmed != item.name ? trimmed : nil,
                   frequency: frequency != item.frequency ? frequency : nil)
     }
 }

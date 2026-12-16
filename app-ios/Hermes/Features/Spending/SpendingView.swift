@@ -3,6 +3,9 @@ import SwiftUI
 
 struct SpendingView: View {
     @Environment(AppModel.self) private var model
+    @State private var loadGeneration = OpenGeneration()
+    @State private var dueGeneration = OpenGeneration()
+    @State private var unpaidGeneration = OpenGeneration()
     @State private var period = SpendingPeriod.current(today: DayText.ymd(.now))
     @State private var state: LoadState<Spending> = .loading
     @State private var loadedPeriod: SpendingPeriod?
@@ -45,7 +48,7 @@ struct SpendingView: View {
                         let most = max(top.map(\.spentCents).max() ?? 1, 1)
                         // plain rows, not Swift Charts: on device its category axis drew each name half a row above its bar
                         Grid(alignment: .leading, horizontalSpacing: Space.s, verticalSpacing: Space.s) {
-                            ForEach(top, id: \.name) { category in
+                            ForEach(top, id: \.listId) { category in
                                 GridRow {
                                     Text(category.name).textStyle(.caption, color: Palette.secondaryText).lineLimit(1)
                                     GeometryReader { bar in
@@ -104,13 +107,16 @@ struct SpendingView: View {
     }
 
     private func loadDue() async {
-        if let list = try? await model.client?.recurring() { dueThisWeek = list.dueThisWeek }
+        let gen = dueGeneration.next()
+        guard let list = try? await model.client?.recurring(), !Task.isCancelled, dueGeneration.accepts(gen, presented: false) else { return }
+        dueThisWeek = list.dueThisWeek
     }
 
     private func loadUnpaid() async {
-        if let loaded = try? await model.reader?.read("/v1/reimbursements", as: Reimbursements.self) {
-            unpaid = loaded.value.unpaidCents
-        }
+        let gen = unpaidGeneration.next()
+        guard let loaded = try? await model.reader?.read("/v1/reimbursements", as: Reimbursements.self),
+              !Task.isCancelled, unpaidGeneration.accepts(gen, presented: false) else { return }
+        unpaid = loaded.value.unpaidCents
     }
 
     private func expenses(_ title: String, _ query: ExpensesQuery, total: Int) -> some View {
@@ -139,16 +145,14 @@ struct SpendingView: View {
     private func load() async {
         guard let reader = model.reader else { return }
         let requested = period
+        let gen = loadGeneration.next()
+        let result: LoadState<Spending>
         do {
-            let loaded = try await reader.read("/v1/spending", query: requested.queryItems, as: Spending.self)
-            guard !Task.isCancelled, requested == period else { return }
-            state = .loaded(loaded)
-            loadedPeriod = requested
-        } catch {
-            guard !Task.isCancelled, requested == period else { return }
-            state = .failed(errorMessage(error))
-            loadedPeriod = requested
-        }
+            result = .loaded(try await reader.read("/v1/spending", query: requested.queryItems, as: Spending.self))
+        } catch { result = .failed(errorMessage(error)) }
+        guard !Task.isCancelled, requested == period, loadGeneration.accepts(gen, presented: false) else { return }
+        state = result
+        loadedPeriod = requested
     }
 }
 

@@ -25,6 +25,44 @@ function setup() {
   return { get, send, db: deps.db };
 }
 
+test('biweekly bills round half cents up in the item and monthly total', async () => {
+  const { send, get, db } = setup();
+  db.prepare("UPDATE recurring_streams SET average_cents = 1539 WHERE stream_id = 's-tv'").run();
+  const bill = await send('PATCH', '/v1/recurring/s-tv', { frequency: 'biweekly' });
+  assert.deepEqual([bill.json().monthlyCents, (await get('/v1/recurring')).monthlyTotalCents], [3335, 3335]);
+});
+
+test('clearing a manual payee keeps the source charge in its bill history', async () => {
+  const { send, get, db } = setup();
+  seedTxn(db, { id: 'src', accountId: 'manual', date: '2026-03-01', amountCents: -321, payee: 'Synthetic Quill', bankDescription: '' });
+  const bill = await send('POST', '/v1/recurring', { transactionId: 'src', frequency: 'monthly' });
+  const cleared = await send('PATCH', '/v1/transactions/src', { payee: null });
+  assert.equal(cleared.json().recurring.id, bill.json().id);
+  const history = await get(`/v1/payee-history?recurringId=${bill.json().id}`);
+  assert.deepEqual([history.rows[0]?.transactionId, history.rows[0]?.name, history.totalCents], ['src', 'Synthetic Quill', 321]);
+});
+
+test('an untitled posted charge still belongs to its stream by id', async () => {
+  const { get, db } = setup();
+  db.prepare("UPDATE transactions SET bank_description = '' WHERE id = 'tv-ach'").run();
+  assert.equal((await get('/v1/transactions/tv-ach')).recurring.id, 's-tv');
+  const h = await get('/v1/payee-history?recurringId=s-tv');
+  assert.deepEqual([h.rows[0].transactionId, h.rows[0].name, h.totalCents], ['tv-ach', h.name, 3000]);
+});
+
+test('bill source fallback nets a positive split difference just like a name match', async () => {
+  const { send, get, db } = setup();
+  seedTxn(db, { id: 'src', accountId: 'a1', date: '2026-03-01', amountCents: -801, payee: 'Synthetic Wren' });
+  seedSplit(db, { id: '01', transactionId: 'src', amountCents: -600, categoryId: null });
+  seedSplit(db, { id: '02', transactionId: 'src', amountCents: -300, categoryId: null });
+  const bill = await send('POST', '/v1/recurring', { transactionId: 'src', frequency: 'monthly' });
+  const history = () => get(`/v1/payee-history?recurringId=${bill.json().id}`);
+  assert.equal((await history()).totalCents, 801);
+  await send('PATCH', '/v1/transactions/src', { payee: 'Synthetic Fern' });
+  const h = await history();
+  assert.deepEqual([h.rows[0].shareCents, h.rows[0].totalCents, h.totalCents], [801, null, 801]);
+});
+
 test('mark as recurring, rename, change interval, hide, show again, delete', async () => {
   const { get, send, db } = setup();
   const made = await send('POST', '/v1/recurring', { transactionId: 'sub', frequency: 'monthly' });
@@ -45,6 +83,32 @@ test('mark as recurring, rename, change interval, hide, show again, delete', asy
   assert.deepEqual([(await send('PATCH', '/v1/recurring/s-off', { hidden: true })).json().ended], [true]);
   db.prepare("UPDATE recurring_streams SET status = 'tombstoned' WHERE stream_id = 's-off'").run();
   assert.equal((await send('PATCH', '/v1/recurring/s-off', { hidden: false })).statusCode, 404);
+});
+
+test('concurrent edits merge and only stream names reset on null', async () => {
+  const { send, db } = setup();
+  db.prepare("UPDATE recurring_streams SET name = 'Synthetic Moss' WHERE stream_id = 's-tv'").run();
+  const manual = (await send('POST', '/v1/recurring', { transactionId: 'sub', frequency: 'monthly' })).json().id;
+  for (const id of [manual, 's-tv']) {
+    const url = `/v1/recurring/${id}`;
+    const name = id === manual ? 'Synthetic Quill ✧' : 'Synthetic Fern ✧';
+    const results = await Promise.all([send('PATCH', url, { name, hidden: true }), send('PATCH', url, { frequency: 'annually' })]);
+    assert.deepEqual(results.map((r) => r.statusCode), [200, 200]);
+    const shown = (await send('PATCH', url, { hidden: false })).json();
+    assert.deepEqual([shown.name, shown.frequency, shown.hidden], [name, 'annually', false]);
+    const reset = (await send('PATCH', url, { name: null })).json();
+    assert.equal(reset.name, id === manual ? name : 'Synthetic Moss');
+  }
+});
+
+test('replaying cancellation after revival leaves the new charge active', async () => {
+  const { send, get, db } = setup();
+  const cancel = () => send('PATCH', '/v1/recurring/s-tv', { ended: true }, 'cancel');
+  const original = await cancel();
+  assert.equal(original.json().cancelled, true);
+  db.prepare("UPDATE recurring_streams SET last_date = '2026-03-16' WHERE stream_id = 's-tv'").run();
+  assert.deepEqual((await cancel()).json(), original.json());
+  assert.equal((await get('/v1/recurring')).items.find((i: { id: string }) => i.id === 's-tv').ended, false);
 });
 
 test('renaming an irregular bill preserves its interval, prediction and monthly total', async () => {

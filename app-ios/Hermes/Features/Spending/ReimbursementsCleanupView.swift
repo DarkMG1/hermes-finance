@@ -4,6 +4,7 @@ import SwiftUI
 /// Rows still in the Reimbursement category, one per split line in it, to move onto a person's IOUs.
 struct ReimbursementsCleanupView: View {
     @Environment(AppModel.self) private var model
+    @State private var loadGeneration = OpenGeneration()
     @State private var entries: [ReimbursementsCleanup.Entry]?
     /// Moved or skipped; a skip is this screen's only, so it comes back on the next visit.
     @State private var hidden: Set<String> = []
@@ -80,11 +81,15 @@ struct ReimbursementsCleanupView: View {
 
     private func load() async {
         guard let reader = model.reader else { return }
+        let gen = loadGeneration.next()
+        var current: Bool { !Task.isCancelled && loadGeneration.accepts(gen, presented: false) }
         do {
-            entries = try await reader.read("/v1/people/reimbursements-cleanup", as: ReimbursementsCleanup.self).value.rows
+            let rows = try await reader.read("/v1/people/reimbursements-cleanup", as: ReimbursementsCleanup.self).value.rows
+            guard current else { return }
+            entries = rows
             error = nil
         } catch {
-            self.error = errorMessage(error)
+            if current { self.error = errorMessage(error) }
         }
     }
 }

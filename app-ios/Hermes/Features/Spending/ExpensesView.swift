@@ -18,7 +18,7 @@ struct ExpensesView: View {
     @State private var lastLoad: Loaded<ExpensesPage>?
     @State private var generation = 0
     @State private var opened: Opened?
-    @State private var openGeneration = 0
+    @State private var openGeneration = OpenGeneration()
     @State private var reloadedTotal: Int?
 
     private enum Opened: Identifiable {
@@ -92,11 +92,11 @@ struct ExpensesView: View {
     private func open(_ row: ExpenseRow) async {
         guard let reader = model.reader else { return }
         // a slow read must not open over a sheet a later tap already opened
-        openGeneration += 1
-        let gen = openGeneration
+        let gen = openGeneration.next()
+        var current: Bool { !Task.isCancelled && openGeneration.accepts(gen, presented: opened != nil) }
         do {
             let transaction = try await reader.read("/v1/transactions/\(row.transactionId)", as: LedgerTransaction.self).value
-            guard gen == openGeneration, opened == nil else { return }
+            guard current else { return }
             if let lineId = row.lineId, !transaction.splitLines.contains(where: { $0.id == lineId }) {
                 // re-split since this list loaded, so the line has a new id
                 await load(reset: true)
@@ -108,9 +108,9 @@ struct ExpensesView: View {
                 opened = .transaction(transaction)
             }
         } catch ClientError.api(status: 404, _) {
-            await load(reset: true)
+            if current { await load(reset: true) }
         } catch {
-            self.error = errorMessage(error)
+            if current { self.error = errorMessage(error) }
         }
     }
 
@@ -125,7 +125,7 @@ struct ExpensesView: View {
         do {
             let page = try await reader.read("/v1/expenses", query: request.items, as: ExpensesPage.self)
             guard gen == generation, !Task.isCancelled else { return }
-            rows = reset ? page.value.rows : rows + page.value.rows
+            rows = (reset ? [] : rows).appendingPage(page.value.rows)
             cursor = page.value.nextCursor
             lastLoad = page
             error = nil
