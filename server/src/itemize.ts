@@ -10,6 +10,7 @@ import { writeSplit } from './splits.ts';
 
 /** The owner, in item people lists and share results. */
 export const ME = 'me';
+const meFirst = (people: string[]) => people.includes(ME) ? [ME, ...people.filter((p) => p !== ME)] : people;
 
 type ShareItem = { amountCents: number; people: string[] };
 export type ShareInput = { items: ShareItem[]; taxCents: number; tipCents: number; feesCents: number; targetCents: number };
@@ -36,42 +37,35 @@ export function computeShares(input: ShareInput): ShareResult {
   const itemsTotal = items.reduce((s, i) => s + i.amountCents, 0);
   if (!Number.isSafeInteger(itemsTotal)) throw new ShareError('the items total is too large');
   if (itemsTotal <= 0) throw new ShareError('the items must add up to more than zero');
-  const order: string[] = [];
   const base = new Map<string, number>();
   // odd cents each person has had so far, so they spread across the bill instead of piling on one person
   const odd = new Map<string, number>();
   for (const item of items) {
     if (!item.people.length) throw new ShareError('every item needs someone');
     if (new Set(item.people).size !== item.people.length) throw new ShareError('a person is listed twice on an item');
-    for (const p of item.people) if (!order.includes(p)) order.push(p);
-    const people = item.people.includes(ME) ? [ME, ...item.people.filter((p) => p !== ME)] : item.people;
+    const people = meFirst(item.people);
     const each = Math.trunc(item.amountCents / people.length);
     const rem = item.amountCents - each * people.length;
     const s = Math.sign(rem);
-    const takers = people.map((p, i) => ({ p, i })).sort((a, b) => s * ((odd.get(a.p) ?? 0) - (odd.get(b.p) ?? 0)) || a.i - b.i)
-      .slice(0, Math.abs(rem)).map((x) => x.p);
+    const takers = people.toSorted((a, b) => s * ((odd.get(a) ?? 0) - (odd.get(b) ?? 0))).slice(0, Math.abs(rem));
     for (const p of people) base.set(p, (base.get(p) ?? 0) + each);
     for (const p of takers) { base.set(p, (base.get(p) ?? 0) + s); odd.set(p, (odd.get(p) ?? 0) + s); }
   }
-  const people = order.includes(ME) ? [ME, ...order.filter((p) => p !== ME)] : order;
-  for (const p of people) if ((base.get(p) ?? 0) <= 0) throw new ShareError("each person's items must add up to more than zero");
-  const cents = new Map<string, number>();
-  const frac = new Map<string, number>();
-  for (const p of people) {
-    const n = BigInt(base.get(p) ?? 0) * BigInt(targetCents);
-    cents.set(p, Number(n / BigInt(itemsTotal)));
-    frac.set(p, Number(n % BigInt(itemsTotal)));
-  }
-  let left = targetCents - [...cents.values()].reduce((a, b) => a + b, 0);
-  const ranked = people.filter((p) => p !== ME).sort((a, b) => (frac.get(b) ?? 0) - (frac.get(a) ?? 0) || people.indexOf(a) - people.indexOf(b));
-  const queue = people.includes(ME) ? [ME, ...ranked] : ranked;
-  for (let i = 0; left > 0 && i < queue.length; i += 1, left -= 1) cents.set(queue[i]!, (cents.get(queue[i]!) ?? 0) + 1);
-  if (left !== 0) throw new ShareError('the total could not be divided safely');
-  if (people.some((p) => (cents.get(p) ?? 0) <= 0)) throw new ShareError("each person's share must be more than zero");
-  return {
-    shares: people.map((p) => ({ person: p, cents: cents.get(p) ?? 0 })),
-    gapCents: targetCents - (itemsTotal + input.taxCents + input.tipCents + input.feesCents),
-  };
+  const people = meFirst([...base.keys()]);
+  const priority = new Map<string, number>();
+  const shares = people.map((person) => {
+    const subtotal = base.get(person)!;
+    if (subtotal <= 0) throw new ShareError("each person's items must add up to more than zero");
+    const n = BigInt(subtotal) * BigInt(targetCents);
+    priority.set(person, person === ME ? itemsTotal : Number(n % BigInt(itemsTotal)));
+    return { person, cents: Number(n / BigInt(itemsTotal)) };
+  });
+  const left = targetCents - shares.reduce((sum, share) => sum + share.cents, 0);
+  if (left < 0 || left > shares.length) throw new ShareError('the total could not be divided safely');
+  const queue = shares.toSorted((a, b) => priority.get(b.person)! - priority.get(a.person)!);
+  for (const share of queue.slice(0, left)) share.cents += 1;
+  if (shares.some((s) => s.cents <= 0)) throw new ShareError("each person's share must be more than zero");
+  return { shares, gapCents: targetCents - (itemsTotal + input.taxCents + input.tipCents + input.feesCents) };
 }
 
 type AppliedLine = { personId: string | null; amountCents: number };
@@ -101,34 +95,37 @@ export function getItemization(db: Db, txnId: string): Itemization {
   };
 }
 
-export function replaceItems(db: Db, txnId: string, items: { name: string; amountCents: number; people: string[] }[]): void {
+export function replaceItems(db: Db, txnId: string, items: SaveItemsBody['items']): void {
   db.prepare('DELETE FROM receipt_items WHERE transaction_id = ?').run(txnId);
   const insert = db.prepare('INSERT INTO receipt_items (id, transaction_id, position, name, amount_cents, people) VALUES (?, ?, ?, ?, ?, ?)');
   items.forEach((i, n) => insert.run(randomUUID(), txnId, n, i.name, i.amountCents, JSON.stringify(i.people)));
 }
 
-/** The items save: split (own purchase) or my share ("they paid"). The receipt exists; the row is live and money out. */
-export function applyItems(db: Db, id: string, body: SaveItemsBody, nowIso: string): Transaction {
-  const txn = getTransaction(db, id, localDay(new Date(nowIso)))!;
-  const payer = txn.paidByPersonId;
-  const stored = new Set((db.prepare('SELECT people FROM receipt_items WHERE transaction_id = ?').pluck().all(id) as string[])
-    .flatMap((p) => JSON.parse(p) as string[]));
+export function checkedShares(db: Db, body: SaveItemsBody, stored: Set<string>, txn?: Transaction) {
+  const id = txn?.id ?? '';
+  const payer = txn?.paidByPersonId;
   body.items.forEach((item, i) => item.people.forEach((p) => {
     // someone already on the items stays, archived or not; on a "they paid" row anyone can have had an item, and only my share is recorded
     if (p !== ME && !stored.has(p)) assertPersonTaggable(db, p, `items.${i}.people`, id, p === payer ? 'payer' : 'person');
   }));
-  const itemsTotal = body.items.reduce((s, i) => s + i.amountCents, 0);
-  // someone else paid: the receipt's own total, so an item the read missed still lands on someone; without one, what the items add up to
-  const receiptTotal = payer ? db.prepare('SELECT total_cents FROM receipts WHERE transaction_id = ?').pluck().get(id) as number | null : null;
-  const target = !payer ? -txn.amountCents : receiptTotal && receiptTotal > 0 ? receiptTotal : itemsTotal + body.taxCents + body.tipCents + body.feesCents;
-  let shares;
+  const printed = payer ? db.prepare('SELECT total_cents FROM receipts WHERE transaction_id = ?').pluck().get(id) as number | null : null;
+  const targetCents = txn && !payer ? -txn.amountCents : printed && printed > 0 ? printed
+    : body.items.reduce((s, i) => s + i.amountCents, body.taxCents + body.tipCents + body.feesCents);
   try {
-    ({ shares } = computeShares({ items: body.items, taxCents: body.taxCents, tipCents: body.tipCents, feesCents: body.feesCents, targetCents: target }));
+    return { targetCents, shares: computeShares({ ...body, targetCents }).shares };
   } catch (e) {
     if (e instanceof ShareError) throw new ApiError(400, 'INVALID_REQUEST', `items: ${e.message}`, 'items');
     throw e;
   }
-  if (payer) {
+}
+
+export function applyItems(db: Db, id: string, body: SaveItemsBody, nowIso: string): Transaction {
+  const today = localDay(new Date(nowIso));
+  const txn = getTransaction(db, id, today)!;
+  const stored = new Set((db.prepare('SELECT people FROM receipt_items WHERE transaction_id = ?').pluck().all(id) as string[])
+    .flatMap((p) => JSON.parse(p) as string[]));
+  const { shares } = checkedShares(db, body, stored, txn);
+  if (txn.paidByPersonId) {
     const mine = shares.find((s) => s.person === ME)?.cents ?? 0;
     if (mine <= 0) throw new ApiError(400, 'INVALID_REQUEST', 'items: your share must be more than zero', 'items');
     db.prepare('UPDATE transactions SET amount_cents = ?, updated_at = ? WHERE id = ?').run(-mine, nowIso, id);
@@ -155,5 +152,5 @@ export function applyItems(db: Db, id: string, body: SaveItemsBody, nowIso: stri
   db.prepare('UPDATE inbox_receipts SET split_applied = 1 WHERE linked_transaction_id = ?').run(id);
   db.prepare('UPDATE receipts SET tax_cents = ?, tip_cents = ?, fees_cents = ?, applied_lines = ? WHERE transaction_id = ?')
     .run(body.taxCents, body.tipCents, body.feesCents, JSON.stringify(currentLines(db, id)), id);
-  return getTransaction(db, id, localDay(new Date(nowIso)))!;
+  return getTransaction(db, id, today)!;
 }

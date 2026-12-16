@@ -178,7 +178,10 @@ struct InboxReceiptView: View {
 
     /// Mine: nobody else on it, whether it was all for someone or split by its items.
     private func setMine() async {
-        if receipt.forPersonId != nil { await setFor(nil); return }
+        if receipt.forPersonId != nil {
+            await setFor(nil)
+            guard receipt.forPersonId == nil else { return }
+        }
         guard receipt.taggedPersonIds?.isEmpty == false, !busy, let client = model.client else { return }
         busy = true
         defer { busy = false }
@@ -207,7 +210,7 @@ struct InboxReceiptView: View {
     }
 
     private var day: Date {
-        DayText.date(receipt.purchaseDate ?? String(receipt.capturedAt.prefix(10))) ?? .now
+        DayText.date(receipt.day) ?? .now
     }
 
     private func loadPhoto() async {

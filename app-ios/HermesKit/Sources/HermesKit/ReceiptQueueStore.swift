@@ -78,6 +78,7 @@ public struct ReceiptQueueStore: Sendable {
             return
         }
         guard let file = file(id) else { throw CocoaError(.fileNoSuchFile) }
+        guard !pending.contains(id) else { throw CocoaError(.fileWriteFileExists) }
         #if os(iOS)
         try jpeg.write(to: file, options: [.atomic, .completeFileProtection])
         #else
@@ -87,14 +88,13 @@ public struct ReceiptQueueStore: Sendable {
     }
 
     public mutating func delete(_ id: String) throws {
-        guard !uploading.contains(id), let file = file(id) else { return }
+        guard let file = file(id), !activeUploads.contains(file) else { return }
         try FileManager.default.removeItem(at: file)
         pending.removeAll { $0 == id }
     }
 
     public mutating func beginUpload(_ id: String) -> Upload? {
-        guard pending.contains(id), let file = file(id), !activeUploads.contains(file) else { return nil }
-        activeUploads.insert(file)
+        guard pending.contains(id), let file = file(id), activeUploads.insert(file).inserted else { return nil }
         return Upload(id: id, file: file, generation: generation)
     }
 

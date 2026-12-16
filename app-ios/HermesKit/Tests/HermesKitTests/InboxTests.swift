@@ -19,11 +19,26 @@ import Testing
     var waiting = try #require(json["waiting"] as? [[String: Any]])
     waiting[0].removeValue(forKey: "forPersonId")
     waiting[0].removeValue(forKey: "taggedPersonIds")
+    waiting[0].removeValue(forKey: "payee")
     json["waiting"] = waiting
     let list = try JSONDecoder().decode(InboxList.self, from: JSONSerialization.data(withJSONObject: json))
     #expect(list.waiting.first?.forPersonId == nil)
     #expect(list.waiting.first?.taggedPersonIds == nil)
+    #expect(list.waiting.first?.payee == nil)
     #expect(list.waiting.first?.subtitle(day: "Today", personName: { _ in "Someone" }) == "Today · Split")
+}
+
+@Test func inboxDayUsesThePrintedDateOrTheLocalCaptureDay() throws {
+    let json = try #require(JSONSerialization.jsonObject(with: fixture("inbox")) as? [String: Any])
+    var receipt = try #require((json["waiting"] as? [[String: Any]])?.first)
+    let capture = Date(timeIntervalSince1970: 7_200)
+    for (time, printed) in [("1970-01-01T02:00:00.000Z", nil), ("1970-01-01T02:00:00Z", nil), ("", "2026-02-28")] {
+        receipt["capturedAt"] = time
+        receipt["purchaseDate"] = printed
+        let row = try JSONDecoder().decode(InboxReceipt.self, from: JSONSerialization.data(withJSONObject: receipt))
+        let local = capture.formatted(Date.ISO8601FormatStyle(timeZone: .current).year().month().day())
+        #expect(row.day == (printed ?? local))
+    }
 }
 
 @Test func inboxSubtitleKeepsTagsAndSuggestionsTogether() throws {

@@ -134,6 +134,25 @@ test('a person archived after selecting For cannot acquire a new charge on link'
   assert.equal(getInboxRow(db, 'r1')!.linked_at, null);
 });
 
+test('undated receipts match from the local capture day across a month end', () => {
+  const saved = process.env.TZ;
+  try {
+    process.env.TZ = 'Etc/GMT+5';
+    const { deps, db, snap, charge } = setup();
+    snap('r1');
+    db.prepare("UPDATE inbox_receipts SET captured_at = '2026-03-01T02:00:00.000Z'").run();
+    storeRead(db, 'r1', { ...READ, purchaseDate: null }, 'now');
+    charge('start', '2026-02-27', -1050);
+    charge('end', '2026-03-05', -1365);
+    charge('late', '2026-03-06', -1050);
+    assert.deepEqual(listInbox(db, '2026-03-15').waiting[0]!.suggestions.map((t) => t.id), ['end', 'start']);
+    assert.equal(matchInbox(deps), 1);
+    assert.equal(getInboxRow(db, 'r1')!.linked_transaction_id, 'start');
+  } finally {
+    if (saved === undefined) delete process.env.TZ; else process.env.TZ = saved;
+  }
+});
+
 test('two exact charges, or two receipts after one charge, only suggest', () => {
   const { deps, db, snap, charge } = setup();
   snap('r1');
@@ -148,6 +167,19 @@ test('two exact charges, or two receipts after one charge, only suggest', () => 
   two.charge('c1', '2026-03-11', -1050);
   assert.equal(matchInbox(two.deps), 0);
   assert.deepEqual(listInbox(two.db, '2026-03-15').waiting.map((w) => w.suggestions.map((s) => s.id)), [['c1'], ['c1']]);
+});
+
+test('five suggestions prefer exact ties but an older hidden exact match still prevents auto-link', () => {
+  const { db, deps, snap, charge } = setup();
+  snap('r1');
+  storeRead(db, 'r1', READ, 'now');
+  charge('older', '2026-03-10', -1050);
+  charge('exact', '2026-03-11', -1050);
+  charge('under', '2026-03-15', -1049);
+  charge('over', '2026-03-15', -1366);
+  for (const day of [11, 12, 13, 14]) charge(`near-${day}`, `2026-03-${day}`, -1365);
+  assert.deepEqual(listInbox(db, '2026-03-15').waiting[0]!.suggestions.map((s) => s.id), ['near-14', 'near-13', 'near-12', 'exact', 'near-11']);
+  assert.equal(matchInbox(deps), 0);
 });
 
 test('a tip-sized charge from the same store is a suggestion; another store, a they-paid row or one with a receipt is not', () => {
@@ -246,7 +278,7 @@ test('link refusals: unknown, money in, already has a receipt, already linked', 
   assert.equal(code(() => linkInbox(deps, 'r1', 'c1')), 'NOT_FOUND');
 });
 
-test('storeRead does nothing on a linked or deleted row; saving tags sets a missing total', () => {
+test('storeRead does nothing on a linked or deleted row; a total from typed items follows them, a read one stays', () => {
   const { deps, db, snap, charge } = setup();
   snap('r1');
   charge('c1', '2026-03-11', -500);
@@ -254,8 +286,26 @@ test('storeRead does nothing on a linked or deleted row; saving tags sets a miss
   assert.equal(storeRead(db, 'r1', READ, 'now'), false);
   assert.equal(storeRead(db, 'gone', READ, 'now'), false);
   snap('r2');
-  saveInboxItems(db, 'r2', { items: [{ name: 'Synthetic Pear', amountCents: 300, people: ['me'] }], taxCents: 20, tipCents: 0, feesCents: 0 });
-  assert.equal(getInboxRow(db, 'r2')!.total_cents, 320);
+  const total = (id: string) => listInbox(db, '2026-03-15').waiting.find((w) => w.id === id)!.totalCents;
+  const pear = (amountCents: number) => ({ items: [{ name: 'Synthetic Pear', amountCents, people: ['me'] }], taxCents: 20, tipCents: 0, feesCents: 0 });
+  saveInboxItems(db, 'r2', pear(300));
+  assert.equal(total('r2'), 320);
+  saveInboxItems(db, 'r2', pear(500));
+  assert.equal(total('r2'), 520);
+  snap('r3');
+  storeRead(db, 'r3', READ, 'now');
+  saveInboxItems(db, 'r3', pear(500));
+  assert.equal(total('r3'), 1050);
+});
+
+test('a zero total read is no total: Paid by asks for one, and typed items supply it', () => {
+  const { db, snap } = setup();
+  snap('r1');
+  storeRead(db, 'r1', { ...READ, totalCents: 0 }, 'now');
+  const listed = () => listInbox(db, '2026-03-15').waiting[0]!;
+  assert.equal(listed().totalCents, null);
+  saveInboxItems(db, 'r1', { ...READ, items: READ.items.map((i) => ({ ...i, people: ['me'] })) });
+  assert.equal(listed().totalCents, 1050);
 });
 
 test('an exact-amount charge from another store only suggests; a receipt with no store never links', () => {
@@ -344,6 +394,15 @@ test('a waiting receipt offers the payee name already used for its store: most s
   txn('k11', { merchantName: 'Synthetic Mart', source: 'plaid', sourceId: 's-k11' });
   const payees = Object.fromEntries(listInbox(db, '2026-03-15').waiting.map((w) => [w.id, w.payee]));
   assert.deepEqual(payees, { r1: 'Synthetic Grocer', r2: 'Synthetic', r3: 'Synthetic', r4: 'Synthetic', r5: 'Synthetic', r6: null, r7: 'Synthetic Mart' });
+});
+
+test('payee ties use alphabetical order and only whole words match', () => {
+  const { db, snap, charge } = setup();
+  for (const id of ['one', 'two']) snap(id);
+  storeRead(db, 'one', { ...READ, merchant: 'Zorblax Bank 42' }, 'now');
+  storeRead(db, 'two', { ...READ, merchant: 'Zorblax Banks' }, 'now');
+  for (const payee of ['Zorblax-Bank', 'Zorblax Bank']) charge(payee, '2026-03-01', -1, { payee });
+  assert.deepEqual(listInbox(db, '2026-03-15').waiting.map((r) => r.payee), ['Zorblax Bank', 'Zorblax Banks']);
 });
 
 test('a receipt with no known store keeps its own name', () => {

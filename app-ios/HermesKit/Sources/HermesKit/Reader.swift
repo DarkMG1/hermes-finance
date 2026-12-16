@@ -43,7 +43,7 @@ public struct Reader: Sendable {
             if !Task.isCancelled { cache.store(data, key: key, savedAt: savedAt, generation: generation, request: request) }
             return Loaded(value: value, savedAt: savedAt, fromCache: false)
         } catch let error as ClientError {
-            guard Self.isServerDown(error), let hit = cache.load(key: key) else { throw error }
+            guard Self.isServerDown(error), let hit = cache.load(key: key), cache.currentGeneration == generation else { throw error }
             return Loaded(value: try client.decode(hit.data), savedAt: hit.savedAt, fromCache: true)
         }
     }

@@ -159,7 +159,7 @@ public enum Redaction {
     private static func spans(_ row: [(index: Int, line: TextLine)], accounts: Bool, labelled: Bool) -> [(index: Int, range: Range<Int>)] {
         let (text, starts) = joined(row)
         let all = NSRange(location: 0, length: text.utf16.count), ns = text as NSString
-        let digits = { (r: NSRange) in ns.substring(with: r).filter(\.isASCII).filter(\.isNumber).count }
+        let digits = { (r: NSRange) in ns.substring(with: r).filter { $0.isASCII && $0.isNumber }.count }
         // a read-as-digits match counts only with most of its digits real, so words never black out
         let read = String(text.map { confusable[$0] ?? $0 })
         var matches = identifier.matches(in: text, range: all).map(\.range)
@@ -172,8 +172,8 @@ public enum Redaction {
             matches += digitRun.matches(in: text, range: all).map(\.range).filter { digits($0) >= 5 && !has(date, ns.substring(with: $0)) }
         }
         // the read-as-digits pass finds most matches again
-        var seen = Set<[Int]>()
-        return matches.filter { seen.insert([$0.location, $0.length]).inserted }.flatMap { pieces(row, starts, $0) }
+        var seen = Set<NSRange>()
+        return matches.filter { seen.insert($0).inserted }.flatMap { pieces(row, starts, $0) }
     }
 
     private static func merge(_ boxes: [Box]) -> [Box] {

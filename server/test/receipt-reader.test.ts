@@ -65,6 +65,11 @@ test('a non-2xx answer, a missing tool call, invalid input or a network failure 
   for (const f of bad) await assert.rejects(makeReader('k', 'm', f).read(JPEG), ReaderError);
 });
 
+test('a null content block is invalid reader output', async () => {
+  const reader = makeReader('k', 'm', async () => Response.json({ content: [null] }));
+  await assert.rejects(reader.read(JPEG), { name: 'ReaderError', code: 'INVALID_OUTPUT' });
+});
+
 test('a timeout is TIMEOUT; other fetch failures are UNREACHABLE; a null body is INVALID_OUTPUT', async () => {
   const code = async (f: () => Promise<Response>) => {
     try { await makeReader('k', 'm', f).read(JPEG); } catch (e) { return (e as ReaderError).code; }
@@ -95,6 +100,21 @@ test('the daily read limit counts reads recorded in ai_usage, so a restart does 
   for (let i = 0; i < 200; i += 1) add.run(at);
   await assert.rejects(readReceipt(deps, 'transaction:t1', JPEG), (e: ApiError) => e.status === 429 && e.code === 'READ_LIMIT');
   assert.equal(calls, 0);
+});
+
+test('two running plus twenty waiting fill the queue and queued keys cannot repeat', async () => {
+  const { deps, reader } = makeTestDeps();
+  const gate = Promise.withResolvers<void>();
+  const read = reader.read.bind(reader);
+  reader.read = async () => { await gate.promise; return read(); };
+  const run = (id: number) => readReceipt(deps, `inbox:${id}`, JPEG, true);
+  const pending = Array.from({ length: 22 }, (_, i) => run(i));
+  await assert.rejects(run(21), { code: 'READ_IN_PROGRESS' });
+  await assert.rejects(run(22), { code: 'READ_BUSY' });
+  gate.resolve();
+  await Promise.all(pending);
+  await run(21);
+  assert.equal(reader.calls, 23);
 });
 
 test('reads that fail or time out free their slots: queued reads run and the queue empties', async () => {

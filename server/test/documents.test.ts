@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildApp } from '../src/app.ts';
-import { purgeUnlinked } from '../src/documents.ts';
+import { linkDocument, listDocuments, purgeUnlinked, replaceLink, saveDocument, unlinkRecord } from '../src/documents.ts';
 import { ProfileDrafts, type ProfileKind } from '@hermes/shared';
 import { AUTH, makeTestDeps } from './helpers.ts';
 import { stubRead } from './fake-reader.ts';
@@ -27,6 +27,18 @@ function setup() {
   const job = async () => (await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'current' })).json().id as string;
   return { ...t, app, get, send, read, docs, exists, job };
 }
+
+test('replacing one of several links drops only orphan pages and keeps unrelated records', () => {
+  const { deps: { db, now }, exists } = setup();
+  const [single, shared, fresh] = [1, 2, 3].map((i) => saveDocument(db, 'pay_stub', [page(i)], now())) as [string, string, string];
+  for (const id of [single, shared, fresh]) linkDocument(db, id, 'pay_stub', 'quill');
+  linkDocument(db, shared, 'pay_stub', 'wren');
+  replaceLink(db, fresh, 'pay_stub', 'quill');
+  assert.deepEqual(listDocuments(db).map((d) => [d.id, d.links[0]!.recordId]), [[fresh, 'quill'], [shared, 'wren']]);
+  assert.equal(exists(single), false);
+  unlinkRecord(db, 'pay_stub', 'quill');
+  assert.deepEqual(listDocuments(db).map((d) => d.id), [shared]);
+});
 
 test('a read keeps exactly its pages, served one by one; out of range or unknown is 404', async () => {
   const { get, read, profileReader } = setup();

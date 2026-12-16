@@ -294,6 +294,14 @@ test('a photo replaced during the read answers 409 and stores nothing', async ()
   assert.equal((await s.items('own')).json().readAt, null);
 });
 
+test('same-millisecond photo replacement still rejects the old read', async () => {
+  const { read, items, reader, deps } = setup();
+  reader.onRead = () => deps.db.prepare("UPDATE receipts SET jpeg = ? WHERE transaction_id = 'own'").run(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 2]));
+  const response = await read('own');
+  assert.deepEqual([response.statusCode, response.json().code], [409, 'RECEIPT_CHANGED']);
+  assert.deepEqual((await items('own')).json().items, []);
+});
+
 test('reading money in is refused before the reader runs', async () => {
   const { read, reader } = setup();
   const r = await read('refund');

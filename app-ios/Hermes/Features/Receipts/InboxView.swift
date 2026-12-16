@@ -61,7 +61,8 @@ struct InboxView: View {
             Section {
                 ForEach(list?.waiting ?? []) { receipt in
                     NavigationLink { InboxReceiptView(receipt: receipt) { await load() } } label: {
-                        ListRow(title: receipt.merchant ?? "Receipt", subtitle: subtitle(receipt)) {
+                        let subtitle = receipt.subtitle(day: DayText.display(receipt.day), personName: model.personName)
+                        ListRow(title: receipt.merchant ?? "Receipt", subtitle: subtitle) {
                             if let total = receipt.totalCents { MoneyText(cents: total, colored: false) }
                         }
                     }
@@ -101,11 +102,6 @@ struct InboxView: View {
             }
         }
         .onChange(of: queue.pending.count) { Task { await load() } }
-    }
-
-    private func subtitle(_ r: InboxReceipt) -> String {
-        let day = r.purchaseDate.map(DayText.display) ?? DayText.display(String(r.capturedAt.prefix(10)))
-        return r.subtitle(day: day, personName: model.personName)
     }
 
     private func load() async {
