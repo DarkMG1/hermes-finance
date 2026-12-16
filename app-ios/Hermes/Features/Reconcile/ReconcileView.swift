@@ -148,11 +148,9 @@ struct ReconcileView: View {
         error = nil
         pendingChecks.insert(transaction.id)
         writes += 1
-        defer { writes += 1 }
         withAnimation { rows.removeAll { $0.id == transaction.id } }
         do {
-            _ = try await client.setReconciled(id: transaction.id, reconciled: true, amountCents: transaction.amountCents,
-                                               idempotencyKey: UUID().uuidString)
+            _ = try await setReconciled(client, transaction.id, true, amountCents: transaction.amountCents)
             pendingChecks.remove(transaction.id)
             if inMonth(transaction) { withAnimation { undo = transaction } }
             await loadMonths()
@@ -169,10 +167,9 @@ struct ReconcileView: View {
         guard let client = model.client else { return }
         error = nil
         writes += 1
-        defer { writes += 1 }
         withAnimation { undo = nil }
         do {
-            let fresh = try await client.setReconciled(id: transaction.id, reconciled: false, amountCents: nil, idempotencyKey: UUID().uuidString)
+            let fresh = try await setReconciled(client, transaction.id, false, amountCents: nil)
             if fresh == transaction { await restore(fresh) } else { await load() }
             await loadMonths()
         } catch {
@@ -180,13 +177,17 @@ struct ReconcileView: View {
         }
     }
 
+    /// Bumps `writes` as soon as the server answers, before any other await, so a list read that started earlier is thrown away.
+    private func setReconciled(_ client: APIClient, _ id: String, _ reconciled: Bool, amountCents: Int?) async throws -> LedgerTransaction {
+        defer { writes += 1 }
+        return try await client.setReconciled(id: id, reconciled: reconciled, amountCents: amountCents, idempotencyKey: UUID().uuidString)
+    }
+
     private func inMonth(_ transaction: LedgerTransaction) -> Bool { transaction.date.prefix(7) == month ?? "" }
 
     private func restore(_ transaction: LedgerTransaction) async {
-        // A refresh after the check can erase the row's original position.
-        guard inMonth(transaction), let position = order[transaction.id] else { return await load() }
+        guard inMonth(transaction), let index = ReconcileMonth.insertIndex(of: transaction.id, order: order, rows: rows) else { return await load() }
         guard !rows.contains(where: { $0.id == transaction.id }) else { return }
-        let index = rows.firstIndex { (order[$0.id] ?? .max) > position } ?? rows.endIndex
         withAnimation { rows.insert(transaction, at: index) }
     }
 }

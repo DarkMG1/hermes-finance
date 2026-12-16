@@ -149,7 +149,8 @@ export function assertCategoryExists(db: Db, id: string | null | undefined, fiel
 export const NEGATIVE_TYPES = new Set(['credit', 'loan']);
 
 export function learnCategory(db: Db, transactionId: string, categoryId: string, nowIso: string): void {
-  // An isolated edit must not move every sibling into or out of spending.
+  // An isolated edit must not move every sibling into or out of spending; a card payment teaches only a transfer category,
+  // which keeps every card payment out of spending.
   const plaid = db.prepare(`SELECT t.plaid_category FROM transactions t JOIN categories c ON c.id = ?
     WHERE t.id = ? AND t.source IN ('plaid', 'applecard')
       AND NOT EXISTS (SELECT 1 FROM split_lines WHERE transaction_id = t.id)
@@ -219,6 +220,7 @@ export function fitSplitToAmount(db: Db, transactionId: string, nowIso: string):
   if (!sameSign || lines.filter((l) => l.a !== 0).length < 2) {
     const links = captureLinks(db, transactionId);
     db.prepare('DELETE FROM split_lines WHERE transaction_id = ?').run(transactionId);
+    // the split ends: the row takes the category and person of the largest remaining line
     const winner = lines.reduce((best, line) => Math.abs(line.a) > Math.abs(best.a) ? line : best);
     db.prepare('UPDATE transactions SET category_id = ?, person_id = ?, payee = COALESCE(?, payee), updated_at = ? WHERE id = ?')
       .run(winner.c, winner.p, winner.n, nowIso, transactionId);

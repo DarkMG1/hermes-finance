@@ -1,6 +1,7 @@
 public extension Array where Element: Identifiable {
     /// Keep the loaded copy when a date edit makes a later page repeat a row.
     func appendingPage(_ page: [Element]) -> [Element] {
+        // shortcut: unseen rows moved ahead of a cursor need a refresh; add cursor revisions if automatic recovery is required.
         var ids = Set(map(\.id))
         return self + page.filter { ids.insert($0.id).inserted }
     }

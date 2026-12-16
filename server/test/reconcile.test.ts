@@ -194,6 +194,8 @@ test('undo returns the corrected charge and replaying the old check cannot close
   assert.deepEqual([undo.reconciled, undo.amountCents], [false, -303]);
   assert.deepEqual((await check()).json(), first.json());
   assert.deepEqual((await get('/v1/reconcile?month=2026-02')).transactions.at(-1), undo);
+  assert.deepEqual(deps.db.prepare("SELECT reconciled_at, reconciled_cents FROM transactions WHERE id = 'feb-b'").get(),
+    { reconciled_at: null, reconciled_cents: null });
 });
 
 test('a row someone else paid shows in its month and marks with the share shown', async () => {
