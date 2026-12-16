@@ -28,7 +28,7 @@ jobs:
       - run: docker run --rm --entrypoint bash -v "$PWD:/work" -w /work ghcr.io/realm/swiftlint:0.65.1@sha256:f47e083201e47a136cda5ae847595bfe00226c444ca226fa74fa5dc648a9b057 scripts/check-ios-lint.sh
   hermeskit:
     runs-on: ubuntu-latest
-    container: swift:6.2-noble@sha256:e508ef1e4be68087f720de622b91cbf1e32799a7aa96134b35e6f1a1d656db7a
+    container: public.ecr.aws/docker/library/swift:6.2-noble@sha256:e508ef1e4be68087f720de622b91cbf1e32799a7aa96134b35e6f1a1d656db7a
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: swift test --package-path app-ios/HermesKit

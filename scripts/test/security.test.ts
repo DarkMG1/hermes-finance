@@ -10,7 +10,7 @@ const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta
 
 test('CI containers are pinned by digest', () => {
   const workflow = read('.github/workflows/ci.yml');
-  const images = [...workflow.matchAll(/(?:container:\s*|\/work\s+)((?:ghcr\.io\/realm\/swiftlint|swift):[^\s]+)/g)].map((m) => m[1]);
+  const images = [...workflow.matchAll(/(?:container:\s*|\/work\s+)((?:ghcr\.io\/realm\/swiftlint|public\.ecr\.aws\/docker\/library\/swift):[^\s]+)/g)].map((m) => m[1]);
   assert.equal(images.length, 2);
   for (const image of images) assert.match(image!, /@sha256:[a-f0-9]{64}$/);
 });
