@@ -29,11 +29,12 @@ export const waitingRow = (db: Db, id: string) => {
   return { ...row, jpeg: row.jpeg };
 };
 const itemsOf = (row: InboxMetadata): SaveItemsBody['items'] => row.items ? JSON.parse(row.items) : [];
-/** A read total above zero never changes; without one, typed items (tagged, or kept with no read) give a total that follows their edits. */
+/** A read total above zero never changes; without one, typed items (tagged, kept with no read, or naming someone after a restore)
+ * give a total that follows their edits. Older servers stored typed totals on unread rows, so only a read one is trusted. */
 function totalOf(row: InboxMetadata): number | null {
-  if (row.total_cents !== null && row.total_cents > 0) return row.total_cents;
+  if (row.read_at !== null && row.total_cents !== null && row.total_cents > 0) return row.total_cents;
   const items = itemsOf(row);
-  return items.length && (row.tagged || row.read_at === null)
+  return items.length && (row.tagged || row.read_at === null || items.some((i) => i.people.some((p) => p !== ME)))
     ? items.reduce((s, i) => s + i.amountCents, (row.tax_cents ?? 0) + (row.tip_cents ?? 0) + (row.fees_cents ?? 0)) : null;
 }
 
@@ -204,7 +205,7 @@ export function inboxItemization(row: InboxMetadata): Itemization {
       const id = `${row.id}-${n}`;
       return { id: id.length <= 100 ? id : hash('sha256', id), ...item };
     }),
-    taxCents: row.tax_cents, tipCents: row.tip_cents, feesCents: row.fees_cents, totalCents: row.total_cents, readAt: row.read_at, handEdited: false,
+    taxCents: row.tax_cents, tipCents: row.tip_cents, feesCents: row.fees_cents, totalCents: totalOf(row), readAt: row.read_at, handEdited: false,
   };
 }
 

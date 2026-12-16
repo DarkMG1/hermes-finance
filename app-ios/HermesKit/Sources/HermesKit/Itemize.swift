@@ -97,7 +97,8 @@ public enum ItemShares {
             priority[p] = p == me ? itemsTotal : n % itemsTotal
         }
         let left = targetCents - cents.values.reduce(0, +)
-        let queue = people.sorted { priority[$0, default: 0] > priority[$1, default: 0] }
+        let queue = people.enumerated()
+            .sorted { (-priority[$0.element, default: 0], $0.offset) < (-priority[$1.element, default: 0], $1.offset) }.map(\.element)
         for p in queue.prefix(left) { cents[p, default: 0] += 1 }
         guard people.allSatisfy({ (cents[$0] ?? 0) > 0 }) else { return nil }
         guard let receipt = sum([itemsTotal, taxCents, tipCents, feesCents]) else { return nil }
@@ -122,7 +123,8 @@ public enum ItemShares {
             let each = item.amountCents / people.count
             let rem = item.amountCents - each * people.count
             let sign = rem.signum()
-            let takers = people.sorted { sign * odd[$0, default: 0] < sign * odd[$1, default: 0] }.prefix(abs(rem))
+            let takers = people.enumerated().sorted { (sign * odd[$0.element, default: 0], $0.offset) < (sign * odd[$1.element, default: 0], $1.offset) }
+                .prefix(abs(rem)).map(\.element)
             for p in people {
                 if base[p] == nil { order.append(p) }
                 guard let b = sum([base[p] ?? 0, each, takers.contains(p) ? sign : 0]) else { return nil }

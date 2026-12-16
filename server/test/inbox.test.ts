@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { getInboxRow, linkInbox, listInbox, markInterruptedReads, matchInbox, saveInboxItems, storeRead } from '../src/inbox.ts';
+import { getInboxRow, inboxItemization, linkInbox, listInbox, markInterruptedReads, matchInbox, saveInboxItems, storeRead, waitingRow } from '../src/inbox.ts';
 import { getTransaction } from '../src/ledger.ts';
 import { applyItems, getItemization } from '../src/itemize.ts';
 import { getPerson } from '../src/people.ts';
@@ -286,16 +286,56 @@ test('storeRead does nothing on a linked or deleted row; a total from typed item
   assert.equal(storeRead(db, 'r1', READ, 'now'), false);
   assert.equal(storeRead(db, 'gone', READ, 'now'), false);
   snap('r2');
-  const total = (id: string) => listInbox(db, '2026-03-15').waiting.find((w) => w.id === id)!.totalCents;
+  const total = (id: string, saved: number | null) => {
+    const listed = listInbox(db, '2026-03-15').waiting.find((w) => w.id === id)!.totalCents;
+    assert.deepEqual([saved, inboxItemization(waitingRow(db, id)).totalCents], [listed, listed]);
+    return listed;
+  };
   const pear = (amountCents: number) => ({ items: [{ name: 'Synthetic Pear', amountCents, people: ['me'] }], taxCents: 20, tipCents: 0, feesCents: 0 });
-  saveInboxItems(db, 'r2', pear(300));
-  assert.equal(total('r2'), 320);
-  saveInboxItems(db, 'r2', pear(500));
-  assert.equal(total('r2'), 520);
+  assert.equal(total('r2', saveInboxItems(db, 'r2', pear(300)).totalCents), 320);
+  assert.equal(total('r2', saveInboxItems(db, 'r2', pear(500)).totalCents), 520);
   snap('r3');
   storeRead(db, 'r3', READ, 'now');
-  saveInboxItems(db, 'r3', pear(500));
-  assert.equal(total('r3'), 1050);
+  assert.equal(total('r3', saveInboxItems(db, 'r3', pear(500)).totalCents), 1050);
+});
+
+test('a total stored from typed items on a never-read receipt (older servers) follows the items; a read total stays', () => {
+  const { deps, db, snap, charge } = setup();
+  const items = (amountCents: number) => ({ items: [{ name: 'Synthetic Pear', amountCents, people: ['me', 'p2'] }], taxCents: 0, tipCents: 0, feesCents: 0 });
+  snap('typed');
+  saveInboxItems(db, 'typed', items(300));
+  db.prepare("UPDATE inbox_receipts SET total_cents = 300 WHERE id = 'typed'").run();
+  saveInboxItems(db, 'typed', items(400));
+  assert.equal(listInbox(db, '2026-03-15').waiting[0]!.totalCents, 400);
+  charge('paid', '2026-03-11', -999, { source: 'manual', sourceId: undefined, paidByPersonId: 'p1' });
+  linkInbox(deps, 'typed', 'paid');
+  assert.equal(getTransaction(db, 'paid', '2026-03-15')!.amountCents, -200);
+  db.prepare("UPDATE receipts SET total_cents = 300 WHERE transaction_id = 'paid'").run();
+  assert.equal(getItemization(db, 'paid').totalCents, null);
+  applyItems(db, 'paid', items(600), deps.now().toISOString());
+  assert.equal(getTransaction(db, 'paid', '2026-03-15')!.amountCents, -300);
+
+  snap('read');
+  storeRead(db, 'read', READ, 'now');
+  saveInboxItems(db, 'read', items(300));
+  charge('paid2', '2026-03-11', -999, { source: 'manual', sourceId: undefined, paidByPersonId: 'p1' });
+  linkInbox(deps, 'read', 'paid2');
+  assert.equal(getTransaction(db, 'paid2', '2026-03-15')!.amountCents, -525);
+  assert.equal(getItemization(db, 'paid2').totalCents, 1050);
+});
+
+test('a receipt read with no total keeps its typed total through a link that did not apply the items and a restore', () => {
+  const { deps, db, snap, charge } = setup();
+  snap('r1');
+  storeRead(db, 'r1', { ...READ, totalCents: null }, 'now');
+  saveInboxItems(db, 'r1', { ...READ, items: READ.items.map((i) => ({ ...i, people: ['me', 'p2'] })) });
+  db.prepare("UPDATE inbox_receipts SET for_person_id = 'p1' WHERE id = 'r1'").run();
+  charge('c1', '2026-03-11', -1050, { categoryId: null });
+  linkInbox(deps, 'r1', 'c1');
+  db.prepare("UPDATE transactions SET removed_at = 'gone' WHERE id = 'c1'").run();
+  matchInbox(deps);
+  const restored = listInbox(db, '2026-03-15').waiting[0]!;
+  assert.deepEqual([restored.tagged, restored.totalCents], [false, 1050]);
 });
 
 test('a zero total read is no total: Paid by asks for one, and typed items supply it', () => {

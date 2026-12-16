@@ -30,6 +30,8 @@ struct InboxReceiptView: View {
     @State private var linkTarget: String?
     @State private var payment = PendingWrite<CreateTransactionBody>()
     @State private var forWrite = PendingWrite<InboxForBody>()
+    /// the unresolved For write is Mine's: its Retry finishes the whole Mine
+    @State private var mineAfterFor = false
     @State private var pendingLink = PendingReceiptLink()
 
     var body: some View {
@@ -78,7 +80,7 @@ struct InboxReceiptView: View {
             .disabled(busy)
             Section("Whose is it") {
                 if forWrite.guardState.unresolved {
-                    Button("Retry") { Task { await setFor(forWrite.body?.personId) } }
+                    Button("Retry") { Task { if mineAfterFor { await setMine() } else { await setFor(forWrite.body?.personId) } } }
                 } else {
                     let split = receipt.forPersonId == nil ? receipt.taggedPersonIds ?? [] : []
                     Button { Task { await setMine() } } label: { SelectionRow(title: "Mine", selected: receipt.forPersonId == nil && split.isEmpty) }
@@ -179,7 +181,9 @@ struct InboxReceiptView: View {
     /// Mine: nobody else on it, whether it was all for someone or split by its items.
     private func setMine() async {
         if receipt.forPersonId != nil {
+            mineAfterFor = true
             await setFor(nil)
+            mineAfterFor = forWrite.guardState.unresolved
             guard receipt.forPersonId == nil else { return }
         }
         guard receipt.taggedPersonIds?.isEmpty == false, !busy, let client = model.client else { return }
@@ -193,6 +197,7 @@ struct InboxReceiptView: View {
             _ = try await client.saveInboxItems(id: receipt.id, body: body, idempotencyKey: UUID().uuidString)
             await refresh()
         } catch {
+            if case .api(404, _) = error as? ClientError { await refresh() }
             self.error = errorMessage(error)
         }
     }

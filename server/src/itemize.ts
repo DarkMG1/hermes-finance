@@ -90,7 +90,7 @@ export function getItemization(db: Db, txnId: string): Itemization {
     { id: string; name: string; amount_cents: number; people: string }[])
     .map((i) => ({ id: i.id, name: i.name, amountCents: i.amount_cents, people: JSON.parse(i.people) as string[] }));
   return {
-    items, taxCents: r.tax_cents, tipCents: r.tip_cents, feesCents: r.fees_cents, totalCents: r.total_cents, readAt: r.read_at,
+    items, taxCents: r.tax_cents, tipCents: r.tip_cents, feesCents: r.fees_cents, totalCents: r.read_at ? r.total_cents : null, readAt: r.read_at,
     handEdited: r.applied_lines !== null && r.applied_lines !== JSON.stringify(currentLines(db, txnId)),
   };
 }
@@ -108,7 +108,7 @@ export function checkedShares(db: Db, body: SaveItemsBody, stored: Set<string>, 
     // someone already on the items stays, archived or not; on a "they paid" row anyone can have had an item, and only my share is recorded
     if (p !== ME && !stored.has(p)) assertPersonTaggable(db, p, `items.${i}.people`, id, p === payer ? 'payer' : 'person');
   }));
-  const printed = payer ? db.prepare('SELECT total_cents FROM receipts WHERE transaction_id = ?').pluck().get(id) as number | null : null;
+  const printed = payer ? db.prepare('SELECT total_cents FROM receipts WHERE transaction_id = ? AND read_at IS NOT NULL').pluck().get(id) as number | null : null;
   const targetCents = txn && !payer ? -txn.amountCents : printed && printed > 0 ? printed
     : body.items.reduce((s, i) => s + i.amountCents, body.taxCents + body.tipCents + body.feesCents);
   try {

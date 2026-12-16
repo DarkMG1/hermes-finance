@@ -50,6 +50,7 @@ function dropLinks(db: Db, recordType: DocumentRecordType, recordId: string, kee
   for (const id of ids) db.prepare('DELETE FROM documents WHERE id = ? AND NOT EXISTS (SELECT 1 FROM document_links WHERE document_id = ?)').run(id, id);
 }
 
+/** A deleted record drops its links; a document it was the last link of goes too. Call inside the delete's transaction. */
 export function unlinkRecord(db: Db, recordType: DocumentRecordType, recordId: string): void {
   dropLinks(db, recordType, recordId, null);
 }
