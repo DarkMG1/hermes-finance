@@ -1,4 +1,5 @@
 import { test, mock } from 'node:test';
+import v8 from 'node:v8';
 import assert from 'node:assert/strict';
 import { buildApp } from '../src/app.ts';
 import { startScheduler } from '../src/scheduler.ts';
@@ -199,6 +200,24 @@ test('stop() drains a slow scheduled sync even after later ticks finish', async 
     release();
     await done;
     assert.ok(item().last_synced_at);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('finished scheduled ticks are not kept alive until stop()', async () => {
+  mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  try {
+    const { deps } = makeTestDeps();
+    const arrays = () => v8.queryObjects(Array, { format: 'count' }) as number;
+    const stop = startScheduler(deps);
+    mock.timers.tick(5_000);
+    await new Promise((r) => setImmediate(r));
+    const before = arrays();
+    mock.timers.tick(2000 * deps.config.syncIntervalMs);
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    assert.ok(arrays() - before < 1000);
+    await stop();
   } finally {
     mock.timers.reset();
   }

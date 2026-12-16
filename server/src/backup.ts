@@ -84,7 +84,7 @@ export function pruneBackups(dir: string, keepDaily = 14, keepMonthly = 12, now:
     }
   }
   const removed = names.filter((n) => !keep.has(n));
-  for (const n of removed) rmSync(join(dir, n));
+  for (const n of removed) rmSync(join(dir, n), { force: true });
   return removed;
 }
 

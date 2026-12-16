@@ -16,5 +16,5 @@ export function periodRange(q: SpendingQuery): { from: string; toExclusive: stri
   const from = q.date + (q.period === 'year' ? '-01-01' : '-01');
   const end = new Date(from);
   end.setUTCMonth(end.getUTCMonth() + (q.period === 'year' ? 12 : 1));
-  return { from, toExclusive: end.toISOString().slice(0, 10) };
+  return { from, toExclusive: Number.isNaN(end.getTime()) ? from : end.toISOString().slice(0, 10) };
 }

@@ -66,14 +66,16 @@ import Testing
     #expect(transport.requests.isEmpty)
 }
 
-@Test func multipleWaitersSurviveRelockAndSignOutIsTerminal() async {
+@Test func multipleWaitersSurviveRelockAndSignOutIsTerminal() async throws {
     let token = SessionToken()
     let waiters = (0..<16).map { _ in Task { await token.value() } }
+    try await Task.sleep(for: .milliseconds(50))
     token.set(nil)
     token.set("first")
     for waiter in waiters { #expect(await waiter.value == "first") }
     token.set(nil)
     let locked = Task { await token.value() }
+    try await Task.sleep(for: .milliseconds(50))
     token.end()
     token.end()
     token.set("second")

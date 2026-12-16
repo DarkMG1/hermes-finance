@@ -17,6 +17,10 @@ test('period ends are exclusive across leap days, December and the last input ye
   }
 });
 
+test('an invalid stored month gives an empty range instead of throwing', () => {
+  assert.deepEqual(periodRange({ period: 'month', date: '2026-13' }), { from: '2026-13-01', toExclusive: '2026-13-01' });
+});
+
 // Out for March 2026: Fun 3500, Food 2400, Uncategorized 1200, Gift -400 = 6700. In: 200000 + 8000 = 208000.
 function setup() {
   const { deps } = makeTestDeps();
