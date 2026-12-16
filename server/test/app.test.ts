@@ -126,3 +126,36 @@ test('API responses are marked no-store', async () => {
     assert.equal(res.headers['cache-control'], 'no-store', url);
   }
 });
+
+test('a URL the router refuses is a logged 401 without the token, and keeps its own status with it; never echoing the path', async (t) => {
+  const logged = t.mock.method(console, 'error', () => {});
+  const app = buildApp(makeTestDeps().deps);
+  for (const url of ['/v1/%', `/v1/transactions/${'x'.repeat(200)}`]) {
+    const res = await app.inject({ method: 'GET', url, headers: { authorization: 'Bearer nope' } });
+    assert.equal(res.statusCode, 401, url);
+    assert.deepEqual(res.json(), { code: 'UNAUTHORIZED', message: 'missing or invalid token' });
+    assert.equal(res.headers['cache-control'], 'no-store');
+    assert.equal(res.headers['x-content-type-options'], 'nosniff');
+  }
+  assert.equal((await app.inject({ method: 'GET', url: '/v1/%' })).statusCode, 401);
+  assert.equal(logged.mock.callCount(), 3);
+  const bad = await app.inject({ method: 'GET', url: '/v1/%', headers: AUTH });
+  assert.deepEqual([bad.statusCode, bad.json()], [400, { code: 'INVALID_REQUEST', message: 'invalid request' }]);
+});
+
+test('a path parameter over the length limit keeps its 414, with the plain error and the API headers', async () => {
+  const { deps } = makeTestDeps();
+  const res = await buildApp(deps).inject({ method: 'GET', url: `/v1/transactions/${'x'.repeat(200)}`, headers: AUTH });
+  assert.equal(res.statusCode, 414);
+  assert.deepEqual(res.json(), { code: 'INVALID_REQUEST', message: 'invalid request' });
+  assert.equal(res.headers['cache-control'], 'no-store');
+});
+
+test('a wrong token on health is logged like any failed auth; no token is not', async (t) => {
+  const logged = t.mock.method(console, 'error', () => {});
+  const app = buildApp(makeTestDeps().deps);
+  await app.inject({ method: 'GET', url: '/v1/health' });
+  assert.equal(logged.mock.callCount(), 0);
+  await app.inject({ method: 'GET', url: '/v1/health', headers: { authorization: 'Bearer nope' } });
+  assert.deepEqual(logged.mock.calls.map((c) => c.arguments[0]), ['[hermes] auth failed']);
+});

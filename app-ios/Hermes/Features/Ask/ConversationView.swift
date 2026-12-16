@@ -354,9 +354,10 @@ private struct UserBubble: View, Equatable {
     var body: some View {
         HStack {
             Spacer(minLength: Space.xxl)
-            Text(message.text).textStyle(.body, color: Palette.onAccent).textSelection(.enabled)
+            Text(message.text).textStyle(.body, color: Palette.onAccent)
                 .padding(Space.m)
                 .background(Palette.accent, in: RoundedRectangle(cornerRadius: Radius.medium))
+                .contextMenu { Button("Copy", systemImage: "doc.on.doc") { copyLocal(message.text) } }
         }
     }
 }
@@ -400,7 +401,6 @@ private struct AnswerRow: View, Equatable {
                 VStack(alignment: .leading, spacing: Space.s) {
                     ForEach(Array(MarkdownBlock.parse(text).enumerated()), id: \.offset) { _, block in Block(block: block) }
                 }
-                .textSelection(.enabled)
             }
             switch status {
             case "streaming" where text.isEmpty:
@@ -413,11 +413,7 @@ private struct AnswerRow: View, Equatable {
         .frame(maxWidth: .infinity, alignment: .leading)
         .contextMenu {
             if !message.text.isEmpty {
-                // financial text: this device only, gone after 10 minutes
-                Button("Copy", systemImage: "doc.on.doc") {
-                    UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: message.text]],
-                                                  options: [.localOnly: true, .expirationDate: Date.now.addingTimeInterval(600)])
-                }
+                Button("Copy", systemImage: "doc.on.doc") { copyLocal(message.text) }
             }
         }
     }
@@ -493,4 +489,10 @@ private struct Block: View {
             }
         }
     }
+}
+
+/// Financial text: this device only, gone after 10 minutes.
+private func copyLocal(_ text: String) {
+    UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: text]],
+                                  options: [.localOnly: true, .expirationDate: Date.now.addingTimeInterval(600)])
 }

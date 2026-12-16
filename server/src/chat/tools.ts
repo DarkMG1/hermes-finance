@@ -122,10 +122,10 @@ const once = (p: TaxProjection) => ({ ...p, assumptions: undefined });
 
 const ENTRIES = new Map<string, Entry>([
   ...[...MONEY, ...PROFILE].map(([name, e]): [string, Entry] => [name, { ...e, def: { ...e.def, description: `${e.def.description} ${CENTS}` } }]),
-  entry('tax_projection', 'Use for tax questions. The owner\'s projected tax for a year (default: the first open year, the prior year until Apr 15): withholding, balance due or refund, ways to save and heads-up items, with the assumptions behind it. complete false: a state return has no figures, so its tax is missing from combinedBalanceCents (say so). Use it for any tax amount. ' + CENTS,
+  entry('tax_projection', 'Use for tax questions. The owner\'s projected tax for a year (default: the first open year, the prior year until Apr 15): withholding, balance due or refund, ways to save and heads-up items, with the assumptions behind it. year: at most next year. complete false: a state return has no figures, so its tax is missing from combinedBalanceCents (say so). Use it for any tax amount. ' + CENTS,
     z.object({ year: z.number().int().min(2000).max(2100).optional() }).strict(),
     (d, q, today) => once(project(d, q.year ?? openYears(today)[0]!, today))),
-  entry('tax_what_if', 'Use for tax questions. The tax projection for a year before and after a change (sell shares by account and security: securityId as in tax_lots or investment_activity, or the ticker; extra withholding; scenario edits), with the change in the combined balance (deltaCents, positive is better) and the planned sales (term, wash-sale disallowed loss, and longTermOn: the first day a short-term lot would be long-term). A sale it marks blocked changes nothing: say what is missing. ' + CENTS,
+  entry('tax_what_if', 'Use for tax questions. The tax projection for a year before and after a change (sell shares by account and security: securityId as in tax_lots or investment_activity, or the ticker; extra withholding; scenario edits), with the change in the combined balance (deltaCents, positive is better) and the planned sales (term, wash-sale disallowed loss, and longTermOn: the first day a short-term lot would be long-term). A sale it marks blocked changes nothing: say what is missing. year: at most next year. ' + CENTS,
     z.object({ year: z.number().int().min(2000).max(2100), change: TaxWhatIfChange }).strict(),
     (d, q, today) => {
       const r = whatIf(d, q.year, today, byTicker(d.db, q.change));
@@ -212,37 +212,51 @@ export const TOOLS: ToolDef[] = [...ENTRIES.values()].map((e) => e.def);
 const LOCKED = 'the financial profile is locked; ask the owner to unlock it, then ask again';
 
 const ARRAY_KEYS = ['documents', 'transactions', 'rows', 'items', 'points', 'holdings', 'history', 'messages', 'results', 'stubs', 'sales', 'lots', 'unresolved', 'waysToSave', 'headsUp', 'returns'];
-const TEXT_KEYS = new Set(['notes', 'name', 'payee', 'bankDescription', 'merchantName', 'matchText']);
+/** Text from the bank, Plaid or the document reader: always capped. The owner's own notes are cut only to fit an oversized result. */
+const OUTSIDE_KEYS = new Set(['name', 'payee', 'bankDescription', 'merchantName', 'employer', 'payer', 'title']);
+const TEXT_KEYS = new Set([...OUTSIDE_KEYS, 'notes', 'note', 'matchText']);
 
-
-const shorten = (v: unknown, cap: number): unknown => (Array.isArray(v) ? v.map((x) => shorten(x, cap))
-  : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) =>
-    [k, TEXT_KEYS.has(k) && typeof x === 'string' && x.length > cap ? `${x.slice(0, cap)}…` : shorten(x, cap)]))
+// every string loses its control characters (tabs and newlines stay); text under keys over cap is cut, and cut.any says so
+const shorten = (v: unknown, cap: number, keys = TEXT_KEYS, cut = { any: false }): unknown => (typeof v === 'string' ? v.replace(/[^\P{Cc}\t\n]/gu, '')
+  : Array.isArray(v) ? v.map((x) => shorten(x, cap, keys, cut))
+  : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => {
+    const y = shorten(x, cap, keys, cut);
+    if (!(keys.has(k) && typeof y === 'string' && y.length > cap)) return [k, y];
+    cut.any = true;
+    return [k, `${y.slice(0, cap)}…`];
+  }))
     : v);
 
-/** Fits a result under RESULT_MAX. Paged results are re-run with a smaller limit so nextCursor stays the function's own, then long text is
- * shortened; a page never drops rows (nextCursor points past them). Other arrays are trimmed, largest first; points (oldest first) keep the newest. */
+/** Fits a result under RESULT_MAX; outside text is always cut to 500 characters first, and the result says so (a list cut goes under items). Paged results are re-run with half the limit so nextCursor
+ * stays the function's own, then long text is shortened further; a page never drops rows (nextCursor points past them). Other arrays are trimmed, largest first; points (oldest first) keep the newest. */
 function fit(e: Entry, deps: Deps, input: Record<string, unknown>, today: string, ctx: ToolContext, result: unknown): string {
-  let s = JSON.stringify(result);
+  const cut = { any: false };
+  const tidy = (r: unknown) => shorten(r, 500, OUTSIDE_KEYS, cut);
+  result = tidy(result);
+  const CUT = { truncated: true, cutNote: 'Long bank or document text cut at 500 characters (ends in …).' };
+  let s = JSON.stringify(!cut.any ? result : Array.isArray(result) ? { items: result, ...CUT } : { ...(result as object), ...CUT });
   if (s.length <= RESULT_MAX) return s;
-  const NOTE = { truncated: true, note: e.def.name === 'read_chat' ? 'Oldest messages left out.' : 'Result cut; narrow the dates or filters.' };
+  const NOTE = { truncated: true, cutNote: e.def.name === 'read_chat' ? 'Oldest messages left out.' : 'Result cut; narrow the dates or filters.' };
   let out = result;
   let limit = typeof input.limit === 'number' ? input.limit : 0;
   while (s.length > RESULT_MAX && limit > 1) {
-    limit = Math.floor(limit * 0.8);
-    out = e.run(deps, { ...input, limit }, today, ctx);
+    limit = Math.floor(limit / 2);
+    out = tidy(e.run(deps, { ...input, limit }, today, ctx));
     s = JSON.stringify({ ...(out as object), ...NOTE });
   }
-  if (out && typeof out === 'object' && !Array.isArray(out)) {
-    let obj: Record<string, unknown> = { ...(out as Record<string, unknown>), ...NOTE };
+  if (out && typeof out === 'object') {
+    let obj: Record<string, unknown> = Array.isArray(out) ? { items: out, ...NOTE } : { ...(out as Record<string, unknown>), ...NOTE };
     s = JSON.stringify(obj);
     for (const cap of [500, 100]) if (s.length > RESULT_MAX) { obj = shorten(obj, cap) as typeof obj; s = JSON.stringify(obj); }
     const arrays = () => ('nextCursor' in obj ? [] : ARRAY_KEYS.filter((k) => Array.isArray(obj[k]) && (obj[k] as unknown[]).length));
     while (s.length > RESULT_MAX && arrays().length) {
       const k = arrays().sort((x, y) => (obj[y] as unknown[]).length - (obj[x] as unknown[]).length)[0]!;
       const a = obj[k] as unknown[];
-      const n = Math.floor(a.length * 0.8);
-      obj[k] = k === 'points' || k === 'messages' ? a.slice(a.length - n) : a.slice(0, n);
+      // a lone entry (one person's open charges) keeps itself and gives up its own list first
+      const one = a.length === 1 && a[0] && typeof a[0] === 'object' ? a[0] as Record<string, unknown> : null;
+      const inner = one && ARRAY_KEYS.find((x) => Array.isArray(one[x]) && (one[x] as unknown[]).length);
+      const n = Math.floor(((inner ? one[inner] : a) as unknown[]).length * 0.8);
+      obj[k] = inner ? [{ ...one, [inner]: (one[inner] as unknown[]).slice(0, n) }] : k === 'points' || k === 'messages' ? a.slice(a.length - n) : a.slice(0, n);
       s = JSON.stringify(obj);
     }
     if (s.length <= RESULT_MAX) return s;

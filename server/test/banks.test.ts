@@ -326,3 +326,16 @@ test('holdings fetched before a bank was removed are not stored', async () => {
   await syncHoldings(deps, 'item-1', 'tok-1');
   assert.equal(deps.db.prepare('SELECT COUNT(*) FROM holdings').pluck().get(), 0);
 });
+
+test('completing a session again after its bank was removed is a 404, not a 500', async () => {
+  const { deps, plaid } = makeTestDeps();
+  const app = buildApp(deps);
+  const s = (await app.inject({ method: 'POST', url: '/v1/plaid/link-sessions', headers: w('g-1'), payload: { mode: 'create' } })).json();
+  const linkToken = deps.db.prepare('SELECT link_token FROM link_sessions WHERE id = ?').pluck().get(s.sessionId) as string;
+  plaid.linkResults.set(linkToken, { status: 'complete', publicToken: 'pub-g', institutionName: 'Zorblax Bank' });
+  const done = await app.inject({ method: 'POST', url: `/v1/plaid/link-sessions/${s.sessionId}/complete`, headers: w('g-2'), payload: {} });
+  assert.equal(done.statusCode, 200);
+  assert.equal((await app.inject({ method: 'DELETE', url: `/v1/banks/${done.json().itemId}`, headers: w('g-3') })).statusCode, 200);
+  const again = await app.inject({ method: 'POST', url: `/v1/plaid/link-sessions/${s.sessionId}/complete`, headers: w('g-4'), payload: {} });
+  assert.deepEqual([again.statusCode, again.json().code], [404, 'NOT_FOUND']);
+});

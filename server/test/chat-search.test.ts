@@ -130,7 +130,7 @@ test('read_chat cuts an oversized message and keeps the newest ones', () => {
     saveAssistant(db, startAssistant(db, chatId, APRIL), say('SYNTHETIC '.repeat(2500)), 'done', null);
   }
   const cut = JSON.parse(runTool(deps, 'read_chat', { id: chatId }).content);
-  assert.equal(cut.note, 'Oldest messages left out.');
+  assert.equal(cut.cutNote, 'Oldest messages left out.');
   assert.ok(cut.messages.length >= 1 && cut.messages.length < 10);
   assert.equal(cut.messages.at(-1).role, 'assistant');
 });

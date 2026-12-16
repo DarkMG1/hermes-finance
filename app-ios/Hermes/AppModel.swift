@@ -67,7 +67,6 @@ final class AppModel {
             cache.clear()
             UserDefaults.standard.set(true, forKey: "cacheProtectedV2")
         }
-        if UserDefaults.standard.object(forKey: "requireFaceID") as? Bool == false { AppLock.requireFaceID = false }
         UserDefaults.standard.removeObject(forKey: "requireFaceID")
         guard let url = URL(string: serverURL), !serverURL.isEmpty else {
             forgetToken()
@@ -122,6 +121,7 @@ final class AppModel {
         URLCache.shared.removeAllCachedResponses()
         forgetToken()
         UserDefaults.standard.removeObject(forKey: "serverURL")
+        UserDefaults.standard.removeObject(forKey: "recentPeople")
         cache.clear()
         token?.end()
         token = nil

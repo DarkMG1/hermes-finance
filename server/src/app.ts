@@ -1,4 +1,4 @@
-import Fastify, { type FastifyInstance } from 'fastify';
+import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 import { timingSafeEqual } from 'node:crypto';
 import type { Deps } from './deps.ts';
 import { ApiError } from './errors.ts';
@@ -25,7 +25,15 @@ function tokenMatches(header: string | undefined, token: string): boolean {
 }
 
 export function buildApp(deps: Deps): FastifyInstance {
-  const app = Fastify({ logger: false, bodyLimit: 64 * 1024 });
+  // errors the router raises (a URL it can't parse, an overlong path parameter) skip the hooks: the token is checked here, and the path never echoed
+  const app = Fastify({ logger: false, bodyLimit: 64 * 1024, frameworkErrors: (e, req, reply: FastifyReply) => {
+    const authed = tokenMatches(req.headers.authorization, deps.config.apiToken);
+    if (!authed) console.error('[hermes] auth failed');
+    const status = authed ? e.statusCode ?? 500 : 401;
+    return reply.code(status).headers({ 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
+      .send(status === 401 ? { code: 'UNAUTHORIZED', message: 'missing or invalid token' }
+        : status < 500 ? { code: 'INVALID_REQUEST', message: 'invalid request' } : { code: 'INTERNAL', message: 'Internal error' });
+  } });
 
   app.addHook('onRequest', async (req) => {
     if (req.url === '/v1/health') return;
@@ -58,7 +66,10 @@ export function buildApp(deps: Deps): FastifyInstance {
   app.setNotFoundHandler((_req, reply) => reply.code(404).send({ code: 'NOT_FOUND', message: 'not found' }));
 
   app.get('/v1/health', async (req) => {
-    if (!tokenMatches(req.headers.authorization, deps.config.apiToken)) return { ok: true };
+    if (!tokenMatches(req.headers.authorization, deps.config.apiToken)) {
+      if (req.headers.authorization) console.error('[hermes] auth failed');
+      return { ok: true };
+    }
     const row = deps.db.prepare('SELECT MAX(version) AS v FROM migrations').get() as { v: number };
     return { ok: true, gitSha: deps.config.gitSha, dbVersion: row.v };
   });

@@ -1,6 +1,7 @@
 import type { TaxScenario } from '@hermes/shared';
 import { addDays } from '../days.ts';
 import type { Deps } from '../deps.ts';
+import { ApiError } from '../errors.ts';
 import { getJob, getProfile, getReturn, listJobs, payStubs } from '../profile.ts';
 import { advise, usd } from './advice.ts';
 import { computeFederal } from './federal.ts';
@@ -38,6 +39,7 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
   const note = (text: string, needsInput = false) => { if (!notes.some((n) => n.text === text)) notes.push({ text, needsInput }); };
   const ask = (text: string) => note(text, true);
   const thisYear = Number(today.slice(0, 4));
+  if (year > thisYear + 1) throw new ApiError(400, 'INVALID_REQUEST', 'year: at most next year', 'year');
   const future = year > thisYear;
   const start = `${year}-01-01`, end = `${year}-12-31`;
 
@@ -325,6 +327,8 @@ export const project = (deps: Deps, year: number, today: string, change?: WhatIf
 
 /** The projection before and after a change; a blocked sale changes nothing. deltaCents is the change in the combined balance (+ better). */
 export function whatIf(deps: Deps, year: number, today: string, change: WhatIf) {
+  const moveDate = change.scenario?.moveDate;
+  if (moveDate && Number(moveDate.slice(0, 4)) !== year) throw new ApiError(400, 'INVALID_REQUEST', 'change.scenario.moveDate: must be within the year', 'change.scenario.moveDate');
   const before = assemble(deps, year, today, {}, { advice: false }).projection;
   const a = assemble(deps, year, today, change);
   if (a.planned.blocked) return { before, after: before, deltaCents: 0, blocked: a.planned.blocked, sales: [] as Sale[] };
