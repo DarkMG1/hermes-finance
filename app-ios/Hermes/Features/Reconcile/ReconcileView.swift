@@ -10,6 +10,7 @@ struct ReconcileView: View {
     /// Server order of the loaded rows, so an undone row goes back where it was.
     @State private var order: [String: Int] = [:]
     @State private var months: [ReconcileSummary] = []
+    @State private var monthLoads = 0
     @State private var selected: LedgerTransaction?
     @State private var undo: LedgerTransaction?
     @State private var error: String?
@@ -115,13 +116,11 @@ struct ReconcileView: View {
 
     private func loadMonths() async {
         guard let reader = model.reader else { return }
-        guard let loaded = try? await reader.read("/v1/reconcile/months", as: ReconcileMonths.self) else {
-            // still pick a month, so load() runs and shows its own error and Retry
-            if month == nil { month = current }
-            return
-        }
-        months = loaded.value.months
-        // opened without a month: the oldest one with open rows, else this month
+        monthLoads += 1
+        let request = monthLoads
+        let loaded = try? await reader.read("/v1/reconcile/months", as: ReconcileMonths.self)
+        guard request == monthLoads else { return }
+        if let loaded { months = loaded.value.months }
         if month == nil { month = months.first?.month ?? current }
     }
 
@@ -149,12 +148,12 @@ struct ReconcileView: View {
         error = nil
         pendingChecks.insert(transaction.id)
         writes += 1
-        defer { pendingChecks.remove(transaction.id); writes += 1 }
+        defer { writes += 1 }
         withAnimation { rows.removeAll { $0.id == transaction.id } }
         do {
             _ = try await client.setReconciled(id: transaction.id, reconciled: true, amountCents: transaction.amountCents,
                                                idempotencyKey: UUID().uuidString)
-            // Undo shows only once the write landed, so an undo can't race it
+            pendingChecks.remove(transaction.id)
             if inMonth(transaction) { withAnimation { undo = transaction } }
             await loadMonths()
         } catch {
@@ -173,8 +172,8 @@ struct ReconcileView: View {
         defer { writes += 1 }
         withAnimation { undo = nil }
         do {
-            _ = try await client.setReconciled(id: transaction.id, reconciled: false, amountCents: nil, idempotencyKey: UUID().uuidString)
-            await restore(transaction)
+            let fresh = try await client.setReconciled(id: transaction.id, reconciled: false, amountCents: nil, idempotencyKey: UUID().uuidString)
+            if fresh == transaction { await restore(fresh) } else { await load() }
             await loadMonths()
         } catch {
             self.error = errorMessage(error)
@@ -183,15 +182,12 @@ struct ReconcileView: View {
 
     private func inMonth(_ transaction: LedgerTransaction) -> Bool { transaction.date.prefix(7) == month ?? "" }
 
-    /// Back into the list only if it's this month's row; the month may have changed while the write ran.
     private func restore(_ transaction: LedgerTransaction) async {
-        if inMonth(transaction) { withAnimation { putBack(transaction) } } else { await load() }
-    }
-
-    private func putBack(_ transaction: LedgerTransaction) {
+        // A refresh after the check can erase the row's original position.
+        guard inMonth(transaction), let position = order[transaction.id] else { return await load() }
         guard !rows.contains(where: { $0.id == transaction.id }) else { return }
-        rows.append(transaction)
-        rows.sort { (order[$0.id] ?? .max) < (order[$1.id] ?? .max) }
+        let index = rows.firstIndex { (order[$0.id] ?? .max) > position } ?? rows.endIndex
+        withAnimation { rows.insert(transaction, at: index) }
     }
 }
 

@@ -11,6 +11,15 @@ import Testing
         URLQueryItem(name: "cursor", value: "c1"), URLQueryItem(name: "limit", value: "50"),
     ])
     #expect(TransactionQuery(q: "   ").items == [URLQueryItem(name: "limit", value: "50")])
+    var all = TransactionQuery(accountId: "a", categoryId: "c", q: "  🪶+%  ", cursor: "k", personId: "p")
+    all.limit = 200
+    #expect(all.items.map { "\($0.name)=\($0.value ?? "")" } == ["accountId=a", "categoryId=c", "personId=p", "q=🪶+%", "cursor=k", "limit=200"])
+}
+
+@Test func searchOmitsAnEmptyPrefixWhenTheFirstCharacterExceedsTheLimit() {
+    let cluster = "Q" + String(repeating: "\u{301}", count: 100)
+    #expect(TransactionQuery(q: cluster).items == TransactionQuery().items)
+    #expect(TransactionQuery(q: "Synthetic Moss" + cluster).items == TransactionQuery(q: "Synthetic Moss").items)
 }
 
 @Test func groupsSortsFiltersAndHidesHidden() {

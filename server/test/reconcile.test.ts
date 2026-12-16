@@ -150,6 +150,19 @@ test('months lists every month with open rows; Home shows the oldest finished on
   assert.equal((await get('/v1/home')).toReconcile, null, 'the current month never nags');
 });
 
+test('Home waits for local midnight after leap day and a legacy check closes the month', async () => {
+  const { deps, get, mark } = api();
+  seedTxn(deps.db, { id: 'leap', accountId: 'chk', date: '2024-02-29', amountCents: -1 });
+  deps.now = () => new Date(2024, 1, 29, 23, 59);
+  assert.equal((await get('/v1/home')).toReconcile, null);
+  deps.now = () => new Date(2024, 2, 1);
+  assert.deepEqual((await get('/v1/home')).toReconcile, { month: '2024-02', open: 1 });
+  assert.equal((await mark('leap', true, 'zero', 0)).statusCode, 409);
+  assert.equal((await mark('leap', true)).statusCode, 200);
+  assert.deepEqual(await get('/v1/reconcile?month=2024-02'), { month: '2024-02', total: 1, open: 0, transactions: [] });
+  assert.equal((await get('/v1/home')).toReconcile, null);
+});
+
 test('reconcile rejects bad input and unknown rows', async () => {
   const { get, mark } = api();
   assert.equal((await get('/v1/reconcile?month=2026-13')).code, 'INVALID_REQUEST');
@@ -168,6 +181,19 @@ test('marking with the amount the owner saw: a stale amount is 409 and writes no
   assert.equal(ok.json().reconciled, true);
   assert.equal((await mark('feb-a', false, 'k-un', -999)).statusCode, 200, 'unmarking ignores the amount');
   assert.equal((await mark('missing', true, 'k-miss', -200)).statusCode, 404);
+});
+
+test('undo returns the corrected charge and replaying the old check cannot close it', async () => {
+  const { deps, mark, get } = api();
+  const check = () => mark('feb-b', true, 'seen', -300);
+  const [first, retry] = await Promise.all([check(), check()]);
+  assert.equal(first.json().reconciled, true);
+  assert.deepEqual(retry.json(), first.json());
+  deps.db.prepare("UPDATE transactions SET amount_cents = -303 WHERE id = 'feb-b'").run();
+  const undo = (await mark('feb-b', false, 'undo', -300)).json();
+  assert.deepEqual([undo.reconciled, undo.amountCents], [false, -303]);
+  assert.deepEqual((await check()).json(), first.json());
+  assert.deepEqual((await get('/v1/reconcile?month=2026-02')).transactions.at(-1), undo);
 });
 
 test('a row someone else paid shows in its month and marks with the share shown', async () => {

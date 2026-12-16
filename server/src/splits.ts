@@ -21,11 +21,10 @@ export function writeSplit(db: Db, txnId: string, amountCents: number, lines: Pu
   lines.forEach((l, i) => {
     if (l.id !== undefined && lines.findIndex((x) => x.id === l.id) !== i) throw new ApiError(400, 'INVALID_REQUEST', `${field}.${i}.id: each line id once`, `${field}.${i}.id`);
   });
-  // a stale sheet (a line since replaced) saves like an app without ids, by rank
-  const current = new Set((db.prepare('SELECT id FROM split_lines WHERE transaction_id = ?').all(txnId) as { id: string }[]).map((r) => r.id));
-  const useIds = lines.every((l) => l.id === undefined || current.has(l.id));
   const kept = captureLinks(db, txnId);
-  db.prepare('DELETE FROM split_lines WHERE transaction_id = ?').run(txnId);
+  const current = new Set(db.prepare('DELETE FROM split_lines WHERE transaction_id = ? RETURNING id').pluck().all(txnId));
+  // a stale sheet (a line since replaced) saves like an app without ids, by rank
+  const useIds = lines.every((l) => l.id === undefined || current.has(l.id));
   // ids sort in entry order (lines are read back ORDER BY id), so every line gets a new one; moved: old id → new id
   const moved = new Map<string, string>();
   const insert = db.prepare('INSERT INTO split_lines (id, transaction_id, amount_cents, category_id, notes, person_id, payee) VALUES (?, ?, ?, ?, ?, ?, ?)');

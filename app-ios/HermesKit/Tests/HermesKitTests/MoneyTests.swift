@@ -48,6 +48,23 @@ func rejectsInvalidAmounts(text: String) {
     #expect(!SplitMath.isComplete(total: -2490, amounts: ["12.45", "12.44"]))
 }
 
+@Test func completeSplitsRequirePositiveLinesAndExactSignedTotals() {
+    for total in [1_000_000_000, -1_000_000_000] {
+        let amounts = Array(repeating: "500,000.00", count: 20)
+        #expect(SplitMath.isComplete(total: total, amounts: amounts))
+        for extra in ["", "0", "-1", ".01", String(repeating: "9", count: 5000)] {
+            #expect(!SplitMath.isComplete(total: total, amounts: amounts + [extra]))
+        }
+    }
+    #expect(!SplitMath.isComplete(total: 0, amounts: []))
+    #expect(!SplitMath.isComplete(total: 0, amounts: ["0", "0"]))
+}
+
+@Test func splitTextKeepsBankAmountsAboveTheSigned32BitDollarLimit() {
+    #expect(SplitMath.plain(214_748_364_805) == "2147483648.05")
+    #expect(SplitMath.balanced(total: -214_748_364_806, amounts: ["", ".01"], edited: 1) == ["2147483648.05", ".01"])
+}
+
 @Test func splitLinesBalanceIntoTheFirstLineOrTheLastWhenTheFirstIsEdited() {
     #expect(SplitMath.balanced(total: -9000, amounts: ["90.00", "30"], edited: 1) == ["60.00", "30"])
     #expect(SplitMath.balanced(total: -9000, amounts: ["50", "40.00", "10"], edited: 0) == ["50", "40.00", "0.00"])

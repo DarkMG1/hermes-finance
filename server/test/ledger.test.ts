@@ -265,9 +265,18 @@ test('delete works for manual rows only', async () => {
 });
 
 test('accounts and categories list', async () => {
-  const { app } = setup();
-  assert.equal((await app.inject({ method: 'GET', url: '/v1/accounts', headers: AUTH })).json().length, 2, 'a1 and the hidden manual account');
-  assert.equal((await app.inject({ method: 'GET', url: '/v1/categories', headers: AUTH })).json().length, 2);
+  const { deps, app } = setup();
+  deps.db.exec("UPDATE accounts SET display_name = 'Zorblax Bank', balance_current_cents = 0 WHERE id = 'a1'");
+  seedCategory(deps.db, { id: 'c', name: 'Synthetic Fern', isTransfer: true });
+  deps.db.exec("UPDATE categories SET hidden = 1 WHERE id = 'c'");
+  const accounts = (await app.inject({ method: 'GET', url: '/v1/accounts', headers: AUTH })).json();
+  assert.equal(accounts.length, 2);
+  assert.deepEqual(accounts[0], { id: 'a1', itemId: null, name: 'Zorblax Bank', mask: null, type: 'depository', subtype: null,
+    balanceCurrentCents: 0, balanceAvailableCents: null, balanceAt: null, hidden: false });
+  assert.equal(accounts[1].hidden, true);
+  const categories = (await app.inject({ method: 'GET', url: '/v1/categories', headers: AUTH })).json();
+  assert.equal(categories.length, 3);
+  assert.deepEqual(categories[2], { id: 'c', name: 'Synthetic Fern', groupName: 'Group', isIncome: false, isTransfer: true, hidden: true });
 });
 
 test('categoryId filter matches the transaction category or any split line category', async () => {

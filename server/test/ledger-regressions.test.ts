@@ -1,14 +1,88 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { SaveItemsBody, Spending, type Transaction } from '@hermes/shared';
+import { MAX_AMOUNT_CENTS, SaveItemsBody, Spending, type Transaction } from '@hermes/shared';
 import { buildApp } from '../src/app.ts';
-import { fitSplitToAmount, getTransaction, listTransactions } from '../src/ledger.ts';
+import { fitSplitToAmount, getTransaction, learnCategory, listTransactions } from '../src/ledger.ts';
 import { writeSplit } from '../src/routes/ledger.ts';
 import { applyPages } from '../src/sync/apply.ts';
 import { txn } from './fake-plaid.ts';
 import { AUTH, makeTestDeps, seedAccount, seedCategory, seedItem, seedPerson, seedSplit, seedTxn } from './helpers.ts';
 
 const w = (key: string) => ({ ...AUTH, 'idempotency-key': key });
+
+test('row and line edits distinguish clearing a field from replacing the other tag', async () => {
+  const { deps } = makeTestDeps();
+  const app = buildApp(deps);
+  seedPerson(deps.db, { id: 'p', name: 'Synthetic Quill' });
+  seedCategory(deps.db, { id: 'c', name: 'Synthetic Fern' });
+  for (const id of ['row', 'split']) seedTxn(deps.db, { id, accountId: 'manual', date: '2024-02-29', amountCents: -2 });
+  for (const id of ['a', 'b']) seedSplit(deps.db, { id, transactionId: 'split', amountCents: -1, categoryId: null });
+  for (const path of ['row', 'split/lines/a']) {
+    let key = 0;
+    const edit = async (payload: object) => {
+      const res = await app.inject({ method: 'PATCH', url: '/v1/transactions/' + path, headers: w(path + key++), payload });
+      assert.equal(res.statusCode, 200);
+      const t = res.json<Transaction>();
+      const { categoryId, personId, notes, payee } = t.splitLines[0] ?? t;
+      return [categoryId, personId, notes, payee];
+    };
+    assert.deepEqual(await edit({ categoryId: 'c', notes: '🪶', payee: 'Synthetic Wren' }), ['c', null, '🪶', 'Synthetic Wren']);
+    assert.deepEqual(await edit({ personId: null }), ['c', null, '🪶', 'Synthetic Wren']);
+    assert.deepEqual(await edit({ personId: 'p' }), [null, 'p', '🪶', 'Synthetic Wren']);
+    assert.deepEqual(await edit({ categoryId: null, notes: null }), [null, 'p', null, 'Synthetic Wren']);
+    assert.deepEqual(await edit({ categoryId: 'c', payee: null }), ['c', null, null, path === 'row' ? 'SYNTHETIC' : null]);
+  }
+  assert.deepEqual(deps.db.prepare("SELECT category_owner_set, payee_owner_set FROM transactions WHERE id = 'row'").raw().get(), [1, 1]);
+});
+
+test('only the unsplit bank row teaches a category', () => {
+  const { deps: { db } } = makeTestDeps();
+  seedCategory(db, { id: 'c', name: 'Synthetic Moss' });
+  for (const id of ['manual', 'split', 'apple']) {
+    seedTxn(db, { id, source: id === 'manual' ? 'manual' : 'applecard', sourceId: id, plaidCategory: id,
+      accountId: 'manual', date: '2024-02-29', amountCents: -2 });
+    if (id === 'split') for (const line of ['a', 'b']) seedSplit(db, { id: line, transactionId: id, amountCents: -1, categoryId: null });
+    learnCategory(db, id, 'c', 'now');
+  }
+  assert.deepEqual(db.prepare('SELECT plaid_category FROM plaid_category_map').pluck().all(), ['apple']);
+});
+
+test('a split create at the limits replays the original names and ids after an edit', async () => {
+  const { deps } = makeTestDeps();
+  const app = buildApp(deps);
+  const splitLines = Array.from({ length: 20 }, () => ({ amountCents: MAX_AMOUNT_CENTS / 20, categoryId: null, payee: '  Synthetic Moss  ' }));
+  const payload = { date: '2024-02-29', amountCents: MAX_AMOUNT_CENTS, payee: 'Synthetic Fern', splitLines };
+  const post = (body = payload) => app.inject({ method: 'POST', url: '/v1/transactions', headers: w('create'), payload: body });
+  for (const amountCents of [0, MAX_AMOUNT_CENTS + 1]) assert.equal((await post({ ...payload, amountCents })).statusCode, 400);
+  assert.equal((await post({ ...payload, splitLines: [...splitLines, splitLines[0]!] })).statusCode, 400);
+  const saved = (await post()).json<Transaction>();
+  assert.equal(saved.splitLines.length, 20);
+  assert.equal(saved.splitLines[0]!.payee, 'Synthetic Moss');
+  const url = '/v1/transactions/' + saved.id + '/lines/' + saved.splitLines[0]!.id;
+  assert.equal((await app.inject({ method: 'PATCH', url, headers: w('edit'), payload: { payee: 'Synthetic Wren' } })).statusCode, 200);
+  assert.deepEqual((await post()).json(), saved);
+  assert.equal(getTransaction(deps.db, saved.id, '2024-03-01')!.splitLines[0]!.payee, 'Synthetic Wren');
+});
+
+test('literal search pages tied dates across person, payer and split tags', () => {
+  const { deps: { db } } = makeTestDeps();
+  const date = '2024-02-29';
+  const q = '🪶%_\\';
+  seedPerson(db, { id: 'p', name: 'Synthetic Quill ' + q });
+  const row = { accountId: 'manual', date, amountCents: -2 };
+  seedTxn(db, { ...row, id: 'z', personId: 'p' });
+  seedTxn(db, { ...row, id: 'y', paidByPersonId: 'p' });
+  seedTxn(db, { ...row, id: 'x' });
+  seedTxn(db, { ...row, id: 'w', payee: '🪶XX\\' });
+  seedTxn(db, { ...row, id: 'v', personId: 'p', date: '2024-02-28' });
+  for (const id of ['a', 'b']) seedSplit(db, { id, transactionId: 'x', amountCents: -1, categoryId: null, personId: 'p' });
+  const page = (cursor?: string) => listTransactions(db, { from: date, to: date, q, cursor, limit: 2 }, date);
+  const first = page();
+  assert.deepEqual(first.transactions.map((t) => [t.id, t.iou?.leftCents]), [['z', 2], ['y', undefined]]);
+  const last = page(first.nextCursor!);
+  assert.deepEqual(last.transactions.map((t) => [t.id, t.iou]), [['x', null]]);
+  assert.equal(last.nextCursor, null);
+});
 
 test('legacy split replacements cannot erase names or people; explicit nulls clear them', async () => {
   const { deps } = makeTestDeps();
@@ -47,6 +121,34 @@ test('an archived person can retain their role but cannot move from For to Paid 
   assert.equal((await app.inject({ method: 'PUT', url: '/v1/transactions/paid/receipt/items', headers: w('items'), payload: {
     items: [{ name: 'Synthetic Item', amountCents: 400, people: ['me', 'p'] }], taxCents: 0, tipCents: 0, feesCents: 0,
   } })).statusCode, 200, 'an archived payer can still itemize the same receipt');
+});
+
+test('a one-cent correction at the ledger limit goes to the larger share', () => {
+  const { deps: { db } } = makeTestDeps();
+  const half = MAX_AMOUNT_CENTS / 2;
+  for (const sign of [-1, 1]) {
+    const id = String(sign);
+    seedTxn(db, { id, accountId: 'manual', date: '2024-02-29', amountCents: sign * (MAX_AMOUNT_CENTS - 1) });
+    seedSplit(db, { id: id + 'a', transactionId: id, amountCents: sign * (half + 1), categoryId: null });
+    seedSplit(db, { id: id + 'b', transactionId: id, amountCents: sign * (half - 1), categoryId: null });
+    fitSplitToAmount(db, id, 'now');
+    assert.deepEqual(getTransaction(db, id, '2024-03-01')!.splitLines.map((l) => l.amountCents), [sign * half, sign * (half - 1)]);
+  }
+});
+
+test('equal remainders favor earlier lines through rounding, collapse and a zero correction', () => {
+  const { deps: { db } } = makeTestDeps();
+  for (const amountCents of [2, 1, 0]) {
+    const id = String(amountCents);
+    seedTxn(db, { id, accountId: 'manual', date: '2024-02-29', amountCents });
+    for (const [i, payee] of ['Synthetic Moss', 'Synthetic Fern', 'Synthetic Quill'].entries()) {
+      seedSplit(db, { id: id + i, transactionId: id, amountCents: 1, categoryId: null, payee });
+    }
+    fitSplitToAmount(db, id, 'now');
+    const row = getTransaction(db, id, '2024-03-01')!;
+    assert.deepEqual(row.splitLines.map((l) => [l.payee, l.amountCents]), amountCents === 2 ? [['Synthetic Moss', 1], ['Synthetic Fern', 1]] : []);
+    if (amountCents < 2) assert.equal(row.payee, 'Synthetic Moss');
+  }
 });
 
 test('a collapsed split keeps the winning name, category and person, or the parent name for an unnamed winner', () => {

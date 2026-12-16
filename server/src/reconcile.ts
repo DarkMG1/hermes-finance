@@ -26,12 +26,12 @@ export const OPEN = '(t.reconciled_at IS NULL OR t.reconciled_cents != t.amount_
 
 export function getReconcile(db: Db, month: string, today: string): Reconcile {
   const { from, toExclusive } = periodRange({ period: 'month', date: month });
-  const { n } = db.prepare(`SELECT COUNT(*) AS n FROM transactions t WHERE t.date >= ? AND t.date < ? AND ${NEEDS_RECONCILE}`)
-    .get(from, toExclusive) as { n: number };
-  const rows = db.prepare(`SELECT ${TXN_COLS} FROM transactions t WHERE t.date >= ? AND t.date < ? AND ${NEEDS_RECONCILE} AND ${OPEN}
+  const scope = `FROM transactions t WHERE t.date >= ? AND t.date < ? AND ${NEEDS_RECONCILE}`;
+  const total = db.prepare(`SELECT COUNT(*) ${scope}`).pluck().get(from, toExclusive) as number;
+  const rows = db.prepare(`SELECT ${TXN_COLS} ${scope} AND ${OPEN}
     ORDER BY t.date, t.created_at, t.rowid`).all(from, toExclusive) as TxnRow[];
   const l = lookups(db, rows, memberships(db, today));
-  return { month, total: n, open: rows.length, transactions: rows.map((r) => rowToTransaction(r, l)) };
+  return { month, total, open: rows.length, transactions: rows.map((r) => rowToTransaction(r, l)) };
 }
 
 export function reconcileMonths(db: Db): ReconcileMonths {
@@ -50,25 +50,21 @@ export function reconcileIfMovedIntoClosedMonth(db: Db, id: string, oldDate: str
   const month = newDate.slice(0, 7);
   if (oldDate.slice(0, 7) === month) return;
   const { from, toExclusive } = periodRange({ period: 'month', date: month });
-  const others = db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(${OPEN}), 0) AS open FROM transactions t
+  const open = db.prepare(`SELECT SUM(${OPEN}) FROM transactions t
     WHERE t.date >= ? AND t.date < ? AND t.id != ? AND ${NEEDS_RECONCILE}`)
-    .get(from, toExclusive, id) as { n: number; open: number };
-  if (others.n === 0 || others.open > 0) return;
-  db.prepare(`UPDATE transactions SET reconciled_at = ?, reconciled_cents = amount_cents WHERE id = ? AND id IN (SELECT t.id FROM transactions t WHERE ${NEEDS_RECONCILE})`)
+    .pluck().get(from, toExclusive, id);
+  if (open !== 0) return; // SUM is null in an empty month.
+  db.prepare(`UPDATE transactions AS t SET reconciled_at = ?, reconciled_cents = amount_cents WHERE t.id = ? AND ${NEEDS_RECONCILE}`)
     .run(nowIso, id);
 }
 
 export function setReconciled(db: Db, id: string, reconciled: boolean, nowIso: string, amountCents?: number): Transaction {
   // the amount check sits in the UPDATE so check and write are one step
-  const changes = !reconciled
-    ? db.prepare('UPDATE transactions SET reconciled_at = NULL, reconciled_cents = NULL WHERE id = ? AND removed_at IS NULL').run(id).changes
-    : amountCents === undefined
-      ? db.prepare('UPDATE transactions SET reconciled_at = ?, reconciled_cents = amount_cents WHERE id = ? AND removed_at IS NULL').run(nowIso, id).changes
-      : db.prepare('UPDATE transactions SET reconciled_at = ?, reconciled_cents = amount_cents WHERE id = ? AND removed_at IS NULL AND amount_cents = ?')
-        .run(nowIso, id, amountCents).changes;
-  if (changes === 0) {
-    if (reconciled && amountCents !== undefined && getTransaction(db, id, localDay(new Date(nowIso)))) throw new ApiError(409, 'AMOUNT_CHANGED', 'the amount changed since you looked');
-    throw new ApiError(404, 'NOT_FOUND', 'transaction not found');
-  }
-  return getTransaction(db, id, localDay(new Date(nowIso)))!;
+  const { changes } = db.prepare(`UPDATE transactions SET reconciled_at = @at, reconciled_cents = CASE WHEN @at IS NOT NULL THEN amount_cents END
+    WHERE id = @id AND removed_at IS NULL AND (@seen IS NULL OR amount_cents = @seen)`)
+    .run({ id, at: reconciled ? nowIso : null, seen: reconciled ? amountCents ?? null : null });
+  const txn = getTransaction(db, id, localDay(new Date(nowIso)));
+  if (!txn) throw new ApiError(404, 'NOT_FOUND', 'transaction not found');
+  if (!changes) throw new ApiError(409, 'AMOUNT_CHANGED', 'the amount changed since you looked');
+  return txn;
 }

@@ -10,6 +10,7 @@ struct SplitLineSheet: View {
     let lineId: String
     let onChange: () async -> Void
 
+    @State private var loaded = false
     @State private var name = ""
     @State private var notes = ""
     @State private var categoryId: String?
@@ -62,7 +63,7 @@ struct SplitLineSheet: View {
                         Text("Split by the receipt's items. Change who had what in Itemize.").textStyle(.caption, color: Palette.secondaryText)
                     } else {
                         // unsaved edits would be lost when the split saves and this sheet closes, so the button saves them first
-                        Button("Edit split") { Task { await editSplit() } }
+                        Button("Edit split") { Task { await save(thenSplit: true) } }
                             .disabled(busy)
                     }
                 }
@@ -79,6 +80,8 @@ struct SplitLineSheet: View {
             }
         }
         .onAppear {
+            guard !loaded else { return }
+            loaded = true
             name = line?.payee ?? ""
             notes = line?.notes ?? ""
             categoryId = line?.categoryId
@@ -121,7 +124,8 @@ struct SplitLineSheet: View {
             notes: notes != (line.notes ?? "") ? .set(notes.isEmpty ? nil : notes) : .unchanged)
     }
 
-    private func save() async {
+    private func save(thenSplit: Bool = false) async {
+        if thenSplit && patch.isEmpty { splitting = transaction; return }
         guard let client = model.client else { return }
         busy = true
         defer { busy = false }
@@ -131,8 +135,9 @@ struct SplitLineSheet: View {
                 ? personId.map { PaybackTarget(transactionId: transaction.id, lineId: lineId, personId: $0, paybackCents: line.amountCents) } : nil
         }
         do {
-            _ = try await client.patchSplitLine(transactionId: transaction.id, lineId: lineId, body: patch, idempotencyKey: writes.key)
+            let saved = try await client.patchSplitLine(transactionId: transaction.id, lineId: lineId, body: patch, idempotencyKey: writes.key)
             writes.didSucceed()
+            if thenSplit { savedForSplit = true; splitting = saved; return }
             await onChange()
             // the tag is saved either way: with no items (or no read) it stays "just the balance"
             if let target, let choices = try? await model.paybackChoices(target), PaybackFill.hasChoice(choices.items, paybackCents: target.paybackCents) {
@@ -142,23 +147,8 @@ struct SplitLineSheet: View {
             }
         } catch {
             writes.didFail(error)
-            self.error = writes.unresolved ? "Couldn't confirm the save. Tap Save to retry." : errorMessage(error)
-        }
-    }
-
-    private func editSplit() async {
-        guard !patch.isEmpty else { splitting = transaction; return }
-        guard let client = model.client else { return }
-        busy = true
-        defer { busy = false }
-        do {
-            let saved = try await client.patchSplitLine(transactionId: transaction.id, lineId: lineId, body: patch, idempotencyKey: writes.key)
-            writes.didSucceed()
-            savedForSplit = true
-            splitting = saved
-        } catch {
-            writes.didFail(error)
-            self.error = writes.unresolved ? "Couldn't confirm the save. Try again." : errorMessage(error)
+            let retry = thenSplit ? "Try again." : "Tap Save to retry."
+            self.error = writes.unresolved ? "Couldn't confirm the save. \(retry)" : errorMessage(error)
         }
     }
 }
