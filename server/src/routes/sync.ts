@@ -5,9 +5,8 @@ import { idempotentAsync } from '../idempotency.ts';
 import { syncAll } from '../sync/run.ts';
 
 export function listBanks(deps: Deps): Bank[] {
-  const rows = deps.db.prepare('SELECT id, institution_name, status, last_synced_at, last_error_code FROM items WHERE removed_at IS NULL ORDER BY institution_name').all() as
-    { id: string; institution_name: string; status: Bank['status']; last_synced_at: string | null; last_error_code: string | null }[];
-  return rows.map((r) => ({ itemId: r.id, institutionName: r.institution_name, status: r.status, lastSyncedAt: r.last_synced_at, lastErrorCode: r.last_error_code }));
+  return deps.db.prepare(`SELECT id AS itemId, institution_name AS institutionName, status, last_synced_at AS lastSyncedAt, last_error_code AS lastErrorCode
+    FROM items WHERE removed_at IS NULL ORDER BY institution_name`).all() as Bank[];
 }
 
 export function syncRoutes(app: FastifyInstance, deps: Deps): void {

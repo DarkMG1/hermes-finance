@@ -150,3 +150,9 @@ import UniformTypeIdentifiers
     #expect(CSVImportQueue.rowCount("Date,Description\n09/01/2026,SYNTHETIC CAFE\n") == 1)
     #expect(CSVImportQueue.rowCount("") == 0)
 }
+
+@Test func csvCountMatchesServerForEmptyFieldsAndUnicode() {
+    #expect(CSVImportQueue.rowCount("a,b\r\n, \r\n\"\",\" \"\r\n1,Synthetic Quill") == 1)
+    #expect(CSVImportQueue.rowCount("a,b\n1,Synthetic\u{2028}Wren\n2,\"Synthetic \"\"Moss\"\"\nFern\"") == 2)
+    #expect(CSVImportQueue.rowCount("a,b\n1,Synthetic Quill 2\"\n2,Synthetic Fern") == 2)
+}

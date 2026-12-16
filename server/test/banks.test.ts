@@ -35,6 +35,44 @@ test('overlapping link-session retries call Plaid once and return the same sessi
   assert.equal((deps.db.prepare('SELECT COUNT(*) AS n FROM link_sessions').get() as { n: number }).n, 1);
 });
 
+test('overlapping completions with distinct keys share one token exchange', async () => {
+  const { deps, plaid } = makeTestDeps();
+  const app = buildApp(deps);
+  const s = (await app.inject({ method: 'POST', url: '/v1/plaid/link-sessions', headers: w('start'), payload: { mode: 'create' } })).json();
+  plaid.getLinkResult = async () => ({ status: 'complete', publicToken: 'pub', institutionName: 'Zorblax Bank' });
+  const exchange = plaid.exchangePublicToken.bind(plaid);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  plaid.exchangePublicToken = async (token) => {
+    entered.resolve();
+    await release.promise;
+    if (plaid.exchanged.length) throw new PlaidError('INVALID_PUBLIC_TOKEN');
+    return exchange(token);
+  };
+  const finish = async (key: string) => app.inject({ method: 'POST', url: `/v1/plaid/link-sessions/${s.sessionId}/complete`, headers: w(key) });
+  const first = finish('one');
+  await entered.promise;
+  const second = finish('two');
+  await setImmediate();
+  release.resolve();
+  const [a, b] = await Promise.all([first, second]);
+  assert.deepEqual([a.statusCode, b.statusCode, plaid.exchanged], [200, 200, ['pub']]);
+  assert.deepEqual(a.json(), b.json());
+});
+
+test('link expiration uses the earlier instant across offsets and month ends', async () => {
+  const { deps, plaid } = makeTestDeps();
+  const app = buildApp(deps);
+  deps.now = () => new Date('2028-02-29T23:50:00Z');
+  const create = plaid.createLinkToken.bind(plaid);
+  plaid.createLinkToken = async (opts) => ({ ...await create(opts), expiration: '2028-03-01T01:55:00+02:00' });
+  const s = (await app.inject({ method: 'POST', url: '/v1/plaid/link-sessions', headers: w('offset'), payload: { mode: 'create' } })).json();
+  assert.equal(Date.parse(s.expiresAt), Date.parse('2028-02-29T23:55:00Z'));
+  deps.now = () => new Date('2028-03-01T00:01:00Z');
+  const done = await app.inject({ method: 'POST', url: `/v1/plaid/link-sessions/${s.sessionId}/complete`, headers: w('poll') });
+  assert.equal(done.statusCode, 410);
+});
+
 test('create session returns the hosted link url', async () => {
   const { deps } = makeTestDeps();
   const res = await buildApp(deps).inject({ method: 'POST', url: '/v1/plaid/link-sessions', headers: w('l-1'), payload: { mode: 'create' } });
@@ -89,6 +127,20 @@ test('update for an unknown item is 404; exited link is 409; expired session is 
   assert.equal((await app.inject({ method: 'POST', url: `/v1/plaid/link-sessions/${s.sessionId}/complete`, headers: w('x-3'), payload: {} })).statusCode, 409);
   deps.db.prepare("UPDATE link_sessions SET expires_at = '2000-01-01T00:00:00.000Z'").run();
   assert.equal((await app.inject({ method: 'POST', url: `/v1/plaid/link-sessions/${s.sessionId}/complete`, headers: w('x-4'), payload: {} })).statusCode, 410);
+});
+
+test('both bank lists and update completion keep the same fields and clear only required consent', async () => {
+  const { deps, plaid } = makeTestDeps();
+  const app = buildApp(deps);
+  seedItem(deps, { id: 'i', plaidItemId: 'p', institutionName: 'Zorblax Bank', accessToken: 'tok', status: 'login_required' });
+  deps.db.exec("UPDATE items SET investments_status = 'not_supported', last_error_code = 'ITEM_LOGIN_REQUIRED'");
+  const s = (await app.inject({ method: 'POST', url: '/v1/plaid/link-sessions', headers: w('start'), payload: { mode: 'update', itemId: 'i' } })).json();
+  plaid.getLinkResult = async () => ({ status: 'complete', publicToken: null, institutionName: null });
+  const done = await app.inject({ method: 'POST', url: `/v1/plaid/link-sessions/${s.sessionId}/complete`, headers: w('finish') });
+  const bank = { itemId: 'i', institutionName: 'Zorblax Bank', status: 'ok', lastSyncedAt: deps.now().toISOString(), lastErrorCode: null };
+  assert.deepEqual(done.json(), bank);
+  assert.equal(deps.db.prepare("SELECT investments_status FROM items WHERE id = 'i'").pluck().get(), 'not_supported');
+  for (const url of ['/v1/banks', '/v1/sync/status']) assert.deepEqual((await app.inject({ url, headers: AUTH })).json(), [bank]);
 });
 
 test('banks list never exposes tokens', async () => {
@@ -232,6 +284,28 @@ test('two links started below the Item limit cannot both finish: the second is r
   assert.deepEqual([second.statusCode, second.json().code], [409, 'ITEM_LIMIT_REACHED']);
   assert.equal(deps.db.prepare('SELECT COUNT(*) FROM items').pluck().get(), 1);
   assert.deepEqual(plaid.removed, ['access-pub-b']);
+});
+
+test('a delayed removal retry cannot hide a newly relinked bank', async () => {
+  const { deps, plaid } = makeTestDeps();
+  const app = buildApp(deps);
+  seedItem(deps, { id: 'i', plaidItemId: 'plaid-item-pub', institutionName: 'Zorblax Bank', accessToken: 'old' });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  plaid.itemRemove = async () => { entered.resolve(); await release.promise; };
+  const remove = async (key: string) => app.inject({ method: 'DELETE', url: '/v1/banks/i', headers: w(key) });
+  const slow = remove('old');
+  await entered.promise;
+  plaid.itemRemove = async () => { throw new PlaidError('INVALID_ACCESS_TOKEN'); };
+  assert.equal((await remove('retry')).statusCode, 200);
+  const s = (await app.inject({ method: 'POST', url: '/v1/plaid/link-sessions', headers: w('start'), payload: { mode: 'create' } })).json();
+  plaid.getLinkResult = async () => ({ status: 'complete', publicToken: 'pub', institutionName: 'Zorblax Bank' });
+  const linked = await app.inject({ method: 'POST', url: `/v1/plaid/link-sessions/${s.sessionId}/complete`, headers: w('finish') });
+  assert.equal(linked.statusCode, 200);
+  release.resolve();
+  assert.equal((await slow).statusCode, 200);
+  assert.equal(deps.db.prepare("SELECT removed_at FROM items WHERE id = 'i'").pluck().get(), null);
+  assert.deepEqual(deps.db.prepare("SELECT hidden FROM accounts WHERE item_id = 'i'").pluck().all(), [0]);
 });
 
 test('removing a bank ends its Plaid bills at once', async () => {

@@ -6,14 +6,13 @@ public struct AccountGroup: Sendable, Hashable {
 }
 
 public enum AccountGrouping {
-    private static let order = ["Cash", "Credit", "Investments", "Other"]
-
     /// Visible accounts grouped for Home, in a fixed group order, sorted by name within a group.
     public static func group(_ accounts: [Account]) -> [AccountGroup] {
-        let visible = accounts.filter { !$0.hidden }
-        return Dictionary(grouping: visible, by: groupName)
-            .map { AccountGroup(name: $0.key, accounts: $0.value.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }) }
-            .sorted { order.firstIndex(of: $0.name)! < order.firstIndex(of: $1.name)! }
+        let groups = Dictionary(grouping: accounts.filter { !$0.hidden }, by: groupName)
+        return ["Cash", "Credit", "Investments", "Other"].compactMap { name in
+            guard let group = groups[name] else { return nil }
+            return AccountGroup(name: name, accounts: group.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending })
+        }
     }
 
     /// The balance as it counts toward net worth: what you owe on credit and loans is negative.

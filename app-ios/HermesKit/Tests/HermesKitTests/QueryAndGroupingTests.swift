@@ -48,6 +48,21 @@ import Testing
     #expect(AccountGrouping.subtitle(groups[1].accounts[0]) == "Credit card")
 }
 
+@Test func sparseLegacyAccountsKeepGroupAndNumericNameOrder() throws {
+    let data = Data("""
+    [{"id":"1","name":"Synthetic Quill 10","type":"loan","hidden":false,"balanceCurrentCents":-1000000000},
+     {"id":"2","name":"Synthetic Quill 2","type":"credit","hidden":false,"balanceCurrentCents":0},
+     {"id":"3","name":"Synthetic Moss","type":"","hidden":false}]
+    """.utf8)
+    let accounts = try JSONDecoder().decode([Account].self, from: data)
+    let groups = AccountGrouping.group(accounts)
+    #expect(groups.map(\.name) == ["Credit", "Other"])
+    #expect(groups[0].accounts.map(\.id) == ["2", "1"])
+    #expect(accounts.map(AccountGrouping.netWorthCents) == [1000000000, 0, nil])
+    #expect(accounts.map(AccountGrouping.subtitle) == ["Loan", "Credit card", "Account"])
+    #expect(AccountGrouping.group([]).isEmpty)
+}
+
 @Test func personFilterIsSent() {
     #expect(TransactionQuery(personId: "p1").items == [URLQueryItem(name: "personId", value: "p1"), URLQueryItem(name: "limit", value: "50")])
 }

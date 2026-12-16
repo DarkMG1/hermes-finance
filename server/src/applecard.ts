@@ -5,8 +5,6 @@ import { ApiError } from './errors.ts';
 import { fitSplitToAmount, merchantMemory } from './ledger.ts';
 import { localDay, snapshotBalances } from './networth.ts';
 
-// Wallet's Apple Card export: purchases positive, payments and credits negative. Hermes: negative = money out.
-const AMOUNT_SIGN = -1;
 const COLUMNS = {
   transactionDate: ['transaction date'], clearingDate: ['clearing date'], description: ['description'], merchant: ['merchant'],
   category: ['category'], type: ['type'], amount: ['amount (usd)', 'amount'],
@@ -76,16 +74,16 @@ export function parseAppleCardCsv(text: string, today: string): AppleCardRow[] {
   return body.map((r, i) => {
     const rowNo = i + 2;
     const get = (k: Column) => {
-      const v = idx[k] >= 0 ? (r[idx[k]] ?? '').trim() : '';
+      const v = r[idx[k]]?.trim() ?? '';
       return v.length > MAX_FIELD ? bad(`row ${rowNo}: ${COLUMNS[k][0]} is longer than ${MAX_FIELD} characters`) : v;
     };
     const clearing = get('clearingDate');
-    const amount = AMOUNT_SIGN * cents(get('amount'), rowNo);
+    const amount = cents(get('amount'), rowNo);
     return {
       transactionDate: usDate(get('transactionDate'), rowNo, 'Transaction Date', latest),
       clearingDate: clearing ? usDate(clearing, rowNo, 'Clearing Date', latest) : null,
       description: get('description'), merchant: get('merchant') || null, category: get('category') || null,
-      type: get('type'), amountCents: amount === 0 ? 0 : amount,
+      type: get('type'), amountCents: -amount || 0,
     };
   });
 }
@@ -94,14 +92,16 @@ const baseOf = (r: AppleCardRow): string => [r.transactionDate, r.description, r
 const idFor = (base: string, n: number): string => createHash('sha256').update(`${base}\u001f${n}`).digest('hex').slice(0, 32);
 
 export function importAppleCard(db: Db, rows: AppleCardRow[], nowIso: string): AppleCardImportResult {
-  let accountId = (db.prepare("SELECT value FROM settings WHERE key = 'apple_card_account_id'").get() as { value: string } | undefined)?.value;
-  if (!accountId || !db.prepare('SELECT 1 FROM accounts WHERE id = ?').get(accountId)) {
+  const account = db.prepare(`SELECT id, cutover_date FROM accounts WHERE id = (SELECT value FROM settings WHERE key = 'apple_card_account_id')`)
+    .get() as { id: string; cutover_date: string | null } | undefined;
+  let accountId = account?.id;
+  if (!accountId) {
     accountId = randomUUID();
     db.prepare("INSERT INTO accounts (id, name, type, subtype, balance_current_cents, balance_at) VALUES (?, 'Apple Card', 'credit', 'apple_card', 0, ?)").run(accountId, nowIso);
     db.prepare("INSERT INTO settings (key, value) VALUES ('apple_card_account_id', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(accountId);
   }
   // only a per-account cutover applies: Actual never held this card, so the global migration cutover is irrelevant here
-  const cutover = (db.prepare('SELECT cutover_date FROM accounts WHERE id = ?').get(accountId) as { cutover_date: string | null }).cutover_date;
+  const cutover = account?.cutover_date;
   const upsert = db.prepare(`
     INSERT INTO transactions (id, account_id, source, source_id, date, bank_date, authorized_date, clearing_date, amount_cents, bank_description, merchant_name, plaid_category, category_id, source_file_date, source_clear_from, source_clear_to, created_at, updated_at)
     VALUES (@id, @accountId, 'applecard', @sourceId, @date, @date, @date, @clearing, @amount, @desc, @merchant, @plaidCategory,
@@ -127,59 +127,37 @@ export function importAppleCard(db: Db, rows: AppleCardRow[], nowIso: string): A
   const [clearFrom, clearTo] = [clearings[0] ?? null, clearings.at(-1) ?? null];
   const stored = db.prepare(`SELECT ${cols} FROM transactions WHERE source = 'applecard' AND source_id = ?`);
   const taken = new Set<string>();
-  type Stored = { id: string; sourceId: string; c: string | null; amount: number; fileDate: string | null; clearFrom: string | null; clearTo: string | null } | undefined;
-  type Slot = { sourceId: string; row: NonNullable<Stored>; n: number };
-  const groups = new Map<string, { all: Slot[]; dates: Map<string | null, Slot[]>; sourceIds: Set<string>; next: number; nextId: string }>();
+  type Stored = { id: string; sourceId: string; c: string | null; amount: number; fileDate: string | null; clearFrom: string | null; clearTo: string | null };
+  const groups = new Map<string, { all: Stored[]; dates: Map<string | null, Stored[]>; sourceIds: Set<string>; next: number }>();
   const groupFor = (base: string) => {
-    let group = groups.get(base);
-    if (group) return group;
-    const all: Slot[] = [];
-    const dates = new Map<string | null, Slot[]>();
-    let n = 0;
-    let sourceId = idFor(base, n);
+    const cached = groups.get(base);
+    if (cached) return cached;
+    const all: Stored[] = [];
     for (;;) {
-      const row = stored.get(sourceId) as Stored;
+      const row = stored.get(idFor(base, all.length)) as Stored | undefined;
       if (!row) break;
-      const slot = { sourceId, row, n };
-      all.push(slot);
-      if (!dates.has(row.c)) dates.set(row.c, []);
-      dates.get(row.c)!.push(slot);
-      sourceId = idFor(base, ++n);
+      all.push(row);
     }
-    for (const slots of dates.values()) slots.reverse();
-    group = { all: all.reverse(), dates, sourceIds: new Set(all.map((s) => s.sourceId)), next: n, nextId: sourceId };
+    all.reverse();
+    const group = { all, dates: Map.groupBy(all, (s) => s.c), sourceIds: new Set(all.map((s) => s.sourceId)), next: all.length };
     groups.set(base, group);
     return group;
   };
-  const available = (slots: Slot[] | undefined) => {
-    while (slots?.length && taken.has(slots.at(-1)!.sourceId)) slots.pop();
-    return slots?.at(-1);
+  const claim = (slots: Stored[] | undefined) => {
+    while (slots?.length) {
+      const row = slots.pop()!;
+      if (taken.has(row.sourceId)) continue;
+      taken.add(row.sourceId);
+      return row;
+    }
   };
-  const ids: string[] = [];
-  const found: Stored[] = [];
-  // pass 1: a dated row first claims the stored charge that cleared that same day, so an undated row can't take it
-  rows.forEach((r, i) => {
-    if (!r.clearingDate) return;
-    const slot = available(groupFor(baseOf(r)).dates.get(r.clearingDate));
-    if (!slot) return;
-    taken.add(slot.sourceId);
-    ids[i] = slot.sourceId;
-    found[i] = slot.row;
-  });
-  // pass 2: consume each compatible stored occurrence once, then allocate new occurrences in order.
-  rows.forEach((r, i) => {
-    if (ids[i]) return;
+  // Reserve exact clearing dates before an undated row can claim them.
+  const found = rows.map((r) => r.clearingDate ? claim(groupFor(baseOf(r)).dates.get(r.clearingDate)) : undefined);
+  const ids = rows.map((r, i) => {
     const base = baseOf(r);
     const group = groupFor(base);
-    const dated = available(group.dates.get(r.clearingDate));
-    const undated = available(group.dates.get(null));
-    const slot = !r.clearingDate ? available(group.all)
-      : dated && (!undated || dated.n < undated.n) ? dated : undated;
-    const sourceId = slot?.sourceId ?? group.nextId;
-    if (!slot) group.nextId = idFor(base, ++group.next);
-    taken.add(sourceId);
-    ids[i] = sourceId;
-    found[i] = slot?.row;
+    found[i] ??= claim(r.clearingDate ? group.dates.get(null) : group.all);
+    return found[i]?.sourceId ?? idFor(base, group.next++);
   });
   // Only a lone unpaired file row with one unclaimed stored counterpart can be a correction (amount) or a re-export (clearing date).
   const unpaired = new Map<string, number>();
@@ -187,22 +165,17 @@ export function importAppleCard(db: Db, rows: AppleCardRow[], nowIso: string): A
   for (const k of rows.flatMap((r, i) => (found[i] ? [] : [correctionKey(r), baseOf(r)]))) unpaired.set(k, (unpaired.get(k) ?? 0) + 1);
   // a re-export (same amount) or correction only when one statement's clearing range covers the other's charge; otherwise it's another purchase
   const within = (c: string | null, from: string | null, to: string | null) => c !== null && from !== null && to !== null && c >= from && c <= to;
-  const counterparts = new Map<string, NonNullable<Stored>[]>();
-  const bySourceId = new Map<string, NonNullable<Stored>>();
-  for (const s of db.prepare(`SELECT ${cols}, COALESCE(authorized_date, date) AS d, bank_description AS desc FROM transactions
-    WHERE source = 'applecard' AND removed_at IS NULL AND account_id = ?`).all(accountId) as (NonNullable<Stored> & { d: string; desc: string })[]) {
-    const key = JSON.stringify([s.d, s.desc]);
-    if (!counterparts.has(key)) counterparts.set(key, []);
-    counterparts.get(key)!.push(s);
-    bySourceId.set(s.sourceId, s);
-  }
+  const live = db.prepare(`SELECT ${cols}, COALESCE(authorized_date, date) AS d, bank_description AS desc FROM transactions
+    WHERE source = 'applecard' AND removed_at IS NULL AND account_id = ?`).all(accountId) as (Stored & { d: string; desc: string })[];
+  const counterparts = Map.groupBy(live, (s) => JSON.stringify([s.d, s.desc]));
+  const bySourceId = new Map(live.map((s) => [s.sourceId, s]));
   rows.forEach((r, i) => {
     if (found[i] || unpaired.get(baseOf(r)) !== 1 || (cutover && r.transactionDate < cutover)) return;
     // The source hash retains Apple's type; the ledger has no separate type column.
     const candidates = (counterparts.get(JSON.stringify([r.transactionDate, r.description])) ?? [])
       .filter((s) => !taken.has(s.sourceId) && groupFor(baseOf({ ...r, amountCents: s.amount })).sourceIds.has(s.sourceId));
     // a twin on a statement that doesn't overlap is another purchase, so it never makes a re-export or correction ambiguous
-    const covers = (s: NonNullable<Stored>) => within(s.c, clearFrom, clearTo) || within(r.clearingDate, s.clearFrom, s.clearTo);
+    const covers = (s: Stored) => within(s.c, clearFrom, clearTo) || within(r.clearingDate, s.clearFrom, s.clearTo);
     const same = candidates.filter((s) => s.amount === r.amountCents && covers(s));
     const pick = same.length ? same : unpaired.get(correctionKey(r)) === 1 ? candidates.filter(covers) : [];
     const row = pick.length === 1 ? pick[0] : undefined;
@@ -237,9 +210,8 @@ export function importAppleCard(db: Db, rows: AppleCardRow[], nowIso: string): A
       remembered: plaidCategory === 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT' ? null : remembered(r.merchant, r.description), fileDate, clearFrom, clearTo, now: nowIso });
     if (row && row.amount !== r.amountCents) fitSplitToAmount(db, row.id, nowIso);
   });
-  const sum = (db.prepare("SELECT COALESCE(SUM(amount_cents), 0) AS s FROM transactions WHERE account_id = ? AND source = 'applecard' AND removed_at IS NULL")
-    .get(accountId) as { s: number }).s;
-  db.prepare('UPDATE accounts SET balance_current_cents = ?, balance_at = ? WHERE id = ?').run(sum === 0 ? 0 : -sum, nowIso, accountId);
+  db.prepare(`UPDATE accounts SET balance_current_cents = (SELECT -COALESCE(SUM(amount_cents), 0) FROM transactions
+    WHERE account_id = accounts.id AND source = 'applecard' AND removed_at IS NULL), balance_at = ? WHERE id = ?`).run(nowIso, accountId);
   snapshotBalances(db, localDay(new Date(nowIso)));
   return result;
 }

@@ -38,45 +38,28 @@ export function upsertAccounts(db: Db, itemId: string, accounts: PlaidAccount[],
 }
 
 export function applyPages(db: Db, pages: SyncPage[], opts: { itemId: string; cutoverDate: string | null; nowIso: string }): ApplyCounts {
-  const accountIds = new Map<string, string>();
-  const accountFor = (plaidAccountId: string): string => {
-    let id = accountIds.get(plaidAccountId);
-    if (!id) {
-      const row = db.prepare('SELECT id FROM accounts WHERE plaid_account_id = ?').get(plaidAccountId) as { id: string } | undefined;
-      id = row?.id ?? randomUUID();
-      // Plaid sent a transaction for an account accountsGet didn't list: park it on a hidden placeholder rather than wedge the item
-      if (!row) {
-        db.prepare("INSERT INTO accounts (id, item_id, plaid_account_id, name, type, hidden) VALUES (?, ?, ?, 'Unknown account', 'other', 1)")
-          .run(id, opts.itemId, plaidAccountId);
-      }
-      accountIds.set(plaidAccountId, id);
-    }
-    return id;
-  };
-  const accountCutovers = new Map<string, string | null>();
-  const cutoverFor = (plaidAccountId: string): string | null => {
-    if (!accountCutovers.has(plaidAccountId)) {
-      const row = db.prepare('SELECT cutover_date FROM accounts WHERE plaid_account_id = ?').get(plaidAccountId) as { cutover_date: string | null } | undefined;
-      accountCutovers.set(plaidAccountId, row?.cutover_date ?? null);
-    }
-    return accountCutovers.get(plaidAccountId) ?? opts.cutoverDate;
-  };
-  const isInvestment = db.prepare("SELECT 1 FROM accounts WHERE plaid_account_id = ? AND type = 'investment'");
+  type Account = { id: string; plaid_account_id: string; type: string; cutover_date: string | null };
+  const accounts = new Map((db.prepare('SELECT id, plaid_account_id, type, cutover_date FROM accounts WHERE plaid_account_id IS NOT NULL')
+    .all() as Account[]).map((a) => [a.plaid_account_id, a]));
   const moveSplit = db.prepare('UPDATE split_lines SET transaction_id = ? WHERE transaction_id = ?');
   const moveLinks = [db.prepare('UPDATE iou_links SET payback_transaction_id = ? WHERE payback_transaction_id = ?'),
     db.prepare('UPDATE iou_links SET item_transaction_id = ? WHERE item_transaction_id = ?')];
-  // a receipt added while pending moves to the posted row (unless that row already has one)
-  // items follow their receipt; checked before the receipt moves, with the same condition
+  // Check for a competing receipt before moving either the items or their receipt.
   const moveItems = db.prepare('UPDATE receipt_items SET transaction_id = ? WHERE transaction_id = ? AND NOT EXISTS (SELECT 1 FROM receipts WHERE transaction_id = ?)');
   const moveReceipt = db.prepare('UPDATE receipts SET transaction_id = ? WHERE transaction_id = ? AND NOT EXISTS (SELECT 1 FROM receipts WHERE transaction_id = ?)');
-  const moveInboxLink = db.prepare('UPDATE inbox_receipts SET linked_transaction_id = ? WHERE linked_transaction_id = ?');
+  const moveInboxLink = db.prepare('UPDATE inbox_receipts SET linked_transaction_id = ? WHERE linked_transaction_id = ? AND NOT EXISTS (SELECT 1 FROM inbox_receipts WHERE linked_transaction_id = ?)');
   // a stub's deposit link follows to the posted row unless another stub already holds it; the pending side's link goes either way
   const moveStub = db.prepare('UPDATE pay_stub_deposits SET transaction_id = ? WHERE transaction_id = ? AND NOT EXISTS (SELECT 1 FROM pay_stub_deposits WHERE transaction_id = ?)');
   const dropStub = db.prepare('DELETE FROM pay_stub_deposits WHERE transaction_id = ?');
-  const mappedCategory = db.prepare('SELECT category_id FROM plaid_category_map WHERE plaid_category = ?');
+  const mappedCategory = db.prepare('SELECT category_id FROM plaid_category_map WHERE plaid_category = ?').pluck();
   const remembered = merchantMemory(db);
-  const checkSuperseded = db.prepare("SELECT id FROM transactions WHERE source = 'plaid' AND pending_source_id = ?");
-  const getRow = db.prepare("SELECT id, date, date_owner_set, category_id, category_owner_set, payee, payee_owner_set, notes, person_id, repayment_dismissed, pending_source_id FROM transactions WHERE source = 'plaid' AND source_id = ?");
+  const checkSuperseded = db.prepare("SELECT 1 FROM transactions WHERE source = 'plaid' AND pending_source_id = ?");
+  const getRow = db.prepare<[string], {
+    id: string; date: string; date_owner_set: number; category_id: string | null; category_owner_set: number; payee: string | null;
+    payee_owner_set: number; notes: string | null; person_id: string | null; paid_by_person_id: string | null; repayment_dismissed: number;
+    pending_source_id: string | null;
+  }>(`SELECT id, date, date_owner_set, category_id, category_owner_set, payee, payee_owner_set, notes, person_id, paid_by_person_id, repayment_dismissed,
+    pending_source_id FROM transactions WHERE source = 'plaid' AND source_id = ?`);
   const upsert = db.prepare(`
     INSERT INTO transactions (id, account_id, source, source_id, date, bank_date, authorized_date, amount_cents, bank_description, merchant_name,
       plaid_category, pending, pending_source_id, category_id, category_owner_set, payee, payee_owner_set, notes, person_id, repayment_dismissed, date_owner_set, created_at, updated_at)
@@ -91,78 +74,69 @@ export function applyPages(db: Db, pages: SyncPage[], opts: { itemId: string; cu
       plaid_category = excluded.plaid_category, pending = excluded.pending,
       category_id = COALESCE(transactions.category_id, CASE WHEN transactions.category_owner_set = 0 THEN excluded.category_id END),
       pending_source_id = COALESCE(excluded.pending_source_id, transactions.pending_source_id),
-      removed_at = NULL, updated_at = excluded.updated_at`);
+      removed_at = NULL, updated_at = excluded.updated_at RETURNING id`).pluck();
+  // owner edits on the pending row fill only what the owner has not set on the posted row
+  const fillLate = db.prepare(`UPDATE transactions SET notes = COALESCE(notes, @notes),
+    category_id = IIF(@classify, @categoryId, category_id), person_id = IIF(@classify, @personId, person_id), category_owner_set = category_owner_set | @classify,
+    payee = IIF(@rename, @payee, payee), payee_owner_set = payee_owner_set | @rename,
+    date_owner_set = date_owner_set | @keepDate, repayment_dismissed = repayment_dismissed | @dismissed WHERE id = @id`);
   const markRemoved = db.prepare("UPDATE transactions SET removed_at = ?, updated_at = ? WHERE source = 'plaid' AND source_id = ? AND removed_at IS NULL");
 
+  const remove = (id: string) => markRemoved.run(opts.nowIso, opts.nowIso, id).changes;
   const counts: ApplyCounts = { added: 0, modified: 0, removed: 0 };
   const write = (t: PlaidTxn): boolean => {
-    const cutover = cutoverFor(t.accountId);
+    let account = accounts.get(t.accountId);
+    const cutover = account?.cutover_date ?? opts.cutoverDate;
     if (cutover && t.date < cutover) {
-      counts.removed += markRemoved.run(opts.nowIso, opts.nowIso, t.transactionId).changes;
-      const pending = t.pendingTransactionId ?? (getRow.get(t.transactionId) as { pending_source_id: string | null } | undefined)?.pending_source_id;
-      if (pending) counts.removed += markRemoved.run(opts.nowIso, opts.nowIso, pending).changes;
+      counts.removed += remove(t.transactionId);
+      const pending = t.pendingTransactionId ?? getRow.get(t.transactionId)?.pending_source_id;
+      if (pending) counts.removed += remove(pending);
       return false;
     }
-    // investment accounts count toward net worth by balance alone; their buys, sells and dividends aren't spending
-    if (isInvestment.get(t.accountId)) return false;
-    // If this is a pending row that is superseded by a posted row, don't insert/update it
-    if (t.pending) {
-      const superseded = checkSuperseded.get(t.transactionId) as { id: string } | undefined;
-      if (superseded) {
-        if (getRow.get(t.transactionId)) markRemoved.run(opts.nowIso, opts.nowIso, t.transactionId);
-        return false;
-      }
+    if (account?.type === 'investment') return false;
+    if (t.pending && checkSuperseded.get(t.transactionId)) {
+      remove(t.transactionId);
+      return false;
     }
-    // what the same merchant was categorized as last time comes before the Plaid category's mapping
-    const learned = remembered(t.merchantName, t.name)
-      ?? (t.category ? (mappedCategory.get(t.category) as { category_id: string } | undefined)?.category_id : undefined) ?? null;
-    // Check if row exists
-    const exists = getRow.get(t.transactionId) as { id: string } | undefined;
-    // When inserting new row with a pending predecessor, carry over owner fields
-    let categoryId = learned;
-    let ownerSet = 0;
-    let payee: string | null = null;
-    let payeeOwnerSet = 0;
-    let notes: string | null = null;
-    let personId: string | null = null;
-    let dismissed = 0;
-    let date = t.date;
-    let dateOwnerSet = 0;
-    let pendingId: string | null = null;
-    if (!exists && t.pendingTransactionId) {
-      const pending = getRow.get(t.pendingTransactionId) as
-        { id: string; date: string; date_owner_set: number; category_id: string | null; category_owner_set: number; payee: string | null; payee_owner_set: number;
-          notes: string | null; person_id: string | null; repayment_dismissed: number } | undefined;
-      if (pending) {
-        ownerSet = pending.category_owner_set;
-        categoryId = pending.category_id !== null || ownerSet ? pending.category_id : learned;
-        payee = pending.payee;
-        payeeOwnerSet = pending.payee_owner_set;
-        notes = pending.notes;
-        personId = pending.person_id;
-        dismissed = pending.repayment_dismissed;
-        if (pending.date_owner_set && pending.date !== t.date) { date = pending.date; dateOwnerSet = 1; }
-        pendingId = pending.id;
-      }
+    if (!account) {
+      // Keep transactions hidden until Plaid reports the account.
+      account = { id: randomUUID(), plaid_account_id: t.accountId, type: 'other', cutover_date: null };
+      db.prepare("INSERT INTO accounts (id, item_id, plaid_account_id, name, type, hidden) VALUES (?, ?, ?, 'Unknown account', 'other', 1)")
+        .run(account.id, opts.itemId, t.accountId);
+      accounts.set(t.accountId, account);
     }
-    upsert.run({
-      id: randomUUID(), accountId: accountFor(t.accountId), sourceId: t.transactionId, date, bankDate: t.date, authorizedDate: t.authorizedDate,
+    const pending = t.pendingTransactionId ? getRow.get(t.pendingTransactionId) : undefined;
+    // A retry must not overwrite edits made on the posted row.
+    const stored = getRow.get(t.transactionId);
+    const carry = pending && !stored ? pending : undefined;
+    const late = pending && stored && !stored.pending_source_id ? pending : undefined;
+    const from = carry ?? late;
+    // the upsert moves the date; fillLate marks it owner-set on a late learn
+    const keepDate = from?.date_owner_set && !stored?.date_owner_set && from.date !== t.date;
+    const learned = remembered(t.merchantName, t.name) ?? (t.category ? mappedCategory.get(t.category) : null) ?? null;
+    const id = upsert.get({
+      id: randomUUID(), accountId: account.id, sourceId: t.transactionId, date: keepDate ? from.date : t.date, bankDate: t.date, authorizedDate: t.authorizedDate,
       amount: plaidAmountToCents(t.amount), desc: t.name, merchant: t.merchantName, plaidCategory: t.category,
-      pending: t.pending ? 1 : 0, pendingSourceId: t.pendingTransactionId, categoryId, ownerSet, payee, payeeOwnerSet, notes, personId, dismissed, dateOwnerSet, now: opts.nowIso,
-    });
-    // the posted row may learn its pending row only in a later modification, so this doesn't wait for a new row
-    const pendingRow = t.pendingTransactionId ? getRow.get(t.pendingTransactionId) as { id: string } | undefined : undefined;
-    if (t.pendingTransactionId) {
-      markRemoved.run(opts.nowIso, opts.nowIso, t.pendingTransactionId);
+      pending: t.pending ? 1 : 0, pendingSourceId: t.pendingTransactionId, dateOwnerSet: keepDate ? 1 : 0,
+      categoryId: carry?.category_id ?? (carry?.category_owner_set ? null : learned), ownerSet: carry?.category_owner_set ?? 0,
+      payee: carry?.payee ?? null, payeeOwnerSet: carry?.payee_owner_set ?? 0, notes: carry?.notes ?? null,
+      personId: carry?.person_id ?? null, dismissed: carry?.repayment_dismissed ?? 0, now: opts.nowIso,
+    }) as string;
+    if (t.pendingTransactionId) remove(t.pendingTransactionId);
+    // person and category are one owner choice; split lines and IOU links go with it
+    const classify = late && stored ? Number(late.category_owner_set > stored.category_owner_set && !(late.person_id && stored.paid_by_person_id)) : 0;
+    if (late && stored) {
+      fillLate.run({ id, notes: late.notes, classify, categoryId: late.category_id, personId: late.person_id, keepDate: Number(Boolean(keepDate)),
+        rename: Number(late.payee_owner_set > stored.payee_owner_set), payee: late.payee, dismissed: late.repayment_dismissed });
     }
-    const id = (getRow.get(t.transactionId) as { id: string }).id;
-    // a split made while pending moves to the posted row
-    if (pendingId) moveSplit.run(id, pendingId);
-    if (pendingId) for (const m of moveLinks) m.run(id, pendingId);
-    if (pendingId) moveItems.run(id, pendingId, id);
-    if (pendingId) moveReceipt.run(id, pendingId, id);
-    if (pendingId) moveInboxLink.run(id, pendingId);
-    if (pendingRow) { moveStub.run(id, pendingRow.id, id); dropStub.run(pendingRow.id); }
+    if (from) {
+      if (carry || classify) { moveSplit.run(id, from.id); for (const m of moveLinks) m.run(id, from.id); }
+      moveItems.run(id, from.id, id);
+      moveReceipt.run(id, from.id, id);
+      moveInboxLink.run(id, from.id, id);
+    }
+    // The posted row may learn its pending id in a later modification.
+    if (pending) { moveStub.run(id, pending.id, id); dropStub.run(pending.id); }
     fitSplitToAmount(db, id, opts.nowIso);
     return true;
   };
@@ -170,7 +144,7 @@ export function applyPages(db: Db, pages: SyncPage[], opts: { itemId: string; cu
   for (const p of pages) {
     for (const t of p.added) if (write(t)) counts.added += 1;
     for (const t of p.modified) if (write(t)) counts.modified += 1;
-    for (const r of p.removed) counts.removed += markRemoved.run(opts.nowIso, opts.nowIso, r.transactionId).changes;
+    for (const r of p.removed) counts.removed += remove(r.transactionId);
   }
   // Also repairs bills promoted before this pass existed; owner-renamed match text stays intact.
   const promoted = db.prepare(`SELECT m.id, m.match_text, p.id AS posted_id,

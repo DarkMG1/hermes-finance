@@ -4,6 +4,23 @@ import Testing
 
 private let pending = FakeTransport.json(202, #"{"code":"LINK_PENDING","message":"bank linking not finished yet"}"#)
 
+@Test func exhaustedLinkBudgetMakesNoRequests() async throws {
+    let transport = FakeTransport([])
+    let client = APIClient(baseURL: testBase, token: "t", transport: transport)
+    for limit in [0, -1] {
+        #expect(try await finishLink(client: client, sessionId: "s", key: "k", maxAttempts: limit) == .stillPending)
+    }
+    #expect(transport.requests.isEmpty)
+}
+
+@Test func lastLinkAttemptAcceptsAnOlderBankResponse() async throws {
+    let transport = FakeTransport([pending, FakeTransport.json(200, #"{"itemId":"i","institutionName":"Zorblax Bank","status":"ok"}"#)])
+    let client = APIClient(baseURL: testBase, token: "t", transport: transport)
+    let result = try await finishLink(client: client, sessionId: "s", key: "k", maxAttempts: 2, sleep: { #expect($0 == .seconds(2)) })
+    guard case .linked(let bank) = result else { Issue.record("expected linked"); return }
+    #expect(bank.lastSyncedAt == nil && bank.lastErrorCode == nil)
+}
+
 @Test func pollsUntilDoneWithTheSameKey() async throws {
     let transport = FakeTransport([pending, pending, .success(HTTPResponse(status: 200, body: try fixture("link-complete")))])
     let client = APIClient(baseURL: testBase, token: "t", transport: transport)

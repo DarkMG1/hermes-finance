@@ -2,6 +2,7 @@ import { test, mock } from 'node:test';
 import v8 from 'node:v8';
 import assert from 'node:assert/strict';
 import { buildApp } from '../src/app.ts';
+import { encryptToken } from '../src/crypto.ts';
 import { startScheduler } from '../src/scheduler.ts';
 import { syncAll, syncItem } from '../src/sync/run.ts';
 import { getNetWorth } from '../src/networth.ts';
@@ -29,6 +30,53 @@ test('multi-page sync applies everything and stores the final cursor', async () 
   assert.equal(item().cursor, 'c2');
   assert.equal(count(), 2);
   assert.ok(item().last_synced_at);
+});
+
+test('a cycling pagination cursor cannot commit partial data or keep the item busy', async () => {
+  const { deps, plaid, item, count } = setup();
+  const page = { added: [txn({ transactionId: 'partial' })], modified: [], removed: [], hasMore: true };
+  plaid.queueSync(['a', 'b', 'a', 'end'].map((nextCursor) => ({ ...page, nextCursor, hasMore: nextCursor !== 'end' })));
+  assert.equal((await syncItem(deps, 'i1')).result, 'error');
+  assert.deepEqual([plaid.syncCalls, item().cursor, count()], [[null, 'a', 'b'], null, 0]);
+  plaid.runs = [];
+  assert.equal((await syncItem(deps, 'i1')).result, 'ok');
+});
+
+test('a removed bank ignores a late login error and skips queued fetches', async () => {
+  const { deps, plaid, item } = setup();
+  plaid.failNextSync('ITEM_LOGIN_REQUIRED');
+  const run = syncItem(deps, 'i1');
+  deps.db.prepare("UPDATE items SET removed_at = 'gone' WHERE id = 'i1'").run();
+  await run;
+  await syncItem(deps, 'i1');
+  assert.deepEqual([item().status, item().last_error_code, plaid.syncCalls], ['ok', null, [null]]);
+});
+
+test('a replacement token can sync while the previous fetch drains without reverting its cursor', async () => {
+  const { deps, plaid, item, count } = setup();
+  const old = Promise.withResolvers<void>();
+  plaid.transactionsSync = async (token) => {
+    if (token === 'tok-1') await old.promise;
+    const cursor = token === 'tok-1' ? 'old' : 'new';
+    return { added: [txn({ transactionId: cursor })], modified: [], removed: [], nextCursor: cursor, hasMore: false };
+  };
+  const run = syncItem(deps, 'i1');
+  deps.db.prepare("UPDATE items SET access_token_enc = ? WHERE id = 'i1'").run(encryptToken('tok-2', deps.config.tokenKey));
+  const fresh = await syncItem(deps, 'i1');
+  old.resolve();
+  await run;
+  assert.deepEqual([fresh.result, item().cursor, count()], ['ok', 'new', 1]);
+  assert.equal(deps.db.prepare('SELECT COUNT(*) FROM sync_runs WHERE finished_at IS NULL').pluck().get(), 0);
+});
+
+test('a sync straddling local midnight snapshots the day of the fetched balance', async () => {
+  const { deps, item } = setup();
+  const end = new Date(2028, 1, 29, 23, 59, 59, 999);
+  let calls = 0;
+  deps.now = () => ++calls <= 2 ? end : new Date(end.getTime() + 1);
+  assert.equal((await syncItem(deps, 'i1')).result, 'ok');
+  assert.equal(item().last_synced_at, end.toISOString());
+  assert.equal(deps.db.prepare('SELECT date FROM balance_snapshots').pluck().get(), '2028-02-29');
 });
 
 test('mutation during pagination restarts from the stored cursor', async () => {
