@@ -272,14 +272,10 @@ public struct PeopleSettings: Codable, Sendable, Equatable {
         self.repaymentAccountId = repaymentAccountId
     }
 
-    private enum CodingKeys: String, CodingKey { case repaymentAccountId }
-
     // the server needs the key even when clearing it
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
-        if let repaymentAccountId { try container.encode(repaymentAccountId, forKey: .repaymentAccountId) } else {
-            try container.encodeNil(forKey: .repaymentAccountId)
-        }
+        try container.encode(repaymentAccountId, forKey: .repaymentAccountId)
     }
 }
 

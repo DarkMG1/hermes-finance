@@ -1,12 +1,7 @@
 import { basename } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createBackup, pruneBackups, restoreBackup } from './backup.ts';
-
-function need(name: string): string {
-  const v = process.env[name];
-  if (!v) throw new Error(`missing required env ${name}`);
-  return v;
-}
+import { required } from './config.ts';
 
 async function main(): Promise<void> {
   process.umask(0o077);
@@ -15,9 +10,9 @@ async function main(): Promise<void> {
     options: { archive: { type: 'string' }, identity: { type: 'string' }, out: { type: 'string' } },
   });
   if (positionals[0] === 'backup') {
-    const dir = need('HERMES_BACKUP_DIR');
+    const dir = required(process.env, 'HERMES_BACKUP_DIR');
     const now = new Date();
-    const file = await createBackup({ dbPath: need('HERMES_DB_PATH'), dir, recipient: need('HERMES_BACKUP_AGE_RECIPIENT'), now });
+    const file = await createBackup({ dbPath: required(process.env, 'HERMES_DB_PATH'), dir, recipient: required(process.env, 'HERMES_BACKUP_AGE_RECIPIENT'), now });
     const removed = pruneBackups(dir, 14, 12, now);
     console.log(`[hermes] backup ok file=${basename(file)} pruned=${removed.length}`);
   } else if (positionals[0] === 'restore' && values.archive && values.identity && values.out) {

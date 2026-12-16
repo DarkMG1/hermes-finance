@@ -26,7 +26,7 @@ export type Config = {
   plaid: { clientId: string; secret: string; env: 'sandbox' | 'production' };
 };
 
-function required(env: NodeJS.ProcessEnv, name: string): string {
+export function required(env: NodeJS.ProcessEnv, name: string): string {
   const v = env[name];
   if (!v) throw new Error(`missing required env ${name}`);
   return v;

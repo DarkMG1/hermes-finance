@@ -1,6 +1,41 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CreateTransactionBody, PatchTransactionBody, PutSplitsBody, SpendingQuery, ListTransactionsQuery, Reconcile, ReconcileSummary, ReconcileQuery, Reimbursements, Transaction } from '@hermes/shared';
+import {
+  CreateTransactionBody, ExpensesQuery, ListTransactionsQuery, PatchGrantBody, PatchJobBody, PatchPayStubBody, PatchPersonBody,
+  PatchRecurringBody, PatchRothContributionBody, PatchSplitLineBody, PatchTaxFormBody, PatchTransactionBody, PayeeHistoryQuery,
+  PutSplitsBody, Reconcile, ReconcileSummary, ReconcileQuery, Reimbursements, SpendingQuery, Transaction,
+} from '@hermes/shared';
+
+test('patches reject empty and unknown fields but preserve clears, false and zero', () => {
+  for (const [schema, field] of [
+    [PatchTransactionBody, { date: null }], [PatchSplitLineBody, { notes: null }], [PatchPersonBody, { archived: false }],
+    [PatchRecurringBody, { hidden: false }], [PatchJobBody, { title: null }], [PatchGrantBody, { shares: null }],
+    [PatchPayStubBody, { netCents: 0 }], [PatchTaxFormBody, { state: null }], [PatchRothContributionBody, { amountCents: 1 }],
+  ] as const) {
+    assert.equal(schema.safeParse({}).error?.issues[0]?.message, 'at least one field is required');
+    assert.equal(schema.safeParse({ ...field, extra: true }).success, false);
+    assert.deepEqual(schema.parse(field), field);
+  }
+  assert.deepEqual(PatchPayStubBody.parse({ otherPayCents: null, stateCents: null, state: null }), { otherPayCents: 0, stateCents: 0, state: null });
+});
+
+test('page limits agree across transaction, expense and payee reads', () => {
+  for (const [schema, query] of [[ListTransactionsQuery, {}], [ExpensesQuery, { period: 'month', date: '2024-02' }],
+    [PayeeHistoryQuery, { name: 'Synthetic Quill' }]] as const) {
+    assert.equal(schema.parse(query).limit, 50);
+    assert.equal(schema.parse({ ...query, limit: '200' }).limit, 200);
+    for (const limit of ['0', '-1', '1.5', '201', '']) assert.equal(schema.safeParse({ ...query, limit }).success, false);
+  }
+});
+
+test('legacy split lines allow omitted annotations and reject zero at the nested field', () => {
+  const lines = [-1_000_000_000, 1_000_000_000].map((amountCents) => ({ amountCents, categoryId: null }));
+  assert.deepEqual(PutSplitsBody.parse({ lines }), { lines });
+  lines[1]!.amountCents = 0;
+  const issue = PutSplitsBody.safeParse({ lines }).error?.issues[0];
+  assert.deepEqual(issue?.path, ['lines', 1, 'amountCents']);
+  assert.equal(issue?.message, 'amount must not be zero');
+});
 
 test('create body requires integer non-zero cents and a real date', () => {
   const ok = CreateTransactionBody.safeParse({ date: '2026-01-31', amountCents: -1250, payee: 'Coffee' });

@@ -1,6 +1,21 @@
 import Testing
 @testable import HermesKit
 
+@Test(arguments: [408, 429])
+func rejectedRetryCannotResolveALostWrite(status: Int) {
+    var write = PendingWrite<Int>()
+    let rejection = ClientError.api(status: status, body: APIErrorBody(code: "HTTP_\(status)", message: ""))
+    let initial = write.guardState.key
+    write.guardState.didFail(rejection)
+    let key = write.guardState.key
+    #expect(key != initial && !write.guardState.unresolved)
+    _ = write.prepare(-1)
+    write.guardState.didFail(ClientError.transport("lost reply"))
+    write.guardState.didFail(rejection)
+    let retry = write.prepare(-2)
+    #expect(write.guardState.unresolved && write.guardState.key == key && retry == -1)
+}
+
 @Test func unresolvedReceiptCreateRetainsBodyPayerAndKey() {
     var write = PendingWrite<CreateTransactionBody>()
     let original = CreateTransactionBody(date: "2026-03-10", amountCents: -500, payee: "Synthetic Quill",

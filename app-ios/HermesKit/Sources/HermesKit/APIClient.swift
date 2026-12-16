@@ -17,6 +17,7 @@ public final class APIClient: Sendable {
 
     func authorization() async throws -> String {
         guard let token = await token.value() else { throw ClientError.transport("signed out") }
+        guard !Task.isCancelled else { throw ClientError.transport("cancelled") }
         return "Bearer \(token)"
     }
 
@@ -72,25 +73,19 @@ public final class SessionToken: @unchecked Sendable {
     public init(_ token: String? = nil) { self.token = token }
 
     /// nil when Hermes locks: requests from then on wait for the next token.
-    public func set(_ token: String?) {
+    public func set(_ token: String?) { update(token, ending: false) }
+    public func end() { update(nil, ending: true) }
+
+    private func update(_ token: String?, ending: Bool) {
         let resumed: [CheckedContinuation<String?, Never>] = lock.withLock {
             guard !ended else { return [] }
+            ended = ending
             self.token = token
-            guard token != nil else { return [] }
+            guard token != nil || ended else { return [] }
             defer { waiting = [:] }
             return Array(waiting.values)
         }
         resumed.forEach { $0.resume(returning: token) }
-    }
-
-    public func end() {
-        let resumed = lock.withLock {
-            ended = true
-            token = nil
-            defer { waiting = [:] }
-            return Array(waiting.values)
-        }
-        resumed.forEach { $0.resume(returning: nil) }
     }
 
     /// A cancelled wait ends with nil.

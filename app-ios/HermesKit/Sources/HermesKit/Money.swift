@@ -23,8 +23,7 @@ public enum Money {
         guard s.range(of: #"^([0-9]{1,3}(,[0-9]{3}){1,2}|[0-9]{0,9})(\.[0-9]{0,2})?$"#, options: .regularExpression) != nil,
               s.contains(where: \.isNumber) else { return nil }
         let parts = s.replacingOccurrences(of: ",", with: "").split(separator: ".", omittingEmptySubsequences: false)
-        let whole = parts.first.map { $0.isEmpty ? 0 : Int($0) ?? 0 } ?? 0
-        let fraction = parts.count > 1 ? Int(String(parts[1]).padding(toLength: 2, withPad: "0", startingAt: 0)) ?? 0 : 0
-        return whole * 100 + fraction
+        let fraction = parts.count == 2 ? parts[1] : ""
+        return Int(parts[0] + (fraction + "00").prefix(2))
     }
 }

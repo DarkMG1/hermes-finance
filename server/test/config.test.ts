@@ -13,6 +13,12 @@ test('defaults load', () => {
   assert.equal(c.syncIntervalMs, 21600000);
 });
 
+test('missing and empty required settings name only the missing variable', () => {
+  for (const name of ['HERMES_DB_PATH', 'HERMES_API_TOKEN', 'HERMES_TOKEN_KEY', 'PLAID_CLIENT_ID', 'PLAID_SECRET']) {
+    for (const value of [undefined, '']) assert.throws(() => loadConfig({ ...base, [name]: value }), { message: `missing required env ${name}` });
+  }
+});
+
 test('valid overrides load', () => {
   const c = loadConfig({ ...base, HERMES_PORT: '0', HERMES_SYNC_INTERVAL_MS: '60000' });
   assert.equal(c.port, 0);

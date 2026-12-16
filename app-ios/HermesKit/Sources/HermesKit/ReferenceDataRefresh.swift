@@ -24,15 +24,15 @@ public final class ReferenceDataRefresh {
     }
 
     public func request(using reader: Reader, coalescing: Bool) -> Task<Value?, Never> {
-        if coalescing, let task { return task }
-        invalidate()
+        if coalescing, let task, !task.isCancelled { return task }
+        task?.cancel()
         let gen = generation.next()
         let task = Task<Value?, Never> { @MainActor in
             async let categories = try? reader.read("/v1/categories", as: [Category].self)
             async let accounts = try? reader.read("/v1/accounts", as: [Account].self)
             async let people = try? reader.read("/v1/people", query: [URLQueryItem(name: "all", value: "1")], as: [Person].self)
             let value = await Value(categories: categories?.value, accounts: accounts?.value, people: people?.value, generation: gen)
-            guard generation.accepts(gen, presented: false), !Task.isCancelled else { return nil }
+            guard isCurrent(value), !Task.isCancelled else { return nil }
             self.task = nil
             return value
         }

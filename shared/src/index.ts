@@ -9,6 +9,9 @@ const DateInput = DateStr.refine((s) => s < '9999-01-01', 'year must be at most 
 const Cents = z.number().int().safe();
 export const MAX_AMOUNT_CENTS = 1_000_000_000;
 const LedgerCents = Cents.min(-MAX_AMOUNT_CENTS).max(MAX_AMOUNT_CENTS);
+const NonzeroCents = LedgerCents.refine((n) => n !== 0, 'amount must not be zero');
+const PageLimit = z.coerce.number().int().min(1).max(200).default(50);
+const nonEmptyPatch = z.refine<object>((body) => Object.keys(body).length > 0, 'at least one field is required');
 
 export const ApiErrorBody = z.object({ code: z.string(), message: z.string(), field: z.string().optional() });
 export type ApiErrorBody = z.infer<typeof ApiErrorBody>;
@@ -63,7 +66,7 @@ export type TransactionPage = z.infer<typeof TransactionPage>;
 export const ListTransactionsQuery = z.object({
   accountId: Id.optional(), categoryId: Id.optional(), personId: Id.optional(), from: DateInput.optional(), to: DateInput.optional(),
   q: z.string().min(1).max(100).optional(), cursor: z.string().max(200).optional(),
-  limit: z.coerce.number().int().min(1).max(200).default(50),
+  limit: PageLimit,
 }).strict();
 export type ListTransactionsQuery = z.infer<typeof ListTransactionsQuery>;
 
@@ -72,8 +75,7 @@ export const PatchTransactionBody = z.object({
   personId: Id.nullable().optional(), paidByPersonId: Id.nullable().optional(), repaymentDismissed: z.boolean().optional(),
   /** The owner's date; bank sync and Apple Card re-import keep it from then on. null: back to the bank's date. */
   date: DateInput.nullable().optional(),
-}).strict()
-  .refine((b) => Object.keys(b).length > 0, { message: 'at least one field is required' })
+}).strict().check(nonEmptyPatch)
   .refine((b) => !(b.categoryId && b.personId), { message: 'categoryId and personId cannot both be set', path: ['personId'] })
   .refine((b) => !(b.personId && b.paidByPersonId), { message: 'a row someone else paid is your own spending', path: ['personId'] });
 export type PatchTransactionBody = z.infer<typeof PatchTransactionBody>;
@@ -87,7 +89,7 @@ export const PutSplitsBody = z.object({
   lines: z.array(z.object({
     /** A current line of this transaction: its IOU links stay on this line. Absent on new lines and from older apps. */
     id: Id.optional(),
-    amountCents: LedgerCents.refine((n) => n !== 0, 'amount must not be zero'), categoryId: Id.nullable(), notes: z.string().max(2000).nullable().optional(),
+    amountCents: NonzeroCents, categoryId: Id.nullable(), notes: z.string().max(2000).nullable().optional(),
     personId: Id.nullable().optional(),
     /** The line's own name; blank or missing shows the transaction's payee. */
     payee: z.string().trim().max(200).nullable().optional(),
@@ -100,8 +102,7 @@ export type PutSplitsBody = z.infer<typeof PutSplitsBody>;
 export const PatchSplitLineBody = z.object({
   payee: z.string().trim().max(200).nullable().optional(), categoryId: Id.nullable().optional(),
   personId: Id.nullable().optional(), notes: z.string().max(2000).nullable().optional(),
-}).strict()
-  .refine((b) => Object.keys(b).length > 0, { message: 'at least one field is required' })
+}).strict().check(nonEmptyPatch)
   .refine((b) => !(b.categoryId && b.personId), { message: 'a line with a person has no category', path: ['personId'] });
 export type PatchSplitLineBody = z.infer<typeof PatchSplitLineBody>;
 
@@ -162,7 +163,7 @@ export type CreatePersonBody = z.infer<typeof CreatePersonBody>;
 export const PatchPersonBody = z.object({
   name: z.string().trim().min(1).max(100).optional(), matchText: z.string().trim().min(1).max(200).nullable().optional(),
   archived: z.boolean().optional(),
-}).strict().refine((b) => Object.keys(b).length > 0, { message: 'at least one field is required' });
+}).strict().check(nonEmptyPatch);
 export type PatchPersonBody = z.infer<typeof PatchPersonBody>;
 
 /** Where repayments land. null: every checking account. */
@@ -170,7 +171,7 @@ export const PeopleSettings = z.object({ repaymentAccountId: Id.nullable() }).st
 export type PeopleSettings = z.infer<typeof PeopleSettings>;
 
 export const CreateTransactionBody = z.object({
-  date: DateInput, amountCents: LedgerCents.refine((n) => n !== 0, 'amount must not be zero'),
+  date: DateInput, amountCents: NonzeroCents,
   payee: z.string().min(1).max(200), categoryId: Id.nullable().optional(), notes: z.string().max(2000).nullable().optional(),
   paidByPersonId: Id.optional(),
   /** Links a waiting receipt in the same write as its Paid-by transaction. */
@@ -269,7 +270,7 @@ export type Investments = z.infer<typeof Investments>;
 /** The rows behind a Spending number. categoryId 'uncategorized' selects the Uncategorized bucket. */
 export const ExpensesQuery = z.object({
   period: z.enum(['month', 'year']), date: z.string(), kind: z.enum(['out', 'in']).default('out'),
-  categoryId: Id.optional(), cursor: z.string().max(400).optional(), limit: z.coerce.number().int().min(1).max(200).default(50),
+  categoryId: Id.optional(), cursor: z.string().max(400).optional(), limit: PageLimit,
 }).strict()
   .refine((q) => SpendingQuery.safeParse({ period: q.period, date: q.date }).success, { message: 'date does not match period', path: ['date'] });
 export type ExpensesQuery = z.infer<typeof ExpensesQuery>;
@@ -288,7 +289,7 @@ export type ExpensesPage = z.infer<typeof ExpensesPage>;
 export const PayeeHistoryQuery = z.object({
   name: z.string().min(1).max(2000).optional(), bank: z.string().min(1).max(2000).optional(), recurringId: Id.optional(),
   month: MonthInput.optional(),
-  cursor: z.string().max(400).optional(), limit: z.coerce.number().int().min(1).max(200).default(50),
+  cursor: z.string().max(400).optional(), limit: PageLimit,
 }).strict()
   .refine((q) => (q.name === undefined) !== (q.recurringId === undefined), { message: 'give name or recurringId', path: ['name'] })
   .refine((q) => q.bank === undefined || q.name !== undefined, { message: 'bank goes with name', path: ['bank'] });
@@ -448,7 +449,7 @@ export type RecurringList = z.infer<typeof RecurringList>;
 export const PatchRecurringBody = z.object({ hidden: z.boolean().optional(), name: z.string().trim().min(1).max(100).nullable().optional(), frequency: WritableFrequency.optional(),
   /** true: cancelled as of max(today, lastDate); only a charge strictly after that date revives it. false: not cancelled. */
   ended: z.boolean().optional() })
-  .strict().refine((b) => Object.keys(b).length > 0, { message: 'at least one field is required' });
+  .strict().check(nonEmptyPatch);
 export type PatchRecurringBody = z.infer<typeof PatchRecurringBody>;
 export const CreateRecurringBody = z.object({ transactionId: Id, frequency: WritableFrequency, name: z.string().trim().min(1).max(100).optional() }).strict();
 export type CreateRecurringBody = z.infer<typeof CreateRecurringBody>;
@@ -529,7 +530,7 @@ export const CreateJobBody = JobFields.partial().required({ employer: true, stat
   .refine((j) => payDaysFit(j.paySchedule, j.payDays), { message: 'semimonthly takes two different days, monthly one, other schedules none', path: ['payDays'] });
 export type CreateJobBody = z.infer<typeof CreateJobBody>;
 /** documentId: a re-read's document, replacing the job's offer document */
-export const PatchJobBody = JobFields.partial().extend(DocRef).strict().refine((b) => Object.keys(b).length > 0, { message: 'at least one field is required' });
+export const PatchJobBody = JobFields.partial().extend(DocRef).strict().check(nonEmptyPatch);
 export type PatchJobBody = z.infer<typeof PatchJobBody>;
 
 const GrantFields = z.object({
@@ -551,7 +552,7 @@ export const GrantBody = GrantFields.partial({ shares: true, valueCents: true, s
 export type GrantBody = z.infer<typeof GrantBody>;
 /** a cleared cliff (null) is 0, as when a create leaves it out */
 export const PatchGrantBody = GrantFields.partial().extend({ cliffMonths: GrantFields.shape.cliffMonths.nullable().transform((v) => v ?? 0).optional() })
-  .strict().refine((b) => Object.keys(b).length > 0, { message: 'at least one field is required' });
+  .strict().check(nonEmptyPatch);
 export type PatchGrantBody = z.infer<typeof PatchGrantBody>;
 export const VestEvent = z.object({ date: DateStr, shares: z.number().nullable(), valueCents: Cents.nullable(), grantId: Id });
 export type VestEvent = z.infer<typeof VestEvent>;
@@ -591,10 +592,11 @@ export const PayStubBody = PayStubFields.partial().required({ payDate: true, gro
   .refine((s) => !s.periodStart || !s.periodEnd || s.periodStart <= s.periodEnd, { message: 'must be on or after periodStart', path: ['periodEnd'] })
   .refine((s) => (s.reimbursementCents ?? 0) <= (s.otherPayCents ?? 0), { message: 'must be at most otherPayCents', path: ['reimbursementCents'] });
 export type PayStubBody = z.infer<typeof PayStubBody>;
+const StubPart = Money.nullable().transform((v) => v ?? 0).optional();
 /** a cleared deduction line (null) is 0, as when a create leaves it out */
 export const PatchPayStubBody = PayStubFields.partial()
-  .extend(Object.fromEntries(STUB_PARTS.map((k) => [k, Money.nullable().transform((v) => v ?? 0).optional()])) as { [K in typeof STUB_PARTS[number]]: z.ZodOptional<z.ZodPipe<z.ZodNullable<typeof Money>, z.ZodTransform<number, number | null>>> })
-  .extend(DocRef).extend(StubSchedule).strict().refine((b) => Object.keys(b).length > 0, { message: 'at least one field is required' });
+  .extend(Object.fromEntries(STUB_PARTS.map((k) => [k, StubPart])) as Record<typeof STUB_PARTS[number], typeof StubPart>)
+  .extend(DocRef).extend(StubSchedule).strict().check(nonEmptyPatch);
 export type PatchPayStubBody = z.infer<typeof PatchPayStubBody>;
 /** The stub's deposits, replacing any linked before; they add up to its net exactly. Empty unlinks.
  *  splitReimbursement: also split the one deposit into pay and the reimbursement the stub states, a payback from the job's reimburser (409
@@ -626,7 +628,7 @@ export type TaxForm = z.infer<typeof TaxForm>;
 /** year runs from 2000 to the owner's next year */
 export const TaxFormBody = TaxFormFields.partial().required({ year: true, kind: true, payer: true, amountCents: true }).extend(DocRef).strict();
 export type TaxFormBody = z.infer<typeof TaxFormBody>;
-export const PatchTaxFormBody = TaxFormFields.partial().extend(DocRef).strict().refine((b) => Object.keys(b).length > 0, { message: 'at least one field is required' });
+export const PatchTaxFormBody = TaxFormFields.partial().extend(DocRef).strict().check(nonEmptyPatch);
 export type PatchTaxFormBody = z.infer<typeof PatchTaxFormBody>;
 
 const TaxReturnFields = z.object({
@@ -674,8 +676,7 @@ export type RothContribution = z.infer<typeof RothContribution>;
 export const RothContributionBody = z.object({ date: DateInput, amountCents: Money.min(1), taxYear: z.number().int() }).strict();
 export type RothContributionBody = z.infer<typeof RothContributionBody>;
 /** An amount or date the owner sets on a suggested contribution stays when its source transaction changes. */
-export const PatchRothContributionBody = z.object({ date: DateInput.optional(), amountCents: Money.min(1).optional(), taxYear: z.number().int().optional() }).strict()
-  .refine((b) => Object.keys(b).length > 0, { message: 'at least one field is required' });
+export const PatchRothContributionBody = z.object({ date: DateInput.optional(), amountCents: Money.min(1).optional(), taxYear: z.number().int().optional() }).strict().check(nonEmptyPatch);
 export type PatchRothContributionBody = z.infer<typeof PatchRothContributionBody>;
 /** A lot the owner enters for shares held before the investment history. */
 /** receivedId: the imported "received" row whose shares the lot is (they can't be sold before it). */

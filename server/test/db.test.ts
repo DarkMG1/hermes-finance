@@ -27,6 +27,14 @@ test('foreign keys, WAL and secure delete are on', () => {
   assert.equal(db.pragma('secure_delete', { simple: true }), 1);
 });
 
+test('migrate preserves a later recorded version when reopened by an older server', () => {
+  const db = tempDb();
+  migrate(db);
+  db.prepare("INSERT INTO migrations (version, applied_at) VALUES (999, 'seed')").run();
+  assert.equal(migrate(db), 999);
+  db.close();
+});
+
 test('transactions are unique per source id but manual rows may repeat null', () => {
   const db = tempDb();
   migrate(db);

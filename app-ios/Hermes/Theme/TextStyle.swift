@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum TextStyle {
-    case display, title, headline, body, subhead, caption
+    case display, title, headline, body, subhead, caption, caption2
 
     var font: Font {
         switch self {
@@ -11,6 +11,7 @@ enum TextStyle {
         case .body: .body
         case .subhead: .subheadline
         case .caption: .caption
+        case .caption2: .caption2
         }
     }
 }

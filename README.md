@@ -100,13 +100,15 @@ Backups run nightly (`hermes-backup.timer`): an online SQLite backup, integrity-
 plus every backup from the last 48 hours, so the pre-deploy backup survives same-day and nightly runs for two days.
 Restore never overwrites; as `hermes` (`sudo -u hermes -H bash`), write the output inside the mode-700 `~/hermes/data` (it is plaintext):
 
-    npm run backup -- restore --archive hermes-<stamp>.db.age --identity <age identity> --out ~/hermes/data/restored.db
+    cd ~/hermes/current && npm run backup -- restore --archive ~/hermes/backups/hermes-<stamp>.db.age --identity <age identity> --out ~/hermes/data/restored.db
+
+If restore refuses a leftover file (such as `restored.db.partial` from an interrupted restore), check that no other restore is running, delete the named file (it is plaintext) and rerun.
 
 Then swap it in:
 
     sudo -n /usr/bin/systemctl stop hermes.service
     cd ~/hermes/data && aside="pre-restore-$(date -u +%Y%m%dT%H%M%SZ)" && mkdir "$aside"
-    for f in hermes.db hermes.db-wal hermes.db-shm; do [ -e "$f" ] && mv "$f" "$aside/"; done
+    for f in hermes.db hermes.db-wal hermes.db-shm hermes.db-journal; do [ -e "$f" ] && mv "$f" "$aside/"; done
     mv restored.db hermes.db
     sudo -n /usr/bin/systemctl start hermes.service
     curl -fsS http://127.0.0.1:<HERMES_PORT>/v1/health

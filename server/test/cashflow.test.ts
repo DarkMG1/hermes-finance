@@ -2,7 +2,24 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Reimbursements } from '@hermes/shared';
 import { buildApp } from '../src/app.ts';
+import { addDays, periodRange } from '../src/days.ts';
 import { makeTestDeps, AUTH, seedAccount, seedCategory, seedTxn, seedSplit, seedPerson } from './helpers.ts';
+
+test('period ends are exclusive across leap days, December and the last input year', () => {
+  for (const [period, date, from, last, toExclusive] of [
+    ['month', '2024-02', '2024-02-01', '2024-02-29', '2024-03-01'],
+    ['month', '0099-12', '0099-12-01', '0099-12-31', '0100-01-01'],
+    ['month', '9998-12', '9998-12-01', '9998-12-31', '9999-01-01'],
+    ['year', '9998', '9998-01-01', '9998-12-31', '9999-01-01'],
+  ] as const) {
+    assert.deepEqual(periodRange({ period, date }), { from, toExclusive });
+    assert.equal(addDays(toExclusive, -1), last);
+  }
+});
+
+test('an invalid stored month gives an empty range instead of throwing', () => {
+  assert.deepEqual(periodRange({ period: 'month', date: '2026-13' }), { from: '2026-13-01', toExclusive: '2026-13-01' });
+});
 
 // Out for March 2026: Fun 3500, Food 2400, Uncategorized 1200, Gift -400 = 6700. In: 200000 + 8000 = 208000.
 function setup() {

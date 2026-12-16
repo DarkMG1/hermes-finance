@@ -17,6 +17,11 @@ import { recurringRoutes } from './routes/recurring.ts';
 import { chatRoutes } from './routes/chat.ts';
 import { profileRoutes } from './routes/profile.ts';
 
+const responseHeaders = { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' };
+const unauthorized = { code: 'UNAUTHORIZED', message: 'missing or invalid token' };
+const invalid = { code: 'INVALID_REQUEST', message: 'invalid request' };
+const internal = { code: 'INTERNAL', message: 'Internal error' };
+
 function tokenMatches(header: string | undefined, token: string): boolean {
   if (!header?.startsWith('Bearer ')) return false;
   const given = Buffer.from(header.slice(7));
@@ -30,21 +35,18 @@ export function buildApp(deps: Deps): FastifyInstance {
     const authed = tokenMatches(req.headers.authorization, deps.config.apiToken);
     if (!authed) console.error('[hermes] auth failed');
     const status = authed ? e.statusCode ?? 500 : 401;
-    return reply.code(status).headers({ 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
-      .send(status === 401 ? { code: 'UNAUTHORIZED', message: 'missing or invalid token' }
-        : status < 500 ? { code: 'INVALID_REQUEST', message: 'invalid request' } : { code: 'INTERNAL', message: 'Internal error' });
+    return reply.code(status).headers(responseHeaders).send(status === 401 ? unauthorized : status < 500 ? invalid : internal);
   } });
 
-  app.addHook('onRequest', async (req) => {
+  app.addHook('onRequest', async (req, reply) => {
     if (req.url === '/v1/health') return;
     if (!tokenMatches(req.headers.authorization, deps.config.apiToken)) {
       console.error('[hermes] auth failed');
-      throw new ApiError(401, 'UNAUTHORIZED', 'missing or invalid token');
+      return reply.code(401).send(unauthorized);
     }
   });
 
-  // financial responses must never land in a client's or proxy's cache
-  app.addHook('onSend', async (_req, reply, payload) => { reply.header('cache-control', 'no-store'); reply.header('x-content-type-options', 'nosniff'); return payload; });
+  app.addHook('onSend', async (_req, reply, payload) => { reply.headers(responseHeaders); return payload; });
 
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof ApiError) {
@@ -55,12 +57,9 @@ export function buildApp(deps: Deps): FastifyInstance {
       return reply.code(502).send({ code: err.code, message: 'bank provider error' });
     }
     const e = err as { name?: string; code?: string; statusCode?: number };
-    const status = e.statusCode;
-    if (status && status >= 400 && status < 500) {
-      return reply.code(status).send({ code: 'INVALID_REQUEST', message: 'invalid request' });
-    }
+    if (e.statusCode && e.statusCode >= 400 && e.statusCode < 500) return reply.code(e.statusCode).send(invalid);
     console.error(`[hermes] internal error ${e.name}${e.code ? ` ${e.code}` : ''}`);
-    return reply.code(500).send({ code: 'INTERNAL', message: 'Internal error' });
+    return reply.code(500).send(internal);
   });
 
   app.setNotFoundHandler((_req, reply) => reply.code(404).send({ code: 'NOT_FOUND', message: 'not found' }));
@@ -70,8 +69,7 @@ export function buildApp(deps: Deps): FastifyInstance {
       if (req.headers.authorization) console.error('[hermes] auth failed');
       return { ok: true };
     }
-    const row = deps.db.prepare('SELECT MAX(version) AS v FROM migrations').get() as { v: number };
-    return { ok: true, gitSha: deps.config.gitSha, dbVersion: row.v };
+    return { ok: true, gitSha: deps.config.gitSha, dbVersion: deps.db.prepare('SELECT MAX(version) FROM migrations').pluck().get() };
   });
 
   ledgerRoutes(app, deps);

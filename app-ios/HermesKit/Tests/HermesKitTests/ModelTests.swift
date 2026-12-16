@@ -57,6 +57,18 @@ func json(_ value: some Encodable) throws -> String {
     #expect(try json(body) == #"{"categoryId":null,"payee":"Synthetic"}"#)
 }
 
+@Test func splitAndTransactionPatchFieldsStayIdentical() throws {
+    let line = PatchSplitLineBody(payee: .set("Synthetic Wren 🪶"), categoryId: .set(nil), personId: .set("p"), notes: .set(nil))
+    let row = PatchTransactionBody(categoryId: line.categoryId, payee: line.payee, notes: line.notes, personId: line.personId)
+    #expect(!line.isEmpty && !row.isEmpty)
+    #expect(try json(line) == json(row))
+    #expect(try json(line) == #"{"categoryId":null,"notes":null,"payee":"Synthetic Wren 🪶","personId":"p"}"#)
+    #expect(try json(PatchSplitLineBody()) == "{}")
+    #expect(PatchTransactionBody().isEmpty)
+    #expect(try json(PatchPersonBody(matchText: .set("Synthetic Quill"), archived: false)) == #"{"archived":false,"matchText":"Synthetic Quill"}"#)
+    #expect(try JSONDecoder().decode(PeopleSettings.self, from: Data("{}".utf8)).repaymentAccountId == nil)
+}
+
 @Test func accountRenameSendsNullToGoBackToTheBankName() throws {
     #expect(try json(PatchAccountBody(name: "Synthetic Card")) == #"{"name":"Synthetic Card"}"#)
     #expect(try json(PatchAccountBody(name: nil)) == #"{"name":null}"#)
