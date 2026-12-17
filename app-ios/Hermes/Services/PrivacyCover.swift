@@ -22,13 +22,14 @@ final class PrivacyCover {
         return scenes.first(where: { [.foregroundActive, .foregroundInactive].contains($0.activationState) }) ?? scenes.first
     }
 
-    func showBanner(until deadline: ContinuousClock.Instant, end: @escaping () -> Void) {
+    func showBanner(until deadline: ContinuousClock.Instant) {
         guard let scene else { return }
         let window = BannerWindow(windowScene: scene)
-        let host = UIHostingController(rootView: TestModeBanner(window: window, deadline: deadline, end: end))
+        let host = UIHostingController(rootView: TestModeBanner(deadline: deadline))
         host.view.backgroundColor = .clear
         window.backgroundColor = .clear
         window.windowLevel = .normal + 1
+        window.isUserInteractionEnabled = false
         window.rootViewController = host
         banner = window
         window.isHidden = isVisible
@@ -104,48 +105,43 @@ final class PrivacyCover {
 }
 
 private final class BannerWindow: UIWindow {
-    var capsule = Path()
     override var canBecomeKey: Bool { false }
-
-    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        // SwiftUI can return the hosting root even for taps on End now.
-        capsule.contains(point) ? super.hitTest(point, with: event) : nil
-    }
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
 }
 
 private struct TestModeBanner: View {
-    weak var window: BannerWindow?
     let deadline: ContinuousClock.Instant
-    let end: () -> Void
     @AppStorage("appearance") private var appearance = Appearance.system
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: Space.m) { controls }
-            VStack(spacing: Space.xs) { controls }.frame(maxWidth: .infinity)
+        GeometryReader { proxy in
+            let top = proxy.safeAreaInsets.top
+            // iOS draws the clock above app windows, so sit below it or to its left on SE.
+            let compact = top <= Space.xl
+            let width = proxy.size.width / (top > 50 ? 3 : 4) - Space.s
+            TestModeCountdown(deadline: deadline) { Text("Test mode · \($0)") }
+                .textStyle(.caption).fontWeight(.semibold).fontWidth(.condensed)
+                .lineLimit(1).minimumScaleFactor(0.2)
+                .frame(width: width, height: min(top, Space.l))
+                .background(Palette.surface, in: .rect(cornerRadius: Space.xs))
+                .padding(.leading, compact ? proxy.size.width / 2 - Space.xxl - width : Space.xs)
+                .frame(height: top, alignment: compact ? .center : .bottom)
+                .offset(y: -top)
         }
-        .multilineTextAlignment(.center)
-        .padding(.horizontal, Space.l)
-        .padding(.vertical, Space.xs)
-        .background(Palette.surface, in: Capsule())
-        .overlay(Capsule().strokeBorder(Palette.separator))
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { window?.capsule = Capsule().path(in: $0) }
-        .padding(.horizontal, Space.s)
-        // Clear the floating tab bar even on phones with no bottom safe-area inset.
-        .padding(.bottom, Space.xxl * 3)
-        .frame(maxHeight: .infinity, alignment: .bottom)
+        .ignoresSafeArea(.keyboard)
         .preferredColorScheme(appearance.colorScheme)
     }
+}
 
-    @ViewBuilder private var controls: some View {
+struct TestModeCountdown: View {
+    let deadline: ContinuousClock.Instant
+    let label: (String) -> Text
+
+    var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { _ in
             let remaining = max(.zero, deadline - ContinuousClock.now)
             let time = remaining.formatted(.time(pattern: .minuteSecond(padMinuteToLength: 2, roundFractionalSeconds: .up)))
-            Text("Test mode · \(time) left").textStyle(.subhead).monospacedDigit()
-        }
-        Button(action: end) {
-            Text("End now").textStyle(.headline, color: Palette.accent)
-                .frame(minHeight: Space.xxl + Space.m).contentShape(.rect)
+            label(time).monospacedDigit()
         }
     }
 }

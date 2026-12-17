@@ -149,7 +149,7 @@ final class AppLock {
         let deadline = ContinuousClock.now + .seconds(15 * 60)
         testToken = token
         testModeUntil = deadline
-        cover.showBanner(until: deadline) { [weak self] in self?.endTestMode() }
+        cover.showBanner(until: deadline)
         testModeTask = Task { [weak self] in
             try? await Task.sleep(until: deadline, clock: .continuous)
             if !Task.isCancelled { self?.endTestMode() }

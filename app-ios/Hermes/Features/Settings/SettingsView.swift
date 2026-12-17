@@ -150,20 +150,26 @@ struct SettingsView: View {
             }
             if AppLock.hasBiometricHardware {
                 Section {
-                    Button("Unlock for 15 minutes") {
-                        guard !startingTestMode else { return }
-                        startingTestMode = true
-                        Task {
-                            defer { startingTestMode = false }
-                            testModeError = nil
-                            switch await lock.startTestMode() {
-                            case .confirmed: break
-                            case .failed(let message): testModeError = message
-                            case .facesChanged: lock.onFacesChanged()
+                    if let deadline = lock.testModeUntil {
+                        Button(action: lock.endTestMode) {
+                            TestModeCountdown(deadline: deadline) { Text("End test mode · \($0) left") }
+                        }
+                    } else {
+                        Button("Unlock for 15 minutes") {
+                            guard !startingTestMode else { return }
+                            startingTestMode = true
+                            Task {
+                                defer { startingTestMode = false }
+                                testModeError = nil
+                                switch await lock.startTestMode() {
+                                case .confirmed: break
+                                case .failed(let message): testModeError = message
+                                case .facesChanged: lock.onFacesChanged()
+                                }
                             }
                         }
+                        .disabled(startingTestMode || !AppLock.canUseFaceID)
                     }
-                    .disabled(startingTestMode || lock.testModeOn || !AppLock.canUseFaceID)
                     InlineError(message: testModeError)
                 } header: {
                     Text("Device test mode")
