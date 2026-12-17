@@ -39,6 +39,9 @@ import Testing
         let rows = list.excludingPendingChecks([row.id])
         #expect(ReconcileMonth.insertIndex(of: row.id, order: order, rows: rows) == position)
     }
+    // every row checked: Undo on the last one goes to the (empty) list's end, never past it
+    let last = try #require(list.transactions.last)
+    #expect(ReconcileMonth.insertIndex(of: last.id, order: order, rows: []) == 0)
     // a refresh after the check dropped the row's position: reload instead of appending at the end
     let first = try #require(list.transactions.first)
     #expect(ReconcileMonth.insertIndex(of: first.id, order: order.filter { $0.key != first.id }, rows: Array(list.transactions.dropFirst())) == nil)
