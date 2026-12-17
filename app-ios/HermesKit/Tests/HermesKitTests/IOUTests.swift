@@ -80,7 +80,7 @@ private func loadResult<T: Sendable>(_ value: T, cached: Bool = false) -> Loaded
     var reopened = RepaymentState()
     reopened.loaded(loadResult(rows, cached: true))
     #expect(reopened.suggestions.isEmpty)
-    #expect(reopened.readError == nil)
+    #expect(reopened.readError != nil)
     reopened.loaded(loadResult(rows))
     #expect(reopened.suggestions.map(\.id) == ["txn-5"])
     #expect(reopened.readError == nil)
@@ -88,7 +88,32 @@ private func loadResult<T: Sendable>(_ value: T, cached: Bool = false) -> Loaded
     #expect(reopened.suggestions.isEmpty)
 }
 
-@Test func cachedIOUReadsClearRefreshErrorsButKeepAnUnconfirmedWrite() {
+@Test func freshPeopleWithCachedSuggestionsWarnsAndHidesStaleRepayments() async throws {
+    let cache = ResponseCache(directory: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
+    defer { cache.clear() }
+    let transport = FakeTransport([
+        .success(HTTPResponse(status: 200, body: try fixture("people-suggestions"))),
+        .success(HTTPResponse(status: 200, body: try fixture("people"))),
+        FakeTransport.json(503, "Service unavailable"),
+        FakeTransport.json(200, #"{"repaymentAccountId":"a1"}"#)
+    ])
+    let reader = Reader(client: APIClient(baseURL: testBase, token: "t", transport: transport), cache: cache)
+    var state = RepaymentState()
+    state.loaded(try await reader.read("/v1/people/suggestions", as: [RepaymentSuggestion].self))
+    #expect(!state.suggestions.isEmpty)
+
+    let people = try await reader.read("/v1/people", as: [Person].self)
+    let suggestions = try await reader.read("/v1/people/suggestions", as: [RepaymentSuggestion].self)
+    let settings = try await reader.read("/v1/people/settings", as: PeopleSettings.self)
+    #expect(!people.fromCache && suggestions.fromCache && !settings.fromCache)
+    state.loaded(suggestions)
+    state.loadedSettings(settings)
+    #expect(state.suggestions.isEmpty)
+    #expect(state.readError == "Couldn't refresh possible repayments.")
+    #expect(state.settingsReadError == nil)
+}
+
+@Test func cachedIOUReadsReportRefreshErrorsAndKeepAnUnconfirmedWrite() {
     var state = RepaymentState()
     let attempt = state.begin("settings", choice: "a1")
     state.failed("settings", choice: "a1", attempt: attempt, error: timeout, message: timeout.message)
@@ -96,8 +121,8 @@ private func loadResult<T: Sendable>(_ value: T, cached: Bool = false) -> Loaded
     state.settingsReadError = "Can't load settings"
     state.loaded(loadResult([], cached: true))
     state.loadedSettings(loadResult(PeopleSettings(repaymentAccountId: "a1"), cached: true))
-    #expect(state.readError == nil)
-    #expect(state.settingsReadError == nil)
+    #expect(state.readError == "Couldn't refresh possible repayments.")
+    #expect(state.settingsReadError == "Couldn't refresh the repayment account.")
     #expect(state.message("settings") != nil)
 }
 
@@ -235,7 +260,7 @@ func cachedSettingsCannotReplaceASuccessfulSave(choice: String) {
     var state = RepaymentState()
     state.loadedSettings(loadResult(original, cached: true))
     #expect(state.settings == original)
-    #expect(state.settingsReadError == nil)
+    #expect(state.settingsReadError != nil)
     _ = state.begin("settings", choice: choice)
     state.confirmedSettings(saved)
     state.finished("settings")
@@ -243,7 +268,7 @@ func cachedSettingsCannotReplaceASuccessfulSave(choice: String) {
     #expect(state.settingsReadError == nil)
     state.loadedSettings(loadResult(original, cached: true))
     #expect(state.settings == saved)
-    #expect(state.settingsReadError == nil)
+    #expect(state.settingsReadError != nil)
     state.loadedSettings(loadResult(original))
     #expect(state.settings == original)
     #expect(state.settingsReadError == nil)

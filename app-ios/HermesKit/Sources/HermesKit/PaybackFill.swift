@@ -77,7 +77,7 @@ public struct RepaymentState: Sendable {
 
     public mutating func loadedSettings(_ result: Loaded<PeopleSettings>) {
         if result.fromCache {
-            settingsReadError = nil
+            settingsReadError = "Couldn't refresh the repayment account."
             if settings == nil { settings = result.value }
             return
         }
@@ -106,12 +106,12 @@ public struct RepaymentState: Sendable {
     }
 
     public mutating func loaded(_ result: Loaded<[RepaymentSuggestion]>) {
-        readError = nil
         // Confirming a cached suggestion can undo a link saved on a previous visit.
         if result.fromCache {
-            suggestions = []
+            readFailed("Couldn't refresh possible repayments.")
             return
         }
+        readError = nil
         suggestions = result.value
         for id in errors.keys where id != "settings" && !suggestions.contains(where: { $0.id == id }) {
             errors[id] = nil
