@@ -47,7 +47,6 @@ public struct RepaymentState: Sendable {
     public var settingsReadError: String?
     private var errors: [String: RequestErrors] = [:]
     private var retries: [String: (choice: String, attempt: WriteGuard)] = [:]
-    private var handled: Set<String> = []
 
     public init() {}
 
@@ -71,10 +70,19 @@ public struct RepaymentState: Sendable {
         errors[row, default: RequestErrors()].read = error
     }
 
-    public mutating func loadedSettings(_ result: Loaded<PeopleSettings>) {
+    public mutating func confirmedSettings(_ value: PeopleSettings) {
+        settings = value
         settingsReadError = nil
-        settings = result.value
-        if !result.fromCache, retries["settings"]?.choice == (result.value.repaymentAccountId ?? "") { finished("settings") }
+    }
+
+    public mutating func loadedSettings(_ result: Loaded<PeopleSettings>) {
+        if result.fromCache {
+            settingsReadError = "Couldn't refresh the repayment account."
+            if settings == nil { settings = result.value }
+            return
+        }
+        confirmedSettings(result.value)
+        if retries["settings"]?.choice == (result.value.repaymentAccountId ?? "") { finished("settings") }
     }
 
     public mutating func finished(_ row: String, needsPicker: Bool = false) {
@@ -82,7 +90,6 @@ public struct RepaymentState: Sendable {
         errors[row] = nil
         retries[row] = nil
         guard row != "settings" else { return }
-        handled.insert(row)
         suggestions.removeAll { $0.id == row }
     }
 
@@ -92,12 +99,12 @@ public struct RepaymentState: Sendable {
     }
 
     public mutating func loaded(_ result: Loaded<[RepaymentSuggestion]>) {
-        readError = nil
+        // Confirming a cached suggestion can undo a link saved on a previous visit.
         if result.fromCache {
-            suggestions = result.value.filter { !handled.contains($0.id) }
+            readFailed("Couldn't refresh possible repayments.")
             return
         }
-        handled.removeAll()
+        readError = nil
         suggestions = result.value
         for id in errors.keys where id != "settings" && !suggestions.contains(where: { $0.id == id }) {
             errors[id] = nil

@@ -137,7 +137,8 @@ struct WhoOwesView: View {
 
     private func setRepaymentAccount(_ id: String?) async {
         await perform(id ?? "", lock: "settings") { client, key in
-            _ = try await client.putPeopleSettings(PeopleSettings(repaymentAccountId: id), idempotencyKey: key)
+            let saved = try await client.putPeopleSettings(PeopleSettings(repaymentAccountId: id), idempotencyKey: key)
+            repayments.confirmedSettings(saved)
             return nil
         }
     }

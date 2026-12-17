@@ -75,6 +75,19 @@ private func loadResult<T: Sendable>(_ value: T, cached: Bool = false) -> Loaded
     #expect(state.suggestions.map(\.id) == ["txn-5"])
 }
 
+@Test func reopeningIOUsHidesCachedSuggestionsUntilAFreshRead() throws {
+    let rows = try decode([RepaymentSuggestion].self, "people-suggestions")
+    var reopened = RepaymentState()
+    reopened.loaded(loadResult(rows, cached: true))
+    #expect(reopened.suggestions.isEmpty)
+    #expect(reopened.readError != nil)
+    reopened.loaded(loadResult(rows))
+    #expect(reopened.suggestions.map(\.id) == ["txn-5"])
+    #expect(reopened.readError == nil)
+    reopened.loaded(loadResult(rows, cached: true))
+    #expect(reopened.suggestions.isEmpty)
+}
+
 private let timeout = ClientError.transport("Offline")
 private let rejection = ClientError.api(status: 400, body: APIErrorBody(code: "INVALID_REQUEST", message: "rejected"))
 
@@ -180,6 +193,27 @@ func repaymentRetryKeyOnlySurvivesConsecutiveAttemptsOnTheSameRow(row: String) {
     state.finished(row)
     #expect(state.message(row) == nil)
     #expect(state.begin(row, choice: "b").key != last.key)
+}
+
+@Test(arguments: ["a2", ""])
+func cachedSettingsCannotReplaceASuccessfulSave(choice: String) {
+    let original = PeopleSettings(repaymentAccountId: "a1")
+    let saved = PeopleSettings(repaymentAccountId: choice.isEmpty ? nil : choice)
+    var state = RepaymentState()
+    state.loadedSettings(loadResult(original, cached: true))
+    #expect(state.settings == original)
+    #expect(state.settingsReadError != nil)
+    _ = state.begin("settings", choice: choice)
+    state.confirmedSettings(saved)
+    state.finished("settings")
+    #expect(state.settings == saved)
+    #expect(state.settingsReadError == nil)
+    state.loadedSettings(loadResult(original, cached: true))
+    #expect(state.settings == saved)
+    #expect(state.settingsReadError != nil)
+    state.loadedSettings(loadResult(original))
+    #expect(state.settings == original)
+    #expect(state.settingsReadError == nil)
 }
 
 @Test(arguments: ["a1", ""])
