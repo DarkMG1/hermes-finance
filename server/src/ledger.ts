@@ -30,16 +30,16 @@ export function lookups(db: Db, rows: TxnRow[], member: ReturnType<typeof member
     splits.get(id)!.push(line);
   }
   // each receipt with the lines its last items save left (null: never saved)
-  const receipts = new Map((db.prepare('SELECT transaction_id AS id, applied_lines AS applied FROM receipts WHERE transaction_id IN (SELECT value FROM json_each(?))')
-    .all(ids) as { id: string; applied: string | null }[]).map((r) => [r.id, r.applied]));
+  const receipts = new Map(db.prepare('SELECT transaction_id, applied_lines FROM receipts WHERE transaction_id IN (SELECT value FROM json_each(?))')
+    .raw().all(ids) as [string, string | null][]);
   const payStubs = new Map((db.prepare('SELECT transaction_id AS tid, stub_id AS id FROM pay_stub_deposits WHERE transaction_id IN (SELECT value FROM json_each(?))')
     .all(ids) as { tid: string; id: string }[]).map(({ tid, id }) => [tid, { id }]));
   // only unsplit person-tagged rows carry iou; one settle per person in the list
   const iou = new Map<string, Transaction['iou']>();
-  for (const pid of new Set(rows.filter((r) => r.person_id && !splits.has(r.id)).map((r) => r.person_id!))) {
+  const tagged = rows.filter((r) => r.person_id && !splits.has(r.id));
+  for (const [pid, entries] of Map.groupBy(tagged, (r) => r.person_id!)) {
     const s = settlePerson(db, pid);
-    for (const r of rows) {
-      if (r.person_id !== pid || splits.has(r.id)) continue;
+    for (const r of entries) {
       const k = entryKey(r.id, null);
       iou.set(r.id, { leftCents: s.items.get(k)?.leftCents ?? null,
         paidBack: (s.paidBack.get(k) ?? []).map((p) => ({ ...p, payee: s.items.get(entryKey(p.transactionId, p.lineId))!.entry.payee })) });
@@ -51,6 +51,7 @@ export function lookups(db: Db, rows: TxnRow[], member: ReturnType<typeof member
 
 export function rowToTransaction(r: TxnRow, { spending, recurring, splits, receipts, iou, payStubs }: ReturnType<typeof lookups>): Transaction {
   const splitLines = splits.get(r.id) ?? [];
+  const applied = receipts.get(r.id);
   const payee = r.payee ?? r.merchant_name ?? r.bank_description;
   return {
     id: r.id, accountId: r.account_id, source: r.source, date: r.date, bankDate: r.bank_date, amountCents: r.amount_cents,
@@ -58,9 +59,9 @@ export function rowToTransaction(r: TxnRow, { spending, recurring, splits, recei
     merchantName: r.merchant_name, pending: r.pending === 1, categoryId: r.category_id, notes: r.notes, personId: r.person_id, paidByPersonId: r.paid_by_person_id, repaymentDismissed: r.repayment_dismissed === 1, splitLines,
     reconciled: r.reconciled_at !== null && r.reconciled_cents === r.amount_cents,
     forgiven: r.forgiven === 1,
-    hasReceipt: receipts.has(r.id),
+    hasReceipt: applied !== undefined,
     // the same lines itemize.ts's currentLines compares: any later change by hand makes it false
-    itemized: (receipts.get(r.id) ?? null) !== null && receipts.get(r.id) === JSON.stringify(r.paid_by_person_id ? [{ personId: null, amountCents: r.amount_cents }]
+    itemized: applied != null && applied === JSON.stringify(r.paid_by_person_id ? [{ personId: null, amountCents: r.amount_cents }]
       : splitLines.length ? splitLines.map((l) => ({ personId: l.personId, amountCents: l.amountCents })) : [{ personId: r.person_id, amountCents: r.amount_cents }]),
     // raw bank text alone (no merchant, no owner payee) is often generic ("POS PURCHASE") and would pool unrelated charges
     // a bill's charge always opens the bill's History
@@ -72,22 +73,16 @@ export function rowToTransaction(r: TxnRow, { spending, recurring, splits, recei
 }
 
 export function listAccounts(db: Db): Account[] {
-  const rows = db.prepare('SELECT * FROM accounts ORDER BY hidden, COALESCE(display_name, name)').all() as {
-    id: string; item_id: string | null; name: string; mask: string | null; type: string; subtype: string | null;
-    balance_current_cents: number | null; balance_available_cents: number | null; balance_at: string | null; hidden: number;
-    display_name: string | null;
-  }[];
-  return rows.map((a) => ({
-    id: a.id, itemId: a.item_id, name: a.display_name ?? a.name, mask: a.mask, type: a.type, subtype: a.subtype,
-    balanceCurrentCents: a.balance_current_cents, balanceAvailableCents: a.balance_available_cents, balanceAt: a.balance_at, hidden: a.hidden === 1,
-  }));
+  const rows = db.prepare(`SELECT id, item_id AS itemId, COALESCE(display_name, name) AS name, mask, type, subtype,
+    balance_current_cents AS balanceCurrentCents, balance_available_cents AS balanceAvailableCents, balance_at AS balanceAt, hidden
+    FROM accounts ORDER BY hidden, name`).all() as (Omit<Account, 'hidden'> & { hidden: number })[];
+  return rows.map((a) => ({ ...a, hidden: a.hidden === 1 }));
 }
 
 export function listCategories(db: Db): Category[] {
-  const rows = db.prepare('SELECT * FROM categories ORDER BY group_name, name').all() as {
-    id: string; name: string; group_name: string; is_income: number; is_transfer: number; hidden: number;
-  }[];
-  return rows.map((c) => ({ id: c.id, name: c.name, groupName: c.group_name, isIncome: c.is_income === 1, isTransfer: c.is_transfer === 1, hidden: c.hidden === 1 }));
+  const rows = db.prepare('SELECT id, name, group_name AS groupName, is_income, is_transfer, hidden FROM categories ORDER BY group_name, name')
+    .all() as { id: string; name: string; groupName: string; is_income: number; is_transfer: number; hidden: number }[];
+  return rows.map(({ is_income, is_transfer, hidden, ...c }) => ({ ...c, isIncome: is_income === 1, isTransfer: is_transfer === 1, hidden: hidden === 1 }));
 }
 
 export function getTransaction(db: Db, id: string, today: string): Transaction | null {
@@ -130,14 +125,13 @@ export function listTransactions(db: Db, q: ListTransactionsQuery, today: string
     args.push(like, like, like, like, like, like);
   }
   if (q.cursor) {
-    const [d, id] = decodeCursor(q.cursor);
-    where.push('(date < ? OR (date = ? AND id < ?))');
-    args.push(d, d, id);
+    where.push('(date, id) < (?, ?)');
+    args.push(...decodeCursor(q.cursor));
   }
   const rows = db.prepare(`SELECT ${TXN_COLS} FROM transactions WHERE ${where.join(' AND ')} ORDER BY date DESC, id DESC LIMIT ?`)
     .all(...args, q.limit + 1) as TxnRow[];
   const page = rows.slice(0, q.limit);
-  const last = page[page.length - 1];
+  const last = page.at(-1);
   const l = lookups(db, page, memberships(db, today));
   return {
     transactions: page.map((r) => rowToTransaction(r, l)),
@@ -154,26 +148,21 @@ export function assertCategoryExists(db: Db, id: string | null | undefined, fiel
 
 export const NEGATIVE_TYPES = new Set(['credit', 'loan']);
 
-/** Categorizing a bank row teaches its Plaid category: later syncs and imports use the mapping, and
- *  uncategorized unsplit bank rows with the same Plaid category take it now. Owner-set categories are never overwritten. */
 export function learnCategory(db: Db, transactionId: string, categoryId: string, nowIso: string): void {
-  const row = db.prepare("SELECT plaid_category FROM transactions WHERE id = ? AND source IN ('plaid', 'applecard')").get(transactionId) as
-    { plaid_category: string | null } | undefined;
-  // Transfers and income never teach (one odd edit must not pull them all into spending); card payments teach only a transfer category.
-  if (!row?.plaid_category || /^(INCOME|TRANSFER_IN|TRANSFER_OUT)/.test(row.plaid_category)) return;
-  // a card payment may teach a transfer category: that keeps every card payment out of spending
-  if (row.plaid_category === 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT'
-    && !db.prepare('SELECT 1 FROM categories WHERE id = ? AND is_transfer = 1').get(categoryId)) return;
-  // a spending bucket never teaches a transfer or income category: one odd edit must not pull every sibling out of Spending
-  if (row.plaid_category !== 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT'
-    && db.prepare('SELECT 1 FROM categories WHERE id = ? AND (is_transfer = 1 OR is_income = 1)').get(categoryId)) return;
-  if (db.prepare('SELECT 1 FROM split_lines WHERE transaction_id = ?').get(transactionId)) return;
+  // An isolated edit must not move every sibling into or out of spending; a card payment teaches only a transfer category,
+  // which keeps every card payment out of spending.
+  const plaid = db.prepare(`SELECT t.plaid_category FROM transactions t JOIN categories c ON c.id = ?
+    WHERE t.id = ? AND t.source IN ('plaid', 'applecard')
+      AND NOT EXISTS (SELECT 1 FROM split_lines WHERE transaction_id = t.id)
+      AND CASE WHEN t.plaid_category = 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT' THEN c.is_transfer = 1
+               ELSE c.is_transfer = 0 AND c.is_income = 0 END`).pluck().get(categoryId, transactionId) as string | null | undefined;
+  if (!plaid || /^(INCOME|TRANSFER_IN|TRANSFER_OUT)/.test(plaid)) return;
   db.prepare('INSERT INTO plaid_category_map (plaid_category, category_id) VALUES (?, ?) ON CONFLICT (plaid_category) DO UPDATE SET category_id = excluded.category_id')
-    .run(row.plaid_category, categoryId);
+    .run(plaid, categoryId);
   db.prepare(`UPDATE transactions SET category_id = ?, updated_at = ?
      WHERE source IN ('plaid', 'applecard') AND plaid_category = ? AND category_id IS NULL AND category_owner_set = 0 AND removed_at IS NULL
        AND NOT EXISTS (SELECT 1 FROM split_lines sl WHERE sl.transaction_id = transactions.id)`)
-    .run(categoryId, nowIso, row.plaid_category);
+    .run(categoryId, nowIso, plaid);
 }
 
 /** Merchant memory: the category of the newest live, unsplit, untagged categorized row by each name. A new bank row with a merchant name looks
@@ -207,12 +196,7 @@ export function fillFromMemory(db: Db, nowIso: string): void {
   }
 }
 
-/**
- * Keeps a split adding up after the bank changes the amount (a pending row posting with a tip, a correction). Every line keeps its
- * share of the new amount, so a tip is split the way the bill was; leftover cents go to the largest remainders, and a line that
- * rounds to zero goes. Fewer than two lines left, or a sign flip, ends the split: the transaction takes the category or person of
- * the largest remaining line.
- */
+// A bank correction keeps each share proportional until fewer than two survive or the sign flips.
 export function fitSplitToAmount(db: Db, transactionId: string, nowIso: string): void {
   const txn = db.prepare('SELECT amount_cents AS a FROM transactions WHERE id = ?').get(transactionId) as { a: number } | undefined;
   const lines = db.prepare('SELECT id, amount_cents AS a, category_id AS c, person_id AS p, payee AS n FROM split_lines WHERE transaction_id = ? ORDER BY id')
@@ -224,22 +208,20 @@ export function fitSplitToAmount(db: Db, transactionId: string, nowIso: string):
   const sameSign = sign !== 0 && lines.every((l) => Math.sign(l.a) === sign);
   if (sameSign) {
     const t = Math.abs(txn.a);
-    const was = Math.abs(total);
-    const shares = lines.map((l) => ({ l, cents: Math.floor((Math.abs(l.a) * t) / was), rem: (Math.abs(l.a) * t) % was }));
-    let left = t - shares.reduce((s, x) => s + x.cents, 0);
+    const was = BigInt(Math.abs(total));
+    const shares = lines.map((l) => {
+      const product = BigInt(Math.abs(l.a)) * BigInt(t);
+      return { l, cents: Number(product / was), rem: Number(product % was) };
+    });
+    const left = t - shares.reduce((s, x) => s + x.cents, 0);
     // sort is stable, so equal remainders get a cent in entry order
-    for (const x of [...shares].sort((a, b) => b.rem - a.rem)) {
-      if (left-- <= 0) break;
-      x.cents += 1;
-    }
-    for (const x of shares) x.l.a = sign * x.cents;
+    shares.sort((a, b) => b.rem - a.rem).forEach(({ l, cents }, i) => { l.a = sign * (cents + (i < left ? 1 : 0)); });
   }
-  const bySize = [...lines].sort((x, y) => Math.abs(y.a) - Math.abs(x.a));
-  const kept = bySize.filter((l) => l.a !== 0);
-  if (!sameSign || kept.length < 2) {
+  if (!sameSign || lines.filter((l) => l.a !== 0).length < 2) {
     const links = captureLinks(db, transactionId);
     db.prepare('DELETE FROM split_lines WHERE transaction_id = ?').run(transactionId);
-    const winner = kept[0] ?? bySize[0]!;
+    // the split ends: the row takes the category and person of the largest remaining line
+    const winner = lines.reduce((best, line) => Math.abs(line.a) > Math.abs(best.a) ? line : best);
     db.prepare('UPDATE transactions SET category_id = ?, person_id = ?, payee = COALESCE(?, payee), updated_at = ? WHERE id = ?')
       .run(winner.c, winner.p, winner.n, nowIso, transactionId);
     restoreLinks(db, transactionId, links);

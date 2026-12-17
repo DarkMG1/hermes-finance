@@ -150,7 +150,7 @@ struct TransactionDetailSheet: View {
                         // amounts typed over an itemized split would no longer match the receipt
                         Text("Split by the receipt's items. Change who had what in Itemize.").textStyle(.caption, color: Palette.secondaryText)
                     } else if canSplit {
-                        Button(current.splitLines.isEmpty ? "Split transaction" : "Edit split") { Task { await split() } }
+                        Button(current.splitLines.isEmpty ? "Split transaction" : "Edit split") { Task { await save(thenSplit: true) } }
                             .disabled(busy || payeeInvalid || deleteWrites.unresolved)
                     }
                 }
@@ -308,7 +308,8 @@ struct TransactionDetailSheet: View {
 
     private var canHavePayer: Bool { current.source == "manual" && current.amountCents < 0 }
 
-    private func save() async {
+    private func save(thenSplit: Bool = false) async {
+        if thenSplit && patch.isEmpty { splitting = current; return }
         guard let client = model.client else { return }
         busy = true
         defer { busy = false }
@@ -317,6 +318,7 @@ struct TransactionDetailSheet: View {
         do {
             let saved = try await client.patchTransaction(id: current.id, body: patch, idempotencyKey: writes.key)
             writes.didSucceed()
+            if thenSplit { savedForSplit = true; splitting = saved; return }
             await onChange()
             guard let target = paidBy.map(paybackTarget) else { return dismiss() }
             do {
@@ -332,23 +334,8 @@ struct TransactionDetailSheet: View {
             }
         } catch {
             writes.didFail(error)
-            self.error = writes.unresolved ? "Couldn't confirm the save. Tap Save to retry." : errorMessage(error)
-        }
-    }
-
-    private func split() async {
-        guard !patch.isEmpty else { splitting = current; return }
-        guard let client = model.client else { return }
-        busy = true
-        defer { busy = false }
-        do {
-            let saved = try await client.patchTransaction(id: current.id, body: patch, idempotencyKey: writes.key)
-            writes.didSucceed()
-            savedForSplit = true
-            splitting = saved
-        } catch {
-            writes.didFail(error)
-            self.error = writes.unresolved ? "Couldn't confirm the save. Try again." : errorMessage(error)
+            let retry = thenSplit ? "Try again." : "Tap Save to retry."
+            self.error = writes.unresolved ? "Couldn't confirm the save. \(retry)" : errorMessage(error)
         }
     }
 

@@ -13,8 +13,8 @@ public extension Array where Element == LedgerTransaction {
         guard let index = firstIndex(where: { $0.id == fresh.id }), let boundary = last else { return }
         if self[index].date == fresh.date { self[index] = fresh; return }
         remove(at: index)
-        guard allLoaded || fresh.date > boundary.date || (fresh.date == boundary.date && fresh.id >= boundary.id) else { return }
-        let position = firstIndex { $0.date < fresh.date || ($0.date == fresh.date && $0.id < fresh.id) } ?? endIndex
-        insert(fresh, at: position)
+        let key = (fresh.date, fresh.id)
+        guard allLoaded || key >= (boundary.date, boundary.id) else { return }
+        insert(fresh, at: firstIndex { ($0.date, $0.id) < key } ?? endIndex)
     }
 }

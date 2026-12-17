@@ -26,25 +26,19 @@ public struct TransactionQuery: Sendable, Hashable {
 
     /// The server caps q at 100 UTF-16 units; cut on a character boundary so an emoji is never split.
     static func capped(_ text: String) -> String {
-        var out = ""
-        for character in text {
-            if out.utf16.count + character.utf16.count > 100 { break }
-            out.append(character)
-        }
-        return out
+        var units = 0
+        return String(text.prefix { character in
+            units += character.utf16.count
+            return units <= 100
+        })
     }
 
     public var items: [URLQueryItem] {
-        var out: [URLQueryItem] = []
-        if let accountId { out.append(URLQueryItem(name: "accountId", value: accountId)) }
-        if let categoryId { out.append(URLQueryItem(name: "categoryId", value: categoryId)) }
-        if let personId { out.append(URLQueryItem(name: "personId", value: personId)) }
-        if let q {
-            let trimmed = q.trimmingCharacters(in: .whitespaces)
-            if !trimmed.isEmpty { out.append(URLQueryItem(name: "q", value: Self.capped(trimmed))) }
-        }
-        if let cursor { out.append(URLQueryItem(name: "cursor", value: cursor)) }
-        out.append(URLQueryItem(name: "limit", value: String(limit)))
-        return out
+        let search = Self.capped(q?.trimmingCharacters(in: .whitespaces) ?? "")
+        let fields: [(String, String?)] = [
+            ("accountId", accountId), ("categoryId", categoryId), ("personId", personId),
+            ("q", search.isEmpty ? nil : search), ("cursor", cursor), ("limit", String(limit)),
+        ]
+        return fields.compactMap { key, value in value.map { URLQueryItem(name: key, value: $0) } }
     }
 }

@@ -83,7 +83,7 @@ struct SplitSheet: View {
             }
             .disabled(writes.unresolved || removeWrites.unresolved)
             Section {
-                Button("Add line") { lines.append(Line(amount: remaining > 0 ? plain(remaining) : "")) }
+                Button("Add line") { lines.append(Line(amount: remaining > 0 ? SplitMath.plain(remaining) : "")) }
                     .disabled(lines.count >= 20 || writes.unresolved || removeWrites.unresolved)
                 InlineError(message: error)
             }
@@ -94,7 +94,7 @@ struct SplitSheet: View {
                         // anchored to the button: on iOS 26 a dialog on the whole sheet pops up near the top
                         .confirmationDialog("Remove the split? The transaction becomes uncategorized.", isPresented: $confirmRemove,
                                             titleVisibility: .visible) {
-                            Button("Remove split", role: .destructive) { Task { await remove() } }
+                            Button("Remove split", role: .destructive) { Task { await write(PutSplitsBody(lines: []), guard: $removeWrites) } }
                         }
                 }
             }
@@ -112,8 +112,6 @@ struct SplitSheet: View {
 
     private var remaining: Int { SplitMath.remaining(total: transaction.amountCents, amounts: amounts) }
 
-    private func plain(_ cents: Int) -> String { SplitMath.plain(cents) }
-
     private var sharedPeople: [String] {
         shareWith.sorted { model.personName($0).localizedCaseInsensitiveCompare(model.personName($1)) == .orderedAscending }
     }
@@ -126,10 +124,9 @@ struct SplitSheet: View {
 
     private func fillShared() {
         guard let shares else { return }
-        let category = lines.first { $0.personId == nil }?.categoryId ?? transaction.categoryId
-        let name = lines.first { $0.personId == nil }?.name ?? ""
-        lines = [Line(amount: plain(shares[0]), categoryId: category, name: name)]
-            + zip(sharedPeople, shares.dropFirst()).map { Line(amount: plain($1), personId: $0) }
+        let mine = lines.first { $0.personId == nil }
+        lines = [Line(amount: SplitMath.plain(shares[0]), categoryId: mine?.categoryId ?? transaction.categoryId, name: mine?.name ?? "")]
+            + zip(sharedPeople, shares.dropFirst()).map { Line(amount: SplitMath.plain($1), personId: $0) }
     }
 
     private func rebalance(edited id: UUID) {
@@ -143,7 +140,7 @@ struct SplitSheet: View {
     private func start() {
         guard lines.isEmpty else { return }
         if transaction.splitLines.isEmpty {
-            lines = [Line(amount: plain(abs(transaction.amountCents)), categoryId: transaction.categoryId, personId: transaction.personId),
+            lines = [Line(amount: SplitMath.plain(abs(transaction.amountCents)), categoryId: transaction.categoryId, personId: transaction.personId),
                      Line()]
             if let sharingWith {
                 shareWith = [sharingWith]
@@ -151,7 +148,7 @@ struct SplitSheet: View {
             }
         } else {
             lines = transaction.splitLines.map {
-                Line(lineId: $0.id, amount: plain(abs($0.amountCents)), categoryId: $0.categoryId, notes: $0.notes ?? "", personId: $0.personId,
+                Line(lineId: $0.id, amount: SplitMath.plain(abs($0.amountCents)), categoryId: $0.categoryId, notes: $0.notes ?? "", personId: $0.personId,
                      name: $0.payee ?? "")
             }
         }
@@ -167,8 +164,6 @@ struct SplitSheet: View {
         })
         await write(body, guard: $writes)
     }
-
-    private func remove() async { await write(PutSplitsBody(lines: []), guard: $removeWrites) }
 
     private func write(_ body: PutSplitsBody, guard writeGuard: Binding<WriteGuard>) async {
         guard let client = model.client else { return }

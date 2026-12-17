@@ -36,5 +36,11 @@ public enum ReconcileMonth {
     /// "2026-10-12" → "2026-10".
     public static func current(today: String) -> String { String(today.prefix(7)) }
 
+    /// Where an undone row goes back among `rows`, by its server position; nil when a refresh after the check erased that position.
+    public static func insertIndex(of id: String, order: [String: Int], rows: [LedgerTransaction]) -> Int? {
+        guard let position = order[id] else { return nil }
+        return rows.firstIndex { (order[$0.id] ?? .max) > position } ?? rows.endIndex
+    }
+
     public static func queryItems(_ month: String) -> [URLQueryItem] { [URLQueryItem(name: "month", value: month)] }
 }

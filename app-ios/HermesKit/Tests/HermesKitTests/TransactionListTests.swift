@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import HermesKit
 
@@ -8,6 +9,18 @@ private func row(_ id: String, _ date: String = "2026-03-10", account: String = 
                       pending: false, categoryId: category, notes: nil, splitLines: lines, personId: person,
                       paidByPersonId: payer, repaymentDismissed: nil, reconciled: nil, hasReceipt: nil,
                       forgiven: nil, hasHistory: nil, recurring: nil, iou: nil, bankDate: nil, payStub: nil)
+}
+
+@Test func olderPageMovesAcrossLeapDayAndKeepsItsPlaceOnRetry() throws {
+    let data = Data(#"""
+    {"transactions":[{"id":"m","accountId":"a1","source":"manual","amountCents":-500,"date":"2024-02-29",
+    "payee":"Synthetic Quill","bankDescription":"SYNTHETIC CARD PAYMENT","pending":false,"splitLines":[]}]}
+    """#.utf8)
+    let page = try JSONDecoder().decode(TransactionPage.self, from: data)
+    var rows = [row("z", "2024-03-01"), row("a", "2024-03-01")] + page.transactions
+    let moved = row("m", "2024-03-01")
+    rows.refreshTransaction(moved, allLoaded: false)
+    #expect(rows.appendingPage(page.transactions) == [row("z", "2024-03-01"), moved, row("a", "2024-03-01")])
 }
 
 @Test func appendedPagesKeepExistingRowsAndDropRepeatedIDs() {

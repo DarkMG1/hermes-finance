@@ -26,10 +26,10 @@ public enum SplitMath {
     }
 
     /// "12.45" for 1245 cents: editable text, no currency symbol or separators.
-    public static func plain(_ cents: Int) -> String { String(format: "%d.%02d", cents / 100, cents % 100) }
+    public static func plain(_ cents: Int) -> String { String(format: "%lld.%02lld", cents / 100, cents % 100) }
 
     /// Ready to save: at least two lines, every line valid, nothing left over.
     public static func isComplete(total: Int, amounts: [String]) -> Bool {
-        amounts.count >= 2 && cents(total: total, amounts: amounts) != nil && remaining(total: total, amounts: amounts) == 0
+        amounts.count >= 2 && cents(total: total, amounts: amounts)?.reduce(0, +) == total
     }
 }

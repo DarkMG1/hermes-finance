@@ -15,10 +15,33 @@ import { getNetWorth, inTransit, localDay } from '../networth.ts';
 import { oldestOpenBefore, reconcileIfMovedIntoClosedMonth } from '../reconcile.ts';
 import { assertCategoryExists, getHome, getTransaction, learnCategory, listAccounts, listCategories, listTransactions, merchantMemory } from '../ledger.ts';
 
-export { writeSplit } from '../splits.ts';
+export { writeSplit };
 
 export function ledgerRoutes(app: FastifyInstance, deps: Deps): void {
   const { db } = deps;
+
+  function transaction(id: string) {
+    const txn = getTransaction(db, id, localDay(deps.now()));
+    if (!txn) throw new ApiError(404, 'NOT_FOUND', 'transaction not found');
+    return txn;
+  }
+
+  function edits(id: string, body: PatchSplitLineBody, personId: string | null) {
+    assertCategoryExists(db, body.categoryId, 'categoryId');
+    assertPersonTaggable(db, body.personId, 'personId', id);
+    const sets: string[] = [];
+    const args: unknown[] = [];
+    const set = (column: string, value: string | number | null) => { sets.push(column + ' = ?'); args.push(value); };
+    // Only assigning a tag clears its counterpart.
+    if (body.categoryId !== undefined || body.personId) set('category_id', body.categoryId ?? null);
+    if (body.personId !== undefined || body.categoryId) {
+      personId = body.personId ?? null;
+      set('person_id', personId);
+    }
+    if (body.payee !== undefined) set('payee', body.payee || null);
+    if (body.notes !== undefined) set('notes', body.notes);
+    return { sets, args, set, personAfter: personId };
+  }
 
   app.get('/v1/accounts', async () => listAccounts(db));
   app.get('/v1/categories', async () => listCategories(db));
@@ -60,29 +83,24 @@ export function ledgerRoutes(app: FastifyInstance, deps: Deps): void {
   });
   app.get('/v1/reimbursements', async () => getReimbursements(db, localDay(deps.now())));
 
-  app.get<{ Params: { id: string } }>('/v1/transactions/:id', async (req) => {
-    const t = getTransaction(db, req.params.id, localDay(deps.now()));
-    if (!t) throw new ApiError(404, 'NOT_FOUND', 'transaction not found');
-    return t;
-  });
+  app.get<{ Params: { id: string } }>('/v1/transactions/:id', async (req) => transaction(req.params.id));
 
   app.patch<{ Params: { id: string } }>('/v1/transactions/:id', async (req, reply) => {
     const body = parseBody(PatchTransactionBody, req.body);
     const r = idempotentWrite(deps, req, () => {
-      const current = getTransaction(db, req.params.id, localDay(deps.now()));
-      if (!current) throw new ApiError(404, 'NOT_FOUND', 'transaction not found');
+      const current = transaction(req.params.id);
       assertOwnerDate(body.date, localDay(deps.now()));
       const date = body.date === null ? current.bankDate : body.date;
       if (date === null) throw new ApiError(409, 'NO_BANK_DATE', 'this transaction has no bank date to go back to', 'date');
-      if (current.forgiven && (body.categoryId !== undefined || body.personId !== undefined || body.paidByPersonId !== undefined)) {
+      const editsTag = body.categoryId !== undefined || body.personId !== undefined;
+      if (current.forgiven && (editsTag || body.paidByPersonId !== undefined)) {
         throw new ApiError(409, 'FORGIVENESS_LOCKED', 'delete the forgiveness to change it');
       }
       // a split transaction's categories and people live on its lines (e.g. a stale client that loaded it before the split)
-      if ((body.categoryId !== undefined || body.personId !== undefined) && current.splitLines.length) {
+      if (editsTag && current.splitLines.length) {
         throw new ApiError(409, 'SPLIT_TRANSACTION', 'tag a split transaction through its lines', body.categoryId !== undefined ? 'categoryId' : 'personId');
       }
-      assertCategoryExists(db, body.categoryId, 'categoryId');
-      assertPersonTaggable(db, body.personId, 'personId', current.id);
+      const { sets, args, set, personAfter } = edits(current.id, body, current.personId);
       if (body.paidByPersonId !== undefined) {
         if (current.source !== 'manual') {
           throw new ApiError(409, 'BANK_TRANSACTION', 'only a manual transaction can be paid by someone else', 'paidByPersonId');
@@ -98,27 +116,13 @@ export function ledgerRoutes(app: FastifyInstance, deps: Deps): void {
         assertPersonTaggable(db, body.paidByPersonId, 'paidByPersonId', current.id, 'payer');
       }
       // a row someone else paid is the owner's own spending, so it never carries a person tag
-      const personAfter = body.personId !== undefined ? body.personId : body.categoryId ? null : current.personId;
       const payerAfter = body.paidByPersonId !== undefined ? body.paidByPersonId : current.paidByPersonId;
       if (personAfter && payerAfter) throw new ApiError(400, 'INVALID_REQUEST', 'personId: a row someone else paid is your own spending', 'personId');
-      const sets: string[] = [];
-      const args: unknown[] = [];
-      // person and category are exclusive: setting one clears the other; either way the owner decided
-      if (body.categoryId !== undefined) {
-        sets.push('category_id = ?', 'category_owner_set = 1');
-        args.push(body.categoryId);
-        if (body.categoryId !== null) sets.push('person_id = NULL');
-      }
-      if (body.personId !== undefined) {
-        sets.push('person_id = ?', 'category_owner_set = 1');
-        args.push(body.personId);
-        if (body.personId !== null) sets.push('category_id = NULL');
-      }
-      if (body.payee !== undefined) { sets.push('payee = ?', 'payee_owner_set = 1'); args.push(body.payee); }
-      if (body.notes !== undefined) { sets.push('notes = ?'); args.push(body.notes); }
-      if (body.paidByPersonId !== undefined) { sets.push('paid_by_person_id = ?'); args.push(body.paidByPersonId); }
-      if (body.repaymentDismissed !== undefined) { sets.push('repayment_dismissed = ?'); args.push(body.repaymentDismissed ? 1 : 0); }
-      if (date !== undefined) { sets.push('date = ?', 'date_owner_set = ?'); args.push(date, date === current.bankDate ? 0 : 1); }
+      if (editsTag) set('category_owner_set', 1);
+      if (body.payee !== undefined) set('payee_owner_set', 1);
+      if (body.paidByPersonId !== undefined) set('paid_by_person_id', body.paidByPersonId);
+      if (body.repaymentDismissed !== undefined) set('repayment_dismissed', Number(body.repaymentDismissed));
+      if (date !== undefined) { set('date', date); set('date_owner_set', Number(date !== current.bankDate)); }
       const now = deps.now().toISOString();
       db.prepare(`UPDATE transactions SET ${sets.join(', ')}, updated_at = ? WHERE id = ?`).run(...args, now, req.params.id);
       if (personAfter !== current.personId) dropLinks(db, current.id, null);
@@ -136,7 +140,7 @@ export function ledgerRoutes(app: FastifyInstance, deps: Deps): void {
       }
       if (body.categoryId) learnCategory(db, req.params.id, body.categoryId, now);
       if (date !== undefined) reconcileIfMovedIntoClosedMonth(db, req.params.id, current.date, date, now);
-      return { status: 200, body: getTransaction(db, req.params.id, localDay(deps.now())) };
+      return { status: 200, body: transaction(current.id) };
     });
     return reply.code(r.status).send(r.body);
   });
@@ -144,8 +148,7 @@ export function ledgerRoutes(app: FastifyInstance, deps: Deps): void {
   app.put<{ Params: { id: string } }>('/v1/transactions/:id/splits', async (req, reply) => {
     const body = parseBody(PutSplitsBody, req.body);
     const r = idempotentWrite(deps, req, () => {
-      const txn = getTransaction(db, req.params.id, localDay(deps.now()));
-      if (!txn) throw new ApiError(404, 'NOT_FOUND', 'transaction not found');
+      const txn = transaction(req.params.id);
       if (txn.forgiven) throw new ApiError(409, 'FORGIVENESS_LOCKED', 'delete the forgiveness to change it');
       if (txn.paidByPersonId) throw new ApiError(409, 'PAID_BY_PERSON', 'a transaction someone else paid cannot be split', 'lines');
       if (txn.splitLines.some((l) => l.personId !== null || l.payee !== null)
@@ -154,7 +157,7 @@ export function ledgerRoutes(app: FastifyInstance, deps: Deps): void {
       }
       if (!body.lines.length && !txn.splitLines.length) return { status: 200, body: txn };
       writeSplit(db, txn.id, txn.amountCents, body.lines, 'lines', deps.now().toISOString());
-      return { status: 200, body: getTransaction(db, txn.id, localDay(deps.now())) };
+      return { status: 200, body: transaction(txn.id) };
     });
     return reply.code(r.status).send(r.body);
   });
@@ -162,32 +165,15 @@ export function ledgerRoutes(app: FastifyInstance, deps: Deps): void {
   app.patch<{ Params: { id: string; lineId: string } }>('/v1/transactions/:id/lines/:lineId', async (req, reply) => {
     const body = parseBody(PatchSplitLineBody, req.body);
     const r = idempotentWrite(deps, req, () => {
-      const txn = getTransaction(db, req.params.id, localDay(deps.now()));
-      if (!txn) throw new ApiError(404, 'NOT_FOUND', 'transaction not found');
+      const txn = transaction(req.params.id);
       if (txn.forgiven) throw new ApiError(409, 'FORGIVENESS_LOCKED', 'delete the forgiveness to change it');
-      if (!txn.splitLines.some((l) => l.id === req.params.lineId)) throw new ApiError(404, 'NOT_FOUND', 'split line not found');
-      assertCategoryExists(db, body.categoryId, 'categoryId');
-      assertPersonTaggable(db, body.personId, 'personId', txn.id);
-      const sets: string[] = [];
-      const args: unknown[] = [];
-      // person and category are exclusive on a line, as on a transaction; a line's category never teaches
-      if (body.categoryId !== undefined) {
-        sets.push('category_id = ?');
-        args.push(body.categoryId);
-        if (body.categoryId !== null) sets.push('person_id = NULL');
-      }
-      if (body.personId !== undefined) {
-        sets.push('person_id = ?');
-        args.push(body.personId);
-        if (body.personId !== null) sets.push('category_id = NULL');
-      }
-      if (body.payee !== undefined) { sets.push('payee = ?'); args.push(body.payee || null); }
-      if (body.notes !== undefined) { sets.push('notes = ?'); args.push(body.notes); }
-      db.prepare(`UPDATE split_lines SET ${sets.join(', ')} WHERE id = ?`).run(...args, req.params.lineId);
-      const was = txn.splitLines.find((l) => l.id === req.params.lineId)!.personId;
-      if ((body.personId !== undefined ? body.personId : body.categoryId ? null : was) !== was) dropLinks(db, txn.id, req.params.lineId);
+      const line = txn.splitLines.find((l) => l.id === req.params.lineId);
+      if (!line) throw new ApiError(404, 'NOT_FOUND', 'split line not found');
+      const { sets, args, personAfter } = edits(txn.id, body, line.personId);
+      db.prepare(`UPDATE split_lines SET ${sets.join(', ')} WHERE id = ?`).run(...args, line.id);
+      if (personAfter !== line.personId) dropLinks(db, txn.id, line.id);
       db.prepare('UPDATE transactions SET updated_at = ? WHERE id = ?').run(deps.now().toISOString(), txn.id);
-      return { status: 200, body: getTransaction(db, txn.id, localDay(deps.now())) };
+      return { status: 200, body: transaction(txn.id) };
     });
     return reply.code(r.status).send(r.body);
   });
@@ -211,7 +197,7 @@ export function ledgerRoutes(app: FastifyInstance, deps: Deps): void {
       // one transaction with the row: a bad line rolls the row back too
       if (body.splitLines?.length) writeSplit(db, id, body.amountCents, body.splitLines, 'splitLines', now);
       if (body.inboxReceiptId) linkInbox(deps, body.inboxReceiptId, id);
-      return { status: 201, body: getTransaction(db, id, localDay(deps.now())) };
+      return { status: 201, body: transaction(id) };
     });
     return reply.code(r.status).send(r.body);
   });
