@@ -105,6 +105,18 @@ test('a printed period says the schedule only when it is plain', () => {
   assert.deepEqual([f('2028-02-16', '2028-02-29'), f('2026-03-02', '2026-03-15'), f('2026-03-01', '2026-03-14')], ['semimonthly', 'biweekly', 'biweekly']);
 });
 
+test('reversed pay days preserve printed halves across leap day', () => {
+  const printed = [S('2028-01-14', '2027-12-31'), S('2028-01-31', '2028-01-15')];
+  assert.deepEqual(take(3, 'semimonthly', [31, 15], printed, '2027-12-01'), [
+    P('2028-02-15', '2028-01-16', '2028-01-31'), P('2028-02-29', '2028-02-01', '2028-02-15'), P('2028-03-15', '2028-02-16', '2028-02-29'),
+  ]);
+});
+
+test('a period spanning months is not a calendar half', () => {
+  assert.equal(scheduleFromPeriod('2026-01-16', '2026-02-28'), null);
+  assert.equal(scheduleFromPeriod('2026-01-01', '2026-02-15'), null);
+});
+
 test('the proposal: days of the month are a circle, so a 1st paid early on the last days of the month before is still the 1st', () => {
   // 08-01 is a Saturday (paid 07-31), 08-16 a Sunday (paid 08-14)
   assert.deepEqual(both(['2026-07-16', '2026-07-31', '2026-08-14', '2026-09-01']), ['semimonthly', [1, 16]]);

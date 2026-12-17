@@ -17,6 +17,7 @@ import Testing
     let lots = try decode(TaxLots.self, "tax-lots")
     #expect(lots.lots.first?.status == "known" && lots.methods["acct-tax-brokerage"] == "fifo" && lots.inferred["acct-tax-brokerage"] == true)
     #expect(lots.basisMatched["acct-tax-brokerage"] == true && lots.unresolved.first?.ticker == "SYNO" && lots.unresolved.first?.quantity == 4)
+    #expect(lots.basisUnavailable["acct-tax-brokerage"] == false)
     #expect(lots.lots.map(\.entryId) == [nil, "entry-1"])
     #expect(projection.complete && projection.incompleteReason == nil && projection.meetsSafeHarbor == true)
     #expect(whatIf.after.complete && whatIf.sales.last?.longTermOn == "2026-10-02")
@@ -108,6 +109,23 @@ private func json(_ data: Data?) throws -> [String: JSONValue] { try JSONDecoder
     #expect(r.map { $0.headers["Idempotency-Key"] } == [nil, "k8", "k9", "k1", "k2", "k3", "k4", "k5", "k6", "k7", nil])
 }
 
+@Test func sparseTaxYearsKeepZeroSeparateFromMissing() throws {
+    let data = Data(#"{"year":2026,"k401Cents":0}"#.utf8)
+    let inputs = try JSONDecoder().decode(TaxInputs.self, from: data)
+    let scenario = try JSONDecoder().decode(TaxScenario.self, from: data)
+    #expect(inputs.updatedAt == nil && inputs.fields.k401Cents == 0 && inputs.fields.tuitionCents == nil)
+    #expect(scenario.updatedAt == nil && scenario.fields.k401Cents == 0 && scenario.fields.rothCents == nil)
+}
+
+@Test func taxLotRetriesUseStableKeys() async throws {
+    let transport = FakeTransport(Array(repeating: .success(HTTPResponse(status: 201, body: Data(#"{"id":"l1"}"#.utf8))), count: 2))
+    let c = client(transport)
+    let lot = TaxLotBody(accountId: "a", securityId: "s", acquiredOn: "2024-02-29", quantity: 0.125, costCents: 0, receivedId: "r")
+    for _ in 0..<2 { try await c.addTaxLot(lot, idempotencyKey: "retry") }
+    let body = Data(#"{"accountId":"a","acquiredOn":"2024-02-29","costCents":0,"quantity":0.125,"receivedId":"r","securityId":"s"}"#.utf8)
+    #expect(transport.requests.map(\.body) == [body, body])
+}
+
 @Test func olderServerReturnWithoutSafeHarborOrCarryoverDecodes() throws {
     var json = try #require(JSONSerialization.jsonObject(with: fixture("tax-projection")) as? [String: Any])
     var returns = try #require(json["returns"] as? [[String: Any]])
@@ -126,6 +144,13 @@ private func json(_ data: Data?) throws -> [String: JSONValue] { try JSONDecoder
     json.removeValue(forKey: "notes")
     let old = try JSONDecoder().decode(TaxProjection.self, from: JSONSerialization.data(withJSONObject: json))
     #expect(old.notes.map(\.text) == projection.assumptions && old.notes.allSatisfy { !$0.needsInput })
+}
+
+@Test func taxLotsWithoutBasisUnavailableDecode() throws {
+    var lots = try #require(JSONSerialization.jsonObject(with: fixture("tax-lots")) as? [String: Any])
+    lots.removeValue(forKey: "basisUnavailable")
+    let old = try JSONDecoder().decode(TaxLots.self, from: JSONSerialization.data(withJSONObject: lots))
+    #expect(old.basisUnavailable.isEmpty && old.basisMatched["acct-tax-brokerage"] == true)
 }
 
 @Test func olderServerTaxV23FieldsDecode() throws {

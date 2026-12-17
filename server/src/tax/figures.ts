@@ -17,6 +17,11 @@ export const dueDay = (d: string): string => {
 /** The day a tax year's return, and its IRA contributions, are due. */
 export const filingDeadline = (taxYear: number) => dueDay(`${taxYear + 1}-04-15`);
 
+export function openYears(today: string): number[] {
+  const y = Number(today.slice(0, 4));
+  return today <= filingDeadline(y - 1) ? [y - 1, y, y + 1] : [y, y + 1];
+}
+
 export type FederalFigures = {
   standardDeduction: { single: number; marriedJoint: number; headOfHousehold: number };
   dependentStandardDeduction: { min: number; addOn: number };

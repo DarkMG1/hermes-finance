@@ -114,6 +114,14 @@ test('short and long losses net against gains; $3,000 limit; carryover split pre
   assert.deepEqual(u.unusedCarryover, { shortCents: 0, longCents: 0 });
 });
 
+test('one cent beyond the loss limit carries forward with the original sources', () => {
+  const r = computeFederal(input({ wagesCents: 4321000, carryover: { shortCents: 100001, longCents: 200000 },
+    sources: { sales: 'Synthetic Quill', carryover: 'Synthetic Wren' } }), F);
+  assert.equal(cents(r, 'capitalGain'), -300000);
+  assert.equal(line(r, 'capitalGain')?.source, 'Synthetic Quill; Synthetic Wren');
+  assert.deepEqual(r.unusedCarryover, { shortCents: 0, longCents: 1 });
+});
+
 test('long-term gains and qualified dividends use the 0/15/20 thresholds', () => {
   // wages 40,000 + ordinary divs 3,000 (2,000 qualified) + long 20,000 = AGI 63,000; TI 46,900; preferential 22,000, ordinary 24,900
   // all preferential below 49,450 → 0%; tax = 1,240 + 12,500 × 12% = 2,740
@@ -169,6 +177,12 @@ test('student loan interest up to $2,500, phased out', () => {
   assert.equal(cents(b, 'studentLoanInterest'), -133_333);
   assert.equal(cents(computeFederal(input({ wagesCents: $(100_000), studentLoanInterestCents: $(2_000) }), F), 'studentLoanInterest') ?? 0, 0);
   assert.equal(cents(computeFederal(input({ claimable: true, wagesCents: $(30_000), studentLoanInterestCents: $(2_000) }), F), 'studentLoanInterest') ?? 0, 0);
+});
+
+test('a half-cent loan deduction agrees with AGI', () => {
+  const r = computeFederal(input({ wagesCents: 9250000, studentLoanInterestCents: 12345 }), F);
+  assert.equal(cents(r, 'studentLoanInterest'), -6173);
+  assert.equal(cents(r, 'agi'), 9243827);
 });
 
 test('safe harbor is 100% of prior tax (110% above $150k AGI) or 90% of this year', () => {

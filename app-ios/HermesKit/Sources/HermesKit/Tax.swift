@@ -1,6 +1,6 @@
 import Foundation
 
-// Tax projection (v2.3). Every field a newer server added is optional so an older server's payload still decodes.
+private enum TaxYearKeys: String, CodingKey { case year, updatedAt }
 
 public struct TaxInputsBody: Codable, Sendable, Equatable {
     public var tuitionCents: Int?
@@ -16,9 +16,8 @@ public struct TaxInputs: Decodable, Sendable, Equatable {
     public let updatedAt: String?
     public let fields: TaxInputsBody
 
-    private enum Keys: String, CodingKey { case year, updatedAt }
     public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: Keys.self)
+        let c = try decoder.container(keyedBy: TaxYearKeys.self)
         year = try c.decode(Int.self, forKey: .year)
         updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt)
         fields = try TaxInputsBody(from: decoder)
@@ -41,9 +40,8 @@ public struct TaxScenario: Decodable, Sendable, Equatable {
     public let updatedAt: String?
     public let fields: TaxScenarioBody
 
-    private enum Keys: String, CodingKey { case year, updatedAt }
     public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: Keys.self)
+        let c = try decoder.container(keyedBy: TaxYearKeys.self)
         year = try c.decode(Int.self, forKey: .year)
         updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt)
         fields = try TaxScenarioBody(from: decoder)
@@ -112,13 +110,12 @@ public struct TaxLots: Decodable, Sendable, Equatable {
     public let sales: [TaxSale]
     /// per account: fifo, hifo or specific
     public let methods: [String: String]
-    /// per account: true when the method is inferred from the holding's cost basis
     public let inferred: [String: Bool]
-    /// per account: false when no method matched the cost basis and FIFO is the default
     public let basisMatched: [String: Bool]
+    public let basisUnavailable: [String: Bool]
     public let unresolved: [TaxUnresolvedShares]
 
-    private enum Keys: String, CodingKey { case lots, sales, methods, inferred, basisMatched, unresolved }
+    private enum Keys: String, CodingKey { case lots, sales, methods, inferred, basisMatched, basisUnavailable, unresolved }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -127,6 +124,7 @@ public struct TaxLots: Decodable, Sendable, Equatable {
         methods = try c.decode([String: String].self, forKey: .methods)
         inferred = try c.decode([String: Bool].self, forKey: .inferred)
         basisMatched = try c.decodeIfPresent([String: Bool].self, forKey: .basisMatched) ?? [:]
+        basisUnavailable = try c.decodeIfPresent([String: Bool].self, forKey: .basisUnavailable) ?? [:]
         unresolved = try c.decodeIfPresent([TaxUnresolvedShares].self, forKey: .unresolved) ?? []
     }
 }
@@ -205,8 +203,9 @@ public struct TaxProjection: Decodable, Sendable, Equatable {
     public let waysToSave: [TaxAdvice]
     public let headsUp: [TaxAdvice]
 
-    private enum Keys: String, CodingKey { case year, openYears, asOf, complete, combinedBalanceCents, returns, assumptions, notes, figures, waysToSave,
-        headsUp }
+    private enum Keys: String, CodingKey {
+        case year, openYears, asOf, complete, combinedBalanceCents, returns, assumptions, notes, figures, waysToSave, headsUp
+    }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -319,7 +318,9 @@ extension APIClient {
     public func taxLots() async throws -> TaxLots { try decode(try await getData("/v1/tax/lots")) }
 
     public func addTaxLot(_ body: TaxLotBody, idempotencyKey: String) async throws {
-        try await send("POST", "/v1/tax/lots", body: JSONEncoder().encode(body), idempotencyKey: idempotencyKey, timeout: 30)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        try await send("POST", "/v1/tax/lots", body: encoder.encode(body), idempotencyKey: idempotencyKey, timeout: 30)
     }
 
     public func deleteTaxLot(id: String, idempotencyKey: String) async throws {

@@ -25,6 +25,15 @@ function input(over: Partial<StateInput>): StateInput {
 }
 const line = (r: { lines: Line[] }, key: string) => r.lines.find((l) => l.key === key);
 
+test('a second state line counts as source pay away and only for credit at home', () => {
+  const income = [inc(22000, '2026-01-02', 'XA'), { ...inc(13000, '2026-01-02', 'XB'), extra: true as const }];
+  const r = (code: string) => computeState(input({ code, residency: [{ code: 'XA', ...YEAR[0]! }], incomeByPeriod: income,
+    totalIncomeCents: 2200000, otherStateTaxCents: 70000 }), XA);
+  assert.equal(line(r('XA'), 'stateIncome')?.cents, 2200000);
+  assert.equal(line(r('XA'), 'otherStateCredit')?.cents, 40182);
+  assert.equal(line(r('XB'), 'stateIncome')?.cents, 1300000);
+});
+
 test('flat full-year resident', () => {
   // 60,000 − 5,000 = 55,000 × 4% = 2,200; withheld 2,500 → refund 300
   const r = computeState(input({ incomeByPeriod: [inc(60_000, '2026-06-15')], withheldCents: $(2_500) }), XA);
