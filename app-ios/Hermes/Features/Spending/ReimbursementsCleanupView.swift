@@ -11,11 +11,13 @@ struct ReimbursementsCleanupView: View {
     @State private var writes: [String: WriteGuard] = [:]
     @State private var busyIds: Set<String> = []
     @State private var paying: PaybackTarget?
-    @State private var errors = RequestErrors()
+    @State private var readError: String?
+    /// Per row, so another row's success or a reload never erases it; dropped when a reload no longer lists the row.
+    @State private var writeErrors: [String: String] = [:]
 
     var body: some View {
         List {
-            InlineError(message: errors.message)
+            InlineError(message: readError)
             if let entries {
                 let shown = entries.filter { !hidden.contains($0.id) }
                 if shown.isEmpty { Text("Nothing left to move").textStyle(.subhead, color: Palette.secondaryText) }
@@ -25,14 +27,17 @@ struct ReimbursementsCleanupView: View {
                             if let id { Task { await move(entry, to: id) } }
                         }), noneTitle: "Leave it", title: entry.amountCents < 0 ? "For" : "Repaid by")
                     } label: {
-                        ListRow(title: entry.transaction.payee, subtitle: DayText.display(entry.transaction.date)) {
-                            MoneyText(cents: entry.amountCents)
+                        VStack(alignment: .leading, spacing: Space.xs) {
+                            ListRow(title: entry.transaction.payee, subtitle: DayText.display(entry.transaction.date)) {
+                                MoneyText(cents: entry.amountCents)
+                            }
+                            InlineError(message: writeErrors[entry.id])
                         }
                     }
                     .disabled(busyIds.contains(entry.id))
                     .swipeActions { Button("Skip") { hidden.insert(entry.id) } }
                 }
-            } else if errors.message == nil {
+            } else if readError == nil {
                 ProgressView().frame(maxWidth: .infinity)
             }
         }
@@ -69,15 +74,16 @@ struct ReimbursementsCleanupView: View {
                 hidden.insert(entry.id)
             }
             writeGuard.didSucceed()
-            errors.write = nil
-            errors.read = nil
+            writeErrors[entry.id] = nil
         } catch let error as PaybackChoicesUnavailable {
-            errors.read = error.localizedDescription
+            readError = error.localizedDescription
+            return
         } catch {
             writeGuard.didFail(error)
-            errors.write = writeGuard.unresolved ? "Couldn't confirm. Try again." : errorMessage(error)
+            writeErrors[entry.id] = writeGuard.unresolved ? "Couldn't confirm. Try again." : errorMessage(error)
         }
         writes[slot] = writeGuard
+        if entry.amountCents > 0 { readError = nil } // its payback choices read succeeded
     }
 
     private func load() async {
@@ -88,9 +94,10 @@ struct ReimbursementsCleanupView: View {
             let rows = try await reader.read("/v1/people/reimbursements-cleanup", as: ReimbursementsCleanup.self).value.rows
             guard current else { return }
             entries = rows
-            errors.read = nil
+            writeErrors = writeErrors.filter { id, _ in rows.contains { $0.id == id } }
+            readError = nil
         } catch {
-            if current { errors.read = errorMessage(error) }
+            if current { readError = errorMessage(error) }
         }
     }
 }
