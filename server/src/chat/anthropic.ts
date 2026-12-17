@@ -63,6 +63,7 @@ function parseEvent(block: string): Event | null {
   if (!data) return null;
   let event: Event;
   try { event = JSON.parse(data) as Event; } catch { throw new ClaudeError('INVALID_OUTPUT'); }
+  if (typeof event?.type !== 'string') throw new ClaudeError('INVALID_OUTPUT');
   if (event.type === 'error') throw new ClaudeError(`STREAM_${(event.error as { type?: string } | undefined)?.type ?? 'unknown'}`);
   return event;
 }
@@ -107,12 +108,11 @@ export function createClaude(deps: { db: Db; config: Config; now: () => Date }, 
   const { db, config } = deps;
   const mainKey = config.anthropicApiKey;
   if (!mainKey) return null;
-  const month = () => localDay(deps.now()).slice(0, 7);
   let captureFailed = false;
 
   // Falls back to the backup key only on the initial HTTP status, before any of the reply is used. body.betas goes in the anthropic-beta header.
   async function post(feature: Feature, { betas, ...body }: Record<string, unknown>, signal?: AbortSignal): Promise<{ res: Response; key: Key; timer: Timer }> {
-    const m = month();
+    const m = localDay(deps.now()).slice(0, 7);
     if (spentMicros(db, m) >= config.aiMonthlyCapUsd * 1_000_000) throw new ClaudeError('AI_BUDGET_REACHED');
     let key: Key = backupActive(db, m) && config.anthropicBackupKey ? 'backup' : 'main';
     const json = JSON.stringify(body);
@@ -174,10 +174,11 @@ export function createClaude(deps: { db: Db; config: Config; now: () => Date }, 
       return { events: sse(res.body, timer, signal), key };
     },
     record(feature, model, key, u) {
+      const now = deps.now();
       const micros = costMicros(model, u);
       const n = [u.input_tokens ?? 0, u.output_tokens ?? 0, u.cache_read_input_tokens ?? 0, u.cache_creation_input_tokens ?? 0];
       db.prepare(`INSERT INTO ai_usage (at, month, key, feature, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_microdollars)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(deps.now().toISOString(), month(), key, feature, model, ...n, micros);
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(now.toISOString(), localDay(now).slice(0, 7), key, feature, model, ...n, micros);
       console.log(`[hermes] claude feature=${feature} model=${model} key=${key} in=${n[0]} out=${n[1]} cache=${n[2]}/${n[3]} micros=${micros}`);
       return micros;
     },

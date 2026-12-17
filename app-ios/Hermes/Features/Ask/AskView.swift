@@ -93,8 +93,11 @@ struct AskView: View {
 
     private func load() async {
         guard let client = model.client else { return }
+        let unlocked = profileUnlocked.wrappedValue
         do {
-            chats = try await client.chats(profileUnlocked: profileUnlocked.wrappedValue).chats
+            let list = try await client.chats(profileUnlocked: unlocked)
+            guard unlocked == profileUnlocked.wrappedValue else { return }
+            chats = list.chats
             error = nil
             outdated = false
         } catch ClientError.api(404, _) {
@@ -107,7 +110,7 @@ struct AskView: View {
 
     private func rename(_ chat: ChatSummary) async {
         do {
-            try await model.client?.renameChat(id: chat.id, title: String(newTitle.trimmingCharacters(in: .whitespaces).prefix(60)))
+            try await model.client?.renameChat(id: chat.id, title: newTitle)
             await load()
         } catch {
             self.error = errorMessage(error)

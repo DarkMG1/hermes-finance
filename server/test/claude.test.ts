@@ -64,6 +64,15 @@ test('next month starts on main', async () => {
   assert.deepEqual(s.usage(), { month: '2026-04', costCents: 1, backupActive: false });
 });
 
+test('usage month and timestamp use the same instant at local midnight', () => {
+  const { deps, claude } = setup([]);
+  const before = new Date(2028, 1, 29, 23, 59, 59, 999);
+  let tick = before.getTime();
+  deps.now = () => new Date(tick++);
+  claude.record('chat', BODY.model, 'main', { output_tokens: 500 });
+  assert.deepEqual(deps.db.prepare('SELECT at, month FROM ai_usage').raw().get(), [before.toISOString(), '2028-02']);
+});
+
 test('the monthly cap refuses every feature once this month reaches it, before any request; a new month starts over', async () => {
   const s = setup([OK, OK]);
   s.deps.config.aiMonthlyCapUsd = 1;
@@ -222,6 +231,18 @@ const types = async (events: AsyncIterable<{ type: string }>) => { const got = [
 test('stream(): CRLF line endings, split between chunks, and a last event without the blank line still parse', async () => {
   const s = setup([streamOf(['event: message_start\r\ndata: {"type":"message_start"}\r', '\n\r\ndata: {"type":"ping"}\r\n\r\n', 'data: {"type":"message_stop"}\n'])]);
   assert.deepEqual(await types((await s.claude.stream('chat', BODY)).events), ['message_start', 'ping', 'message_stop']);
+});
+
+test('stream decodes split UTF-8 and rejects non-events as invalid output', async () => {
+  const bytes = enc('data: {"type":"ping","text":"💵"}\n\n');
+  const s = setup([() => new Response(new ReadableStream({
+    start(c) { for (const byte of bytes) c.enqueue(Uint8Array.of(byte)); c.close(); },
+  })), streamOf(['data: null\n\n']), streamOf(['data: []\n\n'])]);
+  const { events } = await s.claude.stream('chat', BODY);
+  const got = [];
+  for await (const event of events) got.push(event);
+  assert.deepEqual(got, [{ type: 'ping', text: '💵' }]);
+  for (let i = 0; i < 2; i++) assert.equal(await code(types((await s.claude.stream('chat', BODY)).events)), 'INVALID_OUTPUT');
 });
 
 // the scripted body emits one event after each delay, then closes; an abort errors it like a real fetch body

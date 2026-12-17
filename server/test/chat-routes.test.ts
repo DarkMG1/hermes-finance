@@ -104,6 +104,17 @@ test('same clientId after done replays without calling Claude', async () => {
   assert.equal(getChat(s.db, id)!.messages.length, 2);
 });
 
+test('retrying an earlier answer after a later failure preserves both pairs and all tool inputs', async () => {
+  const s = setup([toolRound(), answerRound('Synthetic Quill'), []]);
+  const id = await s.create();
+  const first = events((await s.send(id, 'a')).payload);
+  await s.send(id, 'b', 'Synthetic Wren');
+  const before = getChat(s.db, id);
+  assert.deepEqual(events((await s.send(id, 'a')).payload), [first[0], first[1], { ...first[2], costCents: 0 }]);
+  assert.deepEqual(getChat(s.db, id), before);
+  assert.equal(s.fake.requests.length, 3);
+});
+
 test('same clientId after failed reruns', async () => {
   const s = setup([[], answerRound('Fine.')]);
   s.fake.fail = { round: 0, code: 'HTTP_500' };
@@ -112,6 +123,38 @@ test('same clientId after failed reruns', async () => {
   assert.equal(getChat(s.db, id)!.messages[1]!.status, 'failed');
   assert.deepEqual(events((await s.send(id, 'a')).payload).map((e) => e.type), ['text', 'done']);
   assert.deepEqual(getChat(s.db, id)!.messages.map((m) => [m.role, m.status]), [['user', 'done'], ['assistant', 'done']]);
+});
+
+test('replacing a failed first question keeps an owner rename, even during the failed stream', async () => {
+  const s = setup([[start()], answerRound('Synthetic Moss')]);
+  const id = await s.create();
+  let release!: () => void;
+  s.fake.hold = { event: 0, until: new Promise<void>((r) => { release = r; }) };
+  const first = s.send(id, 'a', 'Synthetic Quill');
+  await until(() => s.fake.requests.length === 1);
+  const title = 'Synthetic Wren';
+  const renamed = await s.app.inject({ method: 'PATCH', url: `/v1/chats/${id}`, headers: AUTH, payload: { title } });
+  release();
+  assert.equal(renamed.statusCode, 204);
+  assert.deepEqual(events((await first).payload), [{ type: 'error', code: 'INCOMPLETE' }]);
+  await s.send(id, 'b', 'Synthetic Fern');
+  assert.equal(getChat(s.db, id)!.title, title);
+  assert.equal(s.fake.messageRequests.length, 0);
+});
+
+test('registering routes twice on the same database leaves a live answer streaming and busy', async () => {
+  const s = setup([answerRound('Synthetic Wren')]);
+  const id = await s.create();
+  let release!: () => void;
+  s.fake.hold = { event: 0, until: new Promise<void>((r) => { release = r; }) };
+  const first = s.send(id, 'a');
+  await until(() => s.fake.requests.length === 1);
+  const other = buildApp(s.deps);
+  const busy = await other.inject({ method: 'DELETE', url: `/v1/chats/${id}`, headers: AUTH });
+  const status = getChat(s.db, id)!.messages[1]!.status;
+  release();
+  await first;
+  assert.deepEqual([busy.statusCode, status], [409, 'streaming']);
 });
 
 test('a failed answer dropped by a later send: resending its clientId asks again as a new question', async () => {

@@ -19,6 +19,34 @@ import Testing
     #expect(events == [.tool(name: "spending", label: "Spending", input: ["n": .number(2), "d": .string("x")]), .error(code: "AI_FAILED")])
 }
 
+@Test func oldStreamDefaultsAndUnicodeSurviveEveryScalarBoundary() {
+    let raw = "event: tool\r\ndata: {\"name\":\"jobs\"}\r\n\r\nevent: text\ndata: {\"text\":\"💵\"}\n\nevent: done\ndata: {\"messageId\":\"a\"}\n\n"
+    var parser = SSEParser()
+    let events = raw.unicodeScalars.flatMap { parser.feed(String($0)) }
+    #expect(events == [.tool(name: "jobs", label: "jobs", input: [:]), .text("💵"), .done(messageId: "a", status: "done")])
+}
+
+@Test func stoppedAndCompletedQuestionsSurviveTheNextSend() {
+    var t = streaming()
+    t.apply(.text("Synthetic Quill"))
+    t.stop()
+    t.apply(.error(code: "INTERRUPTED"))
+    t.send(text: "Synthetic Wren", clientId: "u2", now: "n")
+    t.apply(.done(messageId: "a2", status: "done"))
+    t.send(text: "Synthetic Fern", clientId: "u3", now: "n")
+    #expect(t.messages.map(\.status) == ["done", "stopped", "done", "done", "done", "streaming"])
+}
+
+@Test func retryReplacesOnlyTheFailedPair() {
+    var t = streaming()
+    t.apply(.done(messageId: "a1", status: "done"))
+    t.send(text: "Synthetic Quill", clientId: "u2", now: "n")
+    t.fail(code: "NETWORK")
+    t.send(text: "Synthetic Quill", clientId: "u2", now: "n")
+    #expect(t.messages.map(\.id) == ["u1", "a1", "u2", "u2-answer"])
+    #expect(t.isStreaming)
+}
+
 private func streaming() -> ChatThread {
     var t = ChatThread(ChatDetail(id: "c", title: "t", messages: []))
     t.send(text: "Q", clientId: "u1", now: "2026-03-15T12:00:00.000Z")
@@ -152,6 +180,15 @@ private let points: JSONValue = .array([.object(["label": .string("2026-09"), "v
                                      .object(["label": .string("2026-10"), "value": .number(1)])])])?.dates == nil)
 }
 
+@Test func chartDatesKeepLeapDaysAndRejectRolledDates() throws {
+    for label in ["2028-02-29", "2026-02-29", "2026-04-31", "2026-01-00"] {
+        let values: JSONValue = .array([.object(["label": .string(label), "value": .number(-1_000_000_000)]),
+                                        .object(["label": .string("2028-03"), "value": .number(0)])])
+        let c = try #require(chart(["kind": .string("line"), "title": .string("XA"), "unit": .string("usd_cents"), "points": values]))
+        #expect((c.dates != nil) == (label == "2028-02-29"), "\(label)")
+    }
+}
+
 @Test func dataLineStripsExactlyOneLeadingSpace() {
     #expect(SSEParser.dataValue("data:  x") == " x" && SSEParser.dataValue("data: x") == "x" && SSEParser.dataValue("data:x") == "x")
 }
@@ -185,6 +222,14 @@ private let points: JSONValue = .array([.object(["label": .string("2026-09"), "v
     let rename = try #require(transport.requests.first)
     #expect(rename.method == "PATCH" && rename.url.path() == "/v1/chats/c2" && rename.headers["Idempotency-Key"] == nil)
     #expect(rename.body.flatMap { String(data: $0, encoding: .utf8) } == #"{"title":"Taxes 2026"}"#)
+}
+
+@Test func renameFitsServerUTF16LimitWithoutSplittingCharacters() async throws {
+    let transport = FakeTransport([.success(HTTPResponse(status: 204, body: Data()))])
+    let title = "X" + String(repeating: "💵", count: 30)
+    try await APIClient(baseURL: testBase, token: "t", transport: transport).renameChat(id: "c", title: title)
+    let body = try #require(transport.requests.first?.body)
+    #expect(try JSONDecoder().decode([String: String].self, from: body)["title"] == String(title.dropLast()))
 }
 
 @Test func streamRequestCarriesTokenAndAcceptsEventStream() async throws {
@@ -241,6 +286,38 @@ private let points: JSONValue = .array([.object(["label": .string("2026-09"), "v
     // a spaced star isn't an opener, and a finished line never waits
     #expect(TypingPace.next(text: "5 * 3 = 15 and more", shown: 0, elapsed: 1, ended: false) == 15)
     #expect(TypingPace.next(text: "a *b\nnext line", shown: 0, elapsed: 1, ended: false) == 10)
+}
+
+@Test func typingKeepsClosedSpansWholeWhileFlushingOrOnEarlierLines() {
+    for span in ["**Synthetic Quill**", "*Synthetic Wren*", "`Synthetic Moss`"] {
+        for (suffix, ended) in [(" next ", true), ("\nnext ", false)] {
+            let next = TypingPace.next(text: span + suffix, shown: 0, elapsed: 0.01, ended: ended)
+            #expect(next == span.count, "\(span) ended=\(ended)")
+        }
+    }
+}
+
+@Test func typingNeverSplitsASpanAtTheStreamBoundary() {
+    for span in ["**Synthetic Quill**", "*Synthetic Wren*", "`Synthetic Moss`"] {
+        let text = "XA " + span
+        for target in 3...text.count {
+            let n = TypingPace.settle(Array(text), target, complete: false)
+            #expect(n == 3 || n == text.count, "\(text.prefix(n))")
+        }
+    }
+}
+
+@Test func typingHoldsTheHeaderEvenWhenTheFrameEndsInTheSeparator() {
+    let header = "Intro\n| XA | XB |\n"
+    let table = Array(header + "|---|--")
+    for target in 7...table.count {
+        #expect(TypingPace.settle(table, target, complete: false) == 6, "target=\(target)")
+    }
+}
+
+@Test func typingKeepsCRLFTableRowsWhole() {
+    let header = "| XA | XB |\r\n|---|---|\r\n"
+    #expect(TypingPace.next(text: header + "| Synthetic ", shown: 0, elapsed: 1, ended: false) == header.count)
 }
 
 @Test func typingShowsTableRowsWholeAndAHeaderWithItsSeparator() {

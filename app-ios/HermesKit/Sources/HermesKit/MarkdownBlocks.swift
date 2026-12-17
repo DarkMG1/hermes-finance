@@ -21,25 +21,26 @@ public enum MarkdownBlock: Equatable, Sendable {
         else { return [.paragraph(AttributedString(markdown))] }
         text.link = nil
         var blocks: [MarkdownBlock] = [], tableId: Int?, rowId: Int?, items = Set<Int>()
+        var rows: [[AttributedString]] = []
         for (intent, range) in text.runs[\.presentationIntent] {
             var run = AttributedString(text[range])
             run.presentationIntent = nil
             let parts = intent?.components ?? []
-            guard let table = parts.first(where: \.kind.isTable), case .table(let columns) = table.kind else {
-                tableId = nil
+            let table = parts.first(where: \.kind.isTable)
+            if table?.identity != tableId, !rows.isEmpty { blocks.append(.table(rows)); rows = [] }
+            tableId = table?.identity
+            guard case .table(let columns) = table?.kind else {
                 let item = parts.first(where: \.kind.isListItem)?.identity
                 blocks.append(block(parts, run, continued: item.map { !items.insert($0).inserted } ?? false))
                 continue
             }
             // Foundation leaves empty cells out, so each cell goes to its column in a row of empty ones
             let row = parts.first(where: \.kind.isRow)?.identity
-            var rows: [[AttributedString]] = []
-            if tableId == table.identity, case .table(let current) = blocks.last { rows = current } else { blocks.append(.table([])) }
             if row != rowId || rows.isEmpty { rows.append(Array(repeating: AttributedString(), count: columns.count)) }
-            if let cell = parts.lazy.compactMap(\.kind.column).first, rows[rows.count - 1].indices.contains(cell) { rows[rows.count - 1][cell] = run }
-            blocks[blocks.count - 1] = .table(rows)
-            (tableId, rowId) = (table.identity, row)
+            if let cell = parts.lazy.compactMap(\.kind.column).first, columns.indices.contains(cell) { rows[rows.count - 1][cell] = run }
+            rowId = row
         }
+        if !rows.isEmpty { blocks.append(.table(rows)) }
         return blocks
     }
 

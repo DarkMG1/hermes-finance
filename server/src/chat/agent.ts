@@ -2,22 +2,19 @@ import type { Deps } from '../deps.ts';
 import { ClaudeError, toCents, type Claude, type Usage } from './anthropic.ts';
 import { TOOLS, pagesWanted, runTool } from './tools.ts';
 import { SILENT_FAILS, toolLabel } from './labels.ts';
-import { chatUsesProfile, markProfile, replay, saveAssistant, type ApiMessage } from './store.ts';
+import { answerText, appendAssistant, chatUsesProfile, markProfile, prefix, questionTitle, replay, saveAssistant, toolInput, type ApiMessage } from './store.ts';
 
 export type ChatEvent = { type: 'tool'; name: string; label: string; input: Record<string, unknown> } | { type: 'text'; text: string }
   | { type: 'done'; messageId: string; costCents: number; status: 'done' | 'stopped' } | { type: 'error'; code: string };
-/** Model calls that can end in client tool calls; a research answer reads several tools between searches. */
 export const MAX_ROUNDS = 20;
-/** Continuations of a long server-side search or code run (pause_turn): counted apart so they don't use up the tool rounds. */
+// Resuming a search does not spend a client tool round.
 export const MAX_PAUSES = 10;
-/** Past this an answer starts no new tool round or resumed search: its next call is the last, so it writes up what it has ($5). */
 export const MAX_ANSWER_MICROS = 5_000_000;
 const MAX_CHARTS = 2;
 const MAX_PAGES = 8;
 
 type Block = Record<string, unknown>;
 const EPHEMERAL = { type: 'ephemeral' };
-// Anthropic runs the searches ($10 per 1,000); results come back as blocks in the same response
 const WEB_SEARCH = { type: 'web_search_20260209', name: 'web_search', max_uses: 8 };
 const CACHED_TOOLS = [WEB_SEARCH, ...TOOLS.map((t, i) => (i === TOOLS.length - 1 ? { ...t, cache_control: EPHEMERAL } : t))];
 const LAST_CALL = 'Answer now with what you have; no more tools.';
@@ -48,7 +45,6 @@ const THINKING = { type: 'adaptive', block_binding: { prefix_mismatch_behavior: 
 const BETAS = ['thinking-binding-controls-2026-08-01'];
 const STOP_CODES: Record<string, string> = { max_tokens: 'MAX_TOKENS', refusal: 'REFUSED' };
 type Transformation = { type?: string; reason?: string; path?: string };
-/** Logs the replayed blocks the API dropped or flagged (message_start carries them; message_delta does again after a server-side fallback). */
 const logChanges = (list?: Transformation[]) => {
   if (list?.length) console.warn(`[hermes] chat history changed: ${list.map((t) => `${t.type}/${t.reason} at ${t.path}`).join(' ')}`);
 };
@@ -59,8 +55,7 @@ const mark = (m: ApiMessage): ApiMessage => {
   const blocks = m.content as Block[];
   return { ...m, content: [...blocks.slice(0, -1), { ...blocks.at(-1), cache_control: EPHEMERAL }] };
 };
-/** The request's messages with breakpoints on the newest block and on the question before the last stored answer, copied so stored turns
- * never carry them. That answer's first round cached up to that question; a long answer pushes it past the cache's 20-block lookback. */
+// A long answer can push its question past the cache's 20-block lookback.
 function cached(history: ApiMessage[], turn: ApiMessage[]): ApiMessage[] {
   const all = [...history, ...turn];
   const prev = history.findLastIndex((m, i) => i < history.length - 1 && m.role === 'user' && !(m.content as Block[]).some((b) => b.type === 'tool_result'));
@@ -70,57 +65,47 @@ function cached(history: ApiMessage[], turn: ApiMessage[]): ApiMessage[] {
 const TITLE_TRIES = 3;
 const TITLE_PROMPT = 'Write a title of 3 to 6 words for this conversation about the owner\'s finances. Reply with the title only, no quotes and no punctuation at the end.';
 
-/** Names a chat after an answer while its title is still the one set from its first question (a stopped or failed first answer leaves it
- * so). Failures keep that title. */
-async function autoTitle(deps: Deps, claude: Claude, chatId: string, question: string, answerText: string): Promise<void> {
-  const first = deps.db.prepare('SELECT content_json FROM chat_messages WHERE conversation_id = ? AND role = \'user\' ORDER BY seq LIMIT 1').pluck().get(chatId) as string;
-  const auto = (JSON.parse(first) as string).trim().slice(0, 60);
-  if (deps.db.prepare('SELECT title FROM chat_conversations WHERE id = ?').pluck().get(chatId) !== auto) return;
-  // a title model that keeps failing gets a few answers' worth of tries, not one per answer forever
-  if ((deps.db.prepare('SELECT COUNT(*) FROM chat_messages WHERE conversation_id = ? AND role = \'assistant\' AND status = \'done\'').pluck().get(chatId) as number) > TITLE_TRIES) return;
+async function autoTitle({ db, config }: Deps, claude: Claude, chatId: string, question: string, shown: string): Promise<void> {
   try {
+    const auto = questionTitle(db, chatId);
+    if (db.prepare('SELECT title FROM chat_conversations WHERE id = ?').pluck().get(chatId) !== auto) return;
+    if (Number(db.prepare("SELECT COUNT(*) FROM chat_messages WHERE conversation_id = ? AND role = 'assistant' AND status = 'done'").pluck().get(chatId)) > TITLE_TRIES) return;
     const { reply } = await claude.messages('chat', {
-      model: deps.config.titleModel, max_tokens: 1000, output_config: { effort: 'low' }, system: TITLE_PROMPT,
-      messages: [{ role: 'user', content: `Question: ${question.slice(0, 1000)}\n\nStart of the answer: ${answerText.slice(0, 500)}` }],
+      model: config.titleModel, max_tokens: 1000, output_config: { effort: 'low' }, system: TITLE_PROMPT,
+      messages: [{ role: 'user', content: `Question: ${prefix(question, 1000)}\n\nStart of the answer: ${prefix(shown, 500)}` }],
     });
     const r = reply as { content?: Block[]; stop_reason?: string };
     if (r.stop_reason !== 'end_turn') return;
     const text = (r.content ?? []).filter((b) => b.type === 'text').map((b) => b.text as string).join('').trim();
-    const title = (text.split('\n')[0] ?? '').replace(/^["'“‘\s]+|["'”’.!?,:;\s]+$/g, '').slice(0, 60);
-    // written after the chat got profile data: a locked list shows LOCKED_TITLE instead
-    if (title) deps.db.prepare('UPDATE chat_conversations SET title = ?, profile_title = profile_seq IS NOT NULL WHERE id = ? AND title = ?').run(title, chatId, auto);
+    const title = prefix(text.split('\n')[0]!.replace(/^["'“‘\s]+|["'”’.!?,:;\s]+$/g, ''), 60);
+    if (title) db.prepare('UPDATE chat_conversations SET title = ?, profile_title = profile_seq IS NOT NULL WHERE id = ? AND title = ?').run(title, chatId, auto);
   } catch (e) {
     console.error(`[hermes] chat title failed code=${e instanceof ClaudeError ? e.code : 'INTERNAL'}`);
   }
 }
 
-/** Streams one answer: up to MAX_ROUNDS tool rounds (plus MAX_PAUSES resumed searches), running tools between them, and saves the turn as done, stopped or failed. */
 export async function answer(deps: Deps, chatId: string, assistantId: string, emit: (e: ChatEvent) => void, signal: AbortSignal): Promise<void> {
   const model = deps.config.chatModel;
   const history = replay(deps.db, chatId, assistantId);
-  // the question being answered: asked with the financial profile unlocked or not
   const profileUnlocked = deps.db.prepare(`SELECT profile_locked FROM chat_messages WHERE conversation_id = ? AND role = 'user'
     AND seq < (SELECT seq FROM chat_messages WHERE id = ?) ORDER BY seq DESC LIMIT 1`).pluck().get(chatId, assistantId) === 0;
   const turn: ApiMessage[] = [];
   let content: Block[] = [];
   let cost = 0;
-  let said = false;
+  let lastText: Block | undefined;
   let charts = 0;
   let pages = 0;
   // a tool_result carrying document pages → the same result with placeholders, which is what gets stored
   const kept = new Map<Block, Block>();
-  const save = (t: ApiMessage[], status: 'done' | 'failed' | 'stopped', code: string | null) => saveAssistant(deps.db, assistantId,
-    t.map((m) => (m.role === 'user' && Array.isArray(m.content) ? { ...m, content: m.content.map((b) => kept.get(b) ?? b) } : m)), status, code);
+  const save = (status: 'done' | 'failed' | 'stopped', code: string | null = null) => saveAssistant(deps.db, assistantId,
+    turn.map((m) => (m.role === 'user' && Array.isArray(m.content) ? { ...m, content: m.content.map((b) => kept.get(b) ?? b) } : m)), status, code);
   try {
     const claude = deps.claude;
     if (!claude) throw new ClaudeError('AI_NOT_CONFIGURED');
     for (let rounds = 0, pauses = 0; ;) {
       const last = rounds === MAX_ROUNDS - 1 || cost > MAX_ANSWER_MICROS;
-      // tools stay on the last call (history holds tool_use blocks and the cache prefix starts with tools); tool_choice none forbids new calls.
-      // The nudge joins the stored tool results (roles keep alternating, and later requests resend exactly what this one sent); after a
-      // paused search the request ends with that answer so the server resumes it, and there's no tool result to join.
+      // Keep the tool definitions for replay and add the final instruction only to a tool result.
       if (last && turn.at(-1)?.role === 'user') (turn.at(-1)!.content as Block[]).push({ type: 'text', text: LAST_CALL });
-      // max_tokens covers thinking too
       const { events, key } = await claude.stream('chat', {
         model, max_tokens: 64_000, stream: true, thinking: THINKING, betas: BETAS, system: SYSTEM, tools: CACHED_TOOLS, ...(last ? { tool_choice: { type: 'none' } } : {}),
         messages: cached(history, turn),
@@ -138,8 +123,7 @@ export async function answer(deps: Deps, chatId: string, assistantId: string, em
             const m = e.message as { usage?: Usage; input_transformations?: Transformation[] };
             Object.assign(usage, m.usage);
             logChanges(m.input_transformations);
-          }
-          else if (e.type === 'message_stop') complete = true;
+          } else if (e.type === 'message_stop') complete = true;
           else if (e.type === 'message_delta') {
             Object.assign(usage, e.usage);
             const d = e.delta as { stop_reason?: string; input_transformations?: Transformation[] };
@@ -151,28 +135,25 @@ export async function answer(deps: Deps, chatId: string, assistantId: string, em
             const d = e.delta as Record<string, string>;
             streamed += (d.text ?? d.partial_json ?? d.thinking ?? '').length;
             if (d.type === 'text_delta') {
-              // text blocks join with a blank line, as getChat joins them
-              const sep = said && !b.text ? '\n\n' : '';
-              b.text = `${(b.text as string | undefined) ?? ''}${d.text}`;
-              if (d.text) { emit({ type: 'text', text: sep + d.text }); said = true; }
-            }
-            else if (d.type === 'input_json_delta') json.set(i, (json.get(i) ?? '') + d.partial_json);
+              const text = b.text = `${(b.text as string | undefined) ?? ''}${d.text}`;
+              if (!d.text || (lastText !== b && !d.text.trim())) continue;
+              emit({ type: 'text', text: lastText === b ? d.text : (lastText ? '\n\n' : '') + text });
+              lastText = b;
+            } else if (d.type === 'input_json_delta') json.set(i, (json.get(i) ?? '') + d.partial_json);
             else if (d.type === 'thinking_delta') b.thinking = `${(b.thinking as string | undefined) ?? ''}${d.thinking}`;
             else if (d.type === 'signature_delta') b.signature = d.signature;
-            // a web search's sources, kept so the text block goes back as it came
             else if (d.type === 'citations_delta') ((b.citations ??= []) as unknown[]).push((e.delta as { citation: unknown }).citation);
           } else if (e.type === 'content_block_stop' && (content[i]?.type === 'tool_use' || content[i]?.type === 'server_tool_use')) {
-            // a call made from code execution arrives whole in its start block, with no deltas
+            const b = content[i]!;
             if (json.has(i)) {
-              try { content[i]!.input = JSON.parse(json.get(i) || '{}'); } catch {
-                // replaying the rewritten input drops the thinking after it (drop_block); the bad JSON never reaches a tool
-                console.warn(`[hermes] chat tool input was not JSON name=${String(content[i]!.name)}`);
-                content[i]!.input = {};
+              try { b.input = JSON.parse(json.get(i) || '{}'); } catch {
+                console.warn(`[hermes] chat tool input was not JSON name=${String(b.name)}`);
+                b.input = null;
               }
             }
-            const b = content[i]!;
             if (b.type === 'server_tool_use' && b.name === 'web_search') {
-              emit({ type: 'tool', name: 'web_search', label: toolLabel('web_search', b.input as Record<string, unknown>), input: b.input as Record<string, unknown> });
+              const input = b.input = toolInput(b.input);
+              emit({ type: 'tool', name: 'web_search', label: toolLabel('web_search', input), input });
             }
           }
         }
@@ -188,16 +169,12 @@ export async function answer(deps: Deps, chatId: string, assistantId: string, em
         }
         cost += claude.record('chat', model, key, usage);
       }
-      const got = content.filter((b) => b && !blank(b));
-      // a resumed paused search continues the same answer: one assistant message, so roles keep alternating
-      if (turn.at(-1)?.role === 'assistant') (turn.at(-1)!.content as Block[]).push(...got);
-      else turn.push({ role: 'assistant', content: got });
+      appendAssistant(turn, content.filter((b) => b && !blank(b)));
       const uses = content.filter((b) => b?.type === 'tool_use');
       content = [];
-      // the server paused a long search: send the answer so far back and it carries on (on the last call too: tool_choice none stays)
       if (stop === 'pause_turn') {
         if (++pauses <= MAX_PAUSES && cost <= MAX_ANSWER_MICROS) continue;
-        if (!turn.some((m) => m.role === 'assistant' && (m.content as Block[]).some((b) => b.type === 'text'))) throw new ClaudeError('INCOMPLETE');
+        if (!answerText(turn)) throw new ClaudeError('INCOMPLETE');
         break;
       }
       if (stop !== 'tool_use' || last || !uses.length) break;
@@ -206,14 +183,14 @@ export async function answer(deps: Deps, chatId: string, assistantId: string, em
         role: 'user',
         content: uses.map((b) => {
           const name = b.name as string;
-          const input = b.input as Record<string, unknown>;
+          const raw = b.input;
+          const input = b.input = toolInput(raw);
           const capped = name === 'show_chart' ? charts >= MAX_CHARTS && `at most ${MAX_CHARTS} charts per answer`
             : name === 'document_pages' && profileUnlocked && pages + pagesWanted(deps, input) > MAX_PAGES && `at most ${MAX_PAGES} document pages per answer; ${MAX_PAGES - pages} left`;
-          const res: ReturnType<typeof runTool> = capped ? { content: JSON.stringify({ error: capped }), isError: true } : runTool(deps, name, input, { chatId, profileUnlocked });
+          const res: ReturnType<typeof runTool> = capped ? { content: JSON.stringify({ error: capped }), isError: true } : runTool(deps, name, raw, { chatId, profileUnlocked });
           pages += res.images?.length ?? 0;
           if (name === 'show_chart' && !res.isError) charts++;
-          if ('profile' in res && res.profile) markProfile(deps.db, chatId, assistantId);
-          // a rejected chart or page call showed nothing, so there's no line for it
+          if (res.profile) markProfile(deps.db, chatId, assistantId);
           if (!(SILENT_FAILS.has(name) && res.isError)) emit({ type: 'tool', name, label: toolLabel(name, input), input });
           const text = { type: 'text', text: res.content };
           const result = { type: 'tool_result', tool_use_id: b.id, content: res.images ? [text, ...res.images.map((x) => x.block)] : res.content, is_error: res.isError };
@@ -224,21 +201,21 @@ export async function answer(deps: Deps, chatId: string, assistantId: string, em
     }
   } catch (e) {
     if (signal.aborted || (e instanceof ClaudeError && e.code === 'ABORTED')) {
-      const partial = content.filter((b) => b?.type === 'text' && b.text);
-      save(partial.length ? [...turn, { role: 'assistant', content: partial }] : turn, 'stopped', null);
+      const partial = content.filter((b) => b?.type === 'server_tool_use' || b?.tool_use_id || (b?.type === 'text' && !blank(b)));
+      if (partial.length) appendAssistant(turn, partial);
+      save('stopped');
       return;
     }
     const code = e instanceof ClaudeError ? e.code : 'INTERNAL';
     console.error(`[hermes] chat answer failed code=${code}`);
-    save(turn, 'failed', code);
+    save('failed', code);
     emit({ type: 'error', code });
     return;
   }
-  save(turn, 'done', null);
+  save('done');
   emit({ type: 'done', messageId: assistantId, costCents: toCents(cost), status: 'done' });
   // a title shows without Face ID, so it never comes from an answer in a chat that holds profile data
-  const shown = chatUsesProfile(deps.db, chatId) ? ''
-    : turn.filter((m) => m.role === 'assistant').flatMap((m) => m.content as Block[]).filter((b) => b.type === 'text').map((b) => b.text as string).join('\n\n');
+  const shown = chatUsesProfile(deps.db, chatId) ? '' : answerText(turn);
   // the question just answered: every question is its text then its date block
   void autoTitle(deps, deps.claude!, chatId, (history.at(-1)!.content as Block[]).at(-2)!.text as string, shown);
 }

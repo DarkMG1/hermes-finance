@@ -31,7 +31,6 @@ public enum JSONValue: Codable, Sendable, Equatable {
         case .object(let v): try c.encode(v)
         }
     }
-
 }
 
 public struct ChatSummary: Codable, Sendable, Identifiable, Hashable {
@@ -39,6 +38,12 @@ public struct ChatSummary: Codable, Sendable, Identifiable, Hashable {
     public let title: String
     public let createdAt: String
     public let updatedAt: String
+
+    public static func titlePrefix(_ text: String) -> String {
+        var units = text.trimmingCharacters(in: .whitespacesAndNewlines).utf16.prefix(60)
+        if let last = units.last, UTF16.isLeadSurrogate(last) { units = units.dropLast() }
+        return String(decoding: units, as: UTF16.self)
+    }
 }
 
 public struct ChatList: Codable, Sendable { public let chats: [ChatSummary] }
@@ -66,7 +71,7 @@ public struct ChatChart: Equatable, Sendable {
 
     /// The server's show_chart schema (strict keys, lengths in UTF-16 units like JavaScript), so a chart it rejected shows as a plain line.
     public init?(_ tool: ChatToolUse) {
-        guard tool.name == "show_chart", Set(tool.input.keys) == ["kind", "title", "unit", "points"],
+        guard tool.name == "show_chart", tool.input.count == 4,
               case .string(let kind)? = tool.input["kind"], let kind = Kind(rawValue: kind),
               case .string(let title)? = tool.input["title"], (1...60).contains(title.utf16.count),
               case .string(let unit)? = tool.input["unit"], let unit = Unit(rawValue: unit),
@@ -74,7 +79,7 @@ public struct ChatChart: Equatable, Sendable {
         var points: [Point] = []
         for item in raw {
             // the bound keeps Money.format's Int conversion from trapping
-            guard case .object(let point) = item, Set(point.keys) == ["label", "value"],
+            guard case .object(let point) = item, point.count == 2,
                   case .string(let label)? = point["label"], (1...24).contains(label.utf16.count),
                   case .number(let value)? = point["value"], abs(value) < 1e15, unit != .usdCents || value == value.rounded() else { return nil }
             points.append(Point(label: label, value: value))
@@ -94,10 +99,13 @@ public struct ChatChart: Equatable, Sendable {
     /// Local dates when every label is YYYY-MM or YYYY-MM-DD, so a line can use a time axis.
     public var dates: [Date]? {
         let style = Date.ISO8601FormatStyle(timeZone: .current).year().month().day()
-        let dates = points.compactMap { point in
-            [7, 10].contains(point.label.count) ? try? Date(point.label.count == 7 ? point.label + "-01" : point.label, strategy: style) : nil
+        var dates: [Date] = []
+        for point in points {
+            let day = point.label.count == 7 ? point.label + "-01" : point.label
+            guard let date = try? Date(day, strategy: style), date.formatted(style) == day else { return nil }
+            dates.append(date)
         }
-        return dates.count == points.count ? dates : nil
+        return dates
     }
 }
 
@@ -147,13 +155,12 @@ public struct SSEParser: Sendable {
     public init() {}
 
     public mutating func feed(_ chunk: String) -> [ChatEvent] {
-        buffer = (buffer + chunk).replacingOccurrences(of: "\r\n", with: "\n")
-        var events: [ChatEvent] = []
-        while let end = buffer.range(of: "\n\n") {
-            if let event = Self.event(String(buffer[..<end.lowerBound])) { events.append(event) }
-            buffer.removeSubrange(..<end.upperBound)
-        }
-        return events
+        buffer += chunk
+        if buffer.contains("\r\n") { buffer = buffer.replacingOccurrences(of: "\r\n", with: "\n") }
+        let blocks = buffer.split(separator: "\n\n", omittingEmptySubsequences: false)
+        guard blocks.count > 1 else { return [] }
+        buffer = String(blocks.last!)
+        return blocks.dropLast().compactMap(Self.event)
     }
 
     private struct Data: Decodable {
@@ -167,16 +174,16 @@ public struct SSEParser: Sendable {
         return String(value.hasPrefix(" ") ? value.dropFirst() : value)
     }
 
-    private static func event(_ block: String) -> ChatEvent? {
+    private static func event(_ block: Substring) -> ChatEvent? {
         var name = "", data: [String] = []
-        for line in block.split(separator: "\n", omittingEmptySubsequences: false) {
+        for line in block.split(separator: "\n") {
             if line.hasPrefix("event:") {
                 name = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
             } else if line.hasPrefix("data:") {
                 data.append(dataValue(line))
             }
         }
-        guard let d = try? JSONDecoder().decode(Data.self, from: Foundation.Data(data.joined(separator: "\n").utf8)) else { return nil }
+        guard !data.isEmpty, let d = try? JSONDecoder().decode(Data.self, from: Foundation.Data(data.joined(separator: "\n").utf8)) else { return nil }
         switch name {
         case "tool": return d.name.map { .tool(name: $0, label: d.label ?? $0, input: d.input ?? [:]) }
         case "text": return d.text.map { .text($0) }
@@ -195,7 +202,6 @@ public struct ChatThread: Sendable, Equatable {
 
     public var isStreaming: Bool { messages.last?.status == "streaming" }
 
-    /// Some answer here was left out until the profile is unlocked; the server refuses another question until then.
     public var holdsLockedProfile: Bool { messages.contains { $0.profileLocked == true } }
 
     /// Send turns into Stop where it stands, so a second tap meant for Send would stop the answer it just sent.
@@ -207,6 +213,10 @@ public struct ChatThread: Sendable, Equatable {
 
     public mutating func send(text: String, clientId: String, now: String) {
         guard !isStreaming else { return }
+        if messages.last?.status == "failed" {
+            messages.removeLast()
+            if messages.last?.role == "user" { messages.removeLast() }
+        }
         messages.append(ChatMessage(id: clientId, role: "user", text: text, tools: [], status: "done", errorCode: nil, createdAt: now))
         messages.append(ChatMessage(id: clientId + "-answer", role: "assistant", text: "", tools: [], status: "streaming", errorCode: nil, createdAt: now))
     }
@@ -249,7 +259,7 @@ extension APIClient {
 
     /// The owner's title (1 to 60 characters once trimmed); the automatic title never replaces it.
     public func renameChat(id: String, title: String) async throws {
-        try await send("PATCH", "/v1/chats/\(id)", body: JSONEncoder().encode(["title": title]), idempotencyKey: nil, timeout: 20)
+        try await send("PATCH", "/v1/chats/\(id)", body: JSONEncoder().encode(["title": ChatSummary.titlePrefix(title)]), idempotencyKey: nil, timeout: 20)
     }
 
     public func deleteChat(id: String) async throws {
@@ -269,9 +279,7 @@ extension APIClient {
     }
 }
 
-/// How a streamed answer types out: a steady pace that speeds up to stay within about a second of what arrived, and flushes fast once the answer
-/// has ended. It stops only at word ends, and never inside Markdown that shows raw while half typed: an unclosed `**`, `*` or `` ` `` span on
-/// the line still arriving, or a table row (a header waits for its separator row). Counts are Characters.
+/// Keep unfinished Markdown off screen until the text can render as a whole.
 public enum TypingPace {
     /// Characters per second when the text keeps up.
     static let base = 90.0
@@ -296,14 +304,14 @@ public enum TypingPace {
     static func settle(_ c: [Character], _ target: Int, complete: Bool) -> Int {
         var n = target, held = false
         while true {
-            let next = step(c, n, complete: complete)
+            let next = step(c, n, complete: complete, held: held)
             if next == n || (held && next > n) { return n }
             held = held || next < n
             n = next
         }
     }
 
-    private static func step(_ c: [Character], _ n: Int, complete: Bool) -> Int {
+    private static func step(_ c: [Character], _ n: Int, complete: Bool, held: Bool) -> Int {
         guard n > 0 else { return n }
         if n < c.count, !c[n].isWhitespace, !c[n - 1].isWhitespace {
             let end = c[n...].firstIndex(where: \.isWhitespace) ?? c.count
@@ -313,26 +321,24 @@ public enum TypingPace {
             let start = (c[..<n].lastIndex(where: \.isWhitespace) ?? -1) + 1
             if n - start < longestWord { return start }
         }
-        let start = lineStart(c, n - 1), end = c[start...].firstIndex(of: "\n")
-        if c[start] == "|" { return tableRow(c, n, start: start, end: end, complete: complete) }
-        guard end == nil, !complete else { return n }
-        return span(c, n, start: start)
+        let start = lineStart(c, n - 1), end = c[start...].firstIndex(where: \.isNewline)
+        if c[start] == "|" { return tableRow(c, start: start, end: end, complete: complete) }
+        if let end, n > end { return n }
+        return span(c, n, start: start, end: held ? n : end ?? c.count, wait: end == nil && !complete)
     }
 
-    private static func tableRow(_ c: [Character], _ n: Int, start: Int, end: Int?, complete: Bool) -> Int {
+    private static func tableRow(_ c: [Character], start: Int, end: Int?, complete: Bool) -> Int {
         guard let end else { return complete ? c.count : start }
-        let previous = start == 0 ? nil : lineStart(c, start - 1)
-        guard previous.map({ c[$0] != "|" }) ?? true else { return max(n, end + 1) }
-        // a header row shows with its separator row, or as text once the next line shows it isn't a table
         let separator = end + 1
-        guard separator < c.count else { return complete ? max(n, separator) : start }
-        guard c[separator] == "|" else { return max(n, separator) }
-        if let close = c[separator...].firstIndex(of: "\n") { return max(n, close + 1) }
+        if start > 0, c[lineStart(c, start - 1)] == "|" { return separator }
+        guard separator < c.count else { return complete ? separator : start }
+        guard c[separator] == "|" else { return separator }
+        if let close = c[separator...].firstIndex(where: \.isNewline) { return close + 1 }
         return complete ? c.count : start
     }
 
     /// An opener on the line still arriving: show through its closer, or wait for one.
-    private static func span(_ c: [Character], _ n: Int, start: Int) -> Int {
+    private static func span(_ c: [Character], _ n: Int, start: Int, end: Int, wait: Bool) -> Int {
         var code: Int?, open: [(at: Int, run: Int)] = [], i = start
         while i < n {
             if c[i] == "`" {
@@ -351,13 +357,12 @@ public enum TypingPace {
                 i += 1
             }
         }
-        if let code { return c[n...].firstIndex(of: "`").map { $0 + 1 } ?? code }
+        if let code { return c[n..<end].firstIndex(of: "`").map { $0 + 1 } ?? (wait ? open.first?.at ?? code : n) }
         guard let first = open.first, let last = open.last else { return n }
-        let marker = String(repeating: "*", count: last.run)
-        return String(c[n...]).range(of: marker).map { n + String(c[n...])[..<$0.upperBound].count } ?? first.at
+        return c[n..<end].firstRange(of: repeatElement("*", count: last.run))?.upperBound ?? (wait ? first.at : n)
     }
 
     private static func lineStart(_ c: [Character], _ i: Int) -> Int {
-        (c[..<i].lastIndex(of: "\n") ?? -1) + 1
+        (c[..<i].lastIndex(where: \.isNewline) ?? -1) + 1
     }
 }
