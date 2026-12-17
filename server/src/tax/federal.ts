@@ -97,7 +97,9 @@ export function computeFederal(input: FederalInput, f: FederalFigures): ReturnRe
 
   // Adjustments and AGI
   const totalIncome = wages + scholarshipIncome + input.interestCents + input.ordinaryDividendsCents + capitalGain;
-  const studentLoan = input.claimable ? 0 : Math.round(Math.min(input.studentLoanInterestCents, f.studentLoanInterest.max) * kept(totalIncome, f.studentLoanInterest.phaseOut[status]));
+  const [from, to] = f.studentLoanInterest.phaseOut[status];
+  const interest = Math.min(input.studentLoanInterestCents, f.studentLoanInterest.max);
+  const studentLoan = input.claimable ? 0 : Math.round(interest * Math.min(to - from, Math.max(0, to - totalIncome)) / (to - from));
   if (input.studentLoanInterestCents) {
     add('studentLoanInterest', 'Student loan interest deduction', -studentLoan, src.studentLoanInterestCents,
       input.claimable && 'Claimable as a dependent: student loan interest not deductible');

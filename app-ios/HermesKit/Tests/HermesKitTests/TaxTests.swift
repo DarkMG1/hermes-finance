@@ -17,7 +17,7 @@ import Testing
     let lots = try decode(TaxLots.self, "tax-lots")
     #expect(lots.lots.first?.status == "known" && lots.methods["acct-tax-brokerage"] == "fifo" && lots.inferred["acct-tax-brokerage"] == true)
     #expect(lots.basisMatched["acct-tax-brokerage"] == true && lots.unresolved.first?.ticker == "SYNO" && lots.unresolved.first?.quantity == 4)
-    #expect(lots.basisUnavailable["acct-tax-brokerage"] == false)
+    #expect(lots.basisUnavailable.isEmpty)
     #expect(lots.lots.map(\.entryId) == [nil, "entry-1"])
     #expect(projection.complete && projection.incompleteReason == nil && projection.meetsSafeHarbor == true)
     #expect(whatIf.after.complete && whatIf.sales.last?.longTermOn == "2026-10-02")
@@ -146,11 +146,12 @@ private func json(_ data: Data?) throws -> [String: JSONValue] { try JSONDecoder
     #expect(old.notes.map(\.text) == projection.assumptions && old.notes.allSatisfy { !$0.needsInput })
 }
 
-@Test func taxLotsWithoutBasisUnavailableDecode() throws {
+@Test func taxLotsWithUnavailableBasisDecode() throws {
     var lots = try #require(JSONSerialization.jsonObject(with: fixture("tax-lots")) as? [String: Any])
-    lots.removeValue(forKey: "basisUnavailable")
-    let old = try JSONDecoder().decode(TaxLots.self, from: JSONSerialization.data(withJSONObject: lots))
-    #expect(old.basisUnavailable.isEmpty && old.basisMatched["acct-tax-brokerage"] == true)
+    lots["basisUnavailable"] = ["acct-tax-brokerage": true]
+    lots["basisMatched"] = ["acct-tax-brokerage": false]
+    let decoded = try JSONDecoder().decode(TaxLots.self, from: JSONSerialization.data(withJSONObject: lots))
+    #expect(decoded.basisUnavailable["acct-tax-brokerage"] == true && decoded.basisMatched["acct-tax-brokerage"] == false)
 }
 
 @Test func olderServerTaxV23FieldsDecode() throws {

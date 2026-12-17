@@ -183,6 +183,9 @@ test('a half-cent loan deduction agrees with AGI', () => {
   const r = computeFederal(input({ wagesCents: 9250000, studentLoanInterestCents: 12345 }), F);
   assert.equal(cents(r, 'studentLoanInterest'), -6173);
   assert.equal(cents(r, 'agi'), 9243827);
+  const phased = computeFederal(input({ wagesCents: 8590000, studentLoanInterestCents: 139375 }), F);
+  assert.equal(cents(phased, 'studentLoanInterest'), -131013);
+  assert.equal(cents(phased, 'agi'), 8458987);
 });
 
 test('safe harbor is 100% of prior tax (110% above $150k AGI) or 90% of this year', () => {

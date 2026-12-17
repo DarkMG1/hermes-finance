@@ -15,6 +15,9 @@ export type HeldLot = SharedLot & { boughtOn: string | null; base: string; repla
 export const DUST = 1e-6;
 /** A broker report rounds shares to 4 decimals: a position this close to its holding adds up. */
 export const TOLERANCE = 1e-4;
+const SHARE_SCALE = 1e9;
+const units = (quantity: number) => Math.round(quantity * SHARE_SCALE);
+const difference = (a: number, b: number) => (units(a) - units(b)) / SHARE_SCALE;
 /** Split ratios a report's rounded added shares are snapped to: n/m with n, m ≤ 20. */
 const RATIOS = Array.from({ length: 400 }, (_, i) => (Math.floor(i / 20) + 1) / ((i % 20) + 1));
 /** Plaid's tax-advantaged investment subtypes: sales there aren't taxable, but their buys still wash a taxable loss. */
@@ -44,15 +47,16 @@ const byMethod = <T extends Lot>(match: 'fifo' | 'hifo', order: (l: T) => string
 const matchOf = (method: LotMethod) => (method === 'fifo' ? 'fifo' : 'hifo');
 
 /** Takes q shares off a lot with cost in proportion; a remainder under DUST goes with them so no dust lot is left. */
-function take(lot: { quantity: number; costCents: number }, q: number): { quantity: number; costCents: number } {
+function take(lot: { quantity: number; costCents: number }, q: number, original = lot): { quantity: number; costCents: number } {
   if (lot.quantity - q < DUST) {
     const all = { quantity: lot.quantity, costCents: lot.costCents };
     lot.quantity = 0;
     lot.costCents = 0;
     return all;
   }
-  const costCents = Math.round(lot.costCents * q / lot.quantity);
-  lot.quantity -= q;
+  const sold = units(original.quantity) - units(lot.quantity) + units(q);
+  const costCents = Math.round(original.costCents * sold / units(original.quantity)) - (original.costCents - lot.costCents);
+  lot.quantity = difference(lot.quantity, q);
   lot.costCents -= costCents;
   return { quantity: q, costCents };
 }
@@ -93,14 +97,17 @@ export function load(db: Db, asOf: string) {
   const implied = new Map<string, Row>();
   for (const r of received.values()) {
     const e = !claimed.has(r.id) && all.find((x) => !x.receivedId && !implied.has(x.id) && x.accountId === r.accountId && x.securityId === r.securityId
-      && Math.abs(x.quantity - r.quantity) < TOLERANCE);
+      && Math.abs(difference(x.quantity, r.quantity)) < TOLERANCE);
     if (e) implied.set(e.id, r);
   }
   const slot = (e: Entry) => linked(e) ?? implied.get(e.id);
   // shares held before the history = holding − the history's net (buys and received shares add, sells and transfers out remove, splits change)
   const net = (withImported: boolean) => {
     const m = new Map<string, number>(holdings.map((h) => [pair(h.accountId, h.securityId), h.quantity]));
-    for (const r of rows) if (withImported || !r.imported) m.set(pair(r.accountId, r.securityId), (m.get(pair(r.accountId, r.securityId)) ?? 0) - r.quantity);
+    for (const r of rows) if (withImported || !r.imported) {
+      const key = pair(r.accountId, r.securityId);
+      m.set(key, difference(m.get(key) ?? 0, r.quantity));
+    }
     return m;
   };
   /** Entered lots fill those shares oldest first; one that no longer fits (the holding shrank) stays unverified so no sale plans on it. */
@@ -110,7 +117,7 @@ export function load(db: Db, asOf: string) {
     for (const e of list) {
       const r = slot(e);
       const k = r?.id ?? pair(e.accountId, e.securityId);
-      const rest = (left.get(k) ?? 0) - e.quantity;
+      const rest = difference(left.get(k) ?? 0, e.quantity);
       if (rest > -(r ? TOLERANCE : DUST)) fits.add(e.id);
       left.set(k, rest);
     }
@@ -135,10 +142,22 @@ export function load(db: Db, asOf: string) {
   const entered = all.filter((e) => !superseded.includes(e)).map((e) => ({ ...e, since: slot(e)?.date ?? e.acquiredOn }));
   const { fits, left } = fill(full, entered);
   const before = new Map([...left].filter(([k]) => k.includes('\u0000')));
-  return { tickerOf, rows, holdings, entered, before, fits, mismatched, superseded, received: [...received.values()].map((r) => {
-    const rest = left.get(r.id)!;
-    return { ...r, left: rest < TOLERANCE && rest < r.quantity ? 0 : rest };
-  }) };
+  const matched = new Map<string, Entry>();
+  for (const e of entered) {
+    const r = slot(e);
+    if (r && fits.has(e.id) && Math.abs(left.get(r.id)!) < TOLERANCE) matched.set(r.id, e);
+  }
+  for (const [id, e] of matched) {
+    const key = pair(e.accountId, e.securityId);
+    const offset = before.get(key) ?? 0;
+    const quantity = e.quantity + left.get(id)!;
+    // A rounded receipt and its entered lots must still add up to the actual holding.
+    const adjust = Math.abs(offset) < TOLERANCE && quantity + offset >= DUST;
+    e.quantity = units(quantity + (adjust ? offset : 0)) / SHARE_SCALE;
+    if (adjust) before.set(key, 0);
+    left.set(id, 0);
+  }
+  return { tickerOf, rows, holdings, entered, before, fits, mismatched, superseded, received: [...received.values()].map((r) => ({ ...r, left: left.get(r.id)! })) };
 }
 
 /** Shares held before the history (or of one received row) that no entered lot covers yet: the most a new entered lot may hold. */
@@ -212,7 +231,7 @@ export function buildLots(db: Db, asOf: string): {
       for (const lot of pool) {
         if (need < DUST) break;
         const t = take(lot, Math.min(need, lot.quantity));
-        need -= t.quantity;
+        need = difference(need, t.quantity);
         if (lot.id.startsWith('unverified:') && r.type !== 'transfer' && t.quantity >= DUST) preSold.add(pair(lot.accountId, lot.securityId));
         if (lot.id.startsWith('received:') && r.type !== 'transfer' && t.quantity >= DUST) receivedSold.add(lot.id.slice('received:'.length));
         parts.push({ lot, ...t });
@@ -222,11 +241,13 @@ export function buildLots(db: Db, asOf: string): {
       if (r.type === 'transfer') continue;
 
       const taxable = !sheltered.get(r.accountId);
-      const sold = parts.reduce((a, p) => a + p.quantity, 0);
-      let proceedsLeft = -r.amountCents;
+      const sold = parts.reduce((a, p) => a + units(p.quantity), 0);
+      let cumulative = 0, allocated = 0;
       parts.forEach((p, i) => {
-        const proceedsCents = i === parts.length - 1 ? proceedsLeft : Math.min(proceedsLeft, Math.round(-r.amountCents * p.quantity / sold));
-        proceedsLeft -= proceedsCents;
+        cumulative += units(p.quantity);
+        const total = i === parts.length - 1 ? -r.amountCents : Math.round(-r.amountCents * cumulative / sold);
+        const proceedsCents = total - allocated;
+        allocated = total;
         const known = p.lot !== null && p.lot.status !== 'unverified';
         // an unknown cost counts no gain; the sale's term says so
         const costCents = known ? p.costCents : proceedsCents;
@@ -284,16 +305,26 @@ export function buildLots(db: Db, asOf: string): {
     }
     return diff === null ? null : diff <= 100;
   };
-  const fifo = run(() => 'fifo');
-  const hifo = run(() => 'hifo');
-  const fifoMatch = Object.fromEntries(accounts.map((a) => [a.id, matches(fifo.lots, a.id)]));
-  const methods = Object.fromEntries(accounts.map((a) =>
-    [a.id, a.lotMethod ?? (fifoMatch[a.id] === false && matches(hifo.lots, a.id) ? 'hifo' : 'fifo')])) as Record<string, LotMethod>;
+  const methods = Object.fromEntries(accounts.map((a) => [a.id, a.lotMethod ?? 'fifo'])) as Record<string, LotMethod>;
   const inferred = Object.fromEntries(accounts.map((a) => [a.id, a.lotMethod === null]));
-  const basisMatched = Object.fromEntries(accounts.map((a) => [a.id, a.lotMethod === null && (fifoMatch[a.id] === true || methods[a.id] === 'hifo')]));
-  const basisUnavailable = Object.fromEntries(accounts.map((a) => [a.id, fifoMatch[a.id] === null]));
-  const selected = new Set(Object.values(methods).map(matchOf));
-  const { lots, sales, washUsed, preSold, receivedSold } = selected.size > 1 ? run((id) => methods[id]!) : selected.has('hifo') ? hifo : fifo;
+  const replay = () => run((id) => methods[id]!);
+  const fifo = replay();
+  let selected = fifo;
+  let candidates = accounts.filter((a) => inferred[a.id] && matches(fifo.lots, a.id) === false);
+  for (const { id } of candidates) methods[id] = 'hifo';
+  // Reverting a failed trial can change another account's wash-adjusted basis.
+  while (candidates.length) {
+    selected = replay();
+    const failed = candidates.filter((a) => !matches(selected.lots, a.id));
+    if (!failed.length) break;
+    for (const { id } of failed) methods[id] = 'fifo';
+    candidates = candidates.filter((a) => methods[a.id] === 'hifo');
+    if (!candidates.length) selected = fifo;
+  }
+  const { lots, sales, washUsed, preSold, receivedSold } = selected;
+  const basis = Object.fromEntries(accounts.map((a) => [a.id, matches(lots, a.id)]));
+  const basisMatched = Object.fromEntries(accounts.map((a) => [a.id, a.lotMethod === null && basis[a.id] === true]));
+  const basisUnavailable = Object.fromEntries(accounts.map((a) => [a.id, basis[a.id] === null]));
   const split = (p: string) => p.split('\u0000') as [string, string];
   const entryIds = new Set(entered.map((e) => e.id));
   // a removed bank's sales happened and still count; its positions no longer update, so none is held or offered for sale
@@ -326,7 +357,8 @@ export function lotsView(b: ReturnType<typeof buildLots>): TaxLots {
   return {
     lots: b.lots.map(({ id, accountId, securityId, ticker, acquiredOn, quantity, costCents, status, entryId }) =>
       ({ id, accountId, securityId, ticker, acquiredOn, quantity, costCents, status, ...(entryId ? { entryId } : {}) })),
-    sales: b.sales, methods: b.methods, inferred: b.inferred, basisMatched: b.basisMatched, basisUnavailable: b.basisUnavailable, unresolved: b.unresolved,
+    sales: b.sales, methods: b.methods, inferred: b.inferred, basisMatched: b.basisMatched,
+    ...(Object.values(b.basisUnavailable).some(Boolean) && { basisUnavailable: b.basisUnavailable }), unresolved: b.unresolved,
   };
 }
 
@@ -366,7 +398,7 @@ export const isSheltered = (db: Db, accountId: string) =>
  */
 export function planSales(db: Db, built: ReturnType<typeof buildLots>, sell: { accountId: string; securityId: string; quantity: number; lotIds?: string[] }[], date: string):
   { sales: Sale[]; blocked: string | null; washedBySold: boolean } {
-  const left = built.lots.map((l) => ({ ...l }));
+  const left = built.lots.map((l) => ({ ...l, original: l }));
   const sold = new Map<string, number>();
   const parts: { lot: HeldLot; quantity: number; costCents: number; proceedsCents: number; taxable: boolean }[] = [];
   for (const s of sell) {
@@ -376,16 +408,16 @@ export function planSales(db: Db, built: ReturnType<typeof buildLots>, sell: { a
     if (blocked) return { sales: [], blocked, washedBySold: false };
     const taxable = !isSheltered(db, s.accountId);
     const key = pair(s.accountId, s.securityId);
-    let quantity = sold.get(key) ?? 0;
+    let soldUnits = sold.get(key) ?? 0;
     for (const t of taken) {
       const lot = left.find((l) => l.id === t.id)!;
-      const original = { ...lot };
-      const got = take(lot, t.takeQuantity);
-      const proceedsCents = Math.round(price * (quantity + got.quantity)) - Math.round(price * quantity);
-      quantity += got.quantity;
-      parts.push({ lot: original, ...got, proceedsCents, taxable });
+      const got = take(lot, t.takeQuantity, lot.original);
+      const next = soldUnits + units(got.quantity);
+      const proceedsCents = Math.round(price * next / SHARE_SCALE) - Math.round(price * soldUnits / SHARE_SCALE);
+      soldUnits = next;
+      parts.push({ lot: lot.original, ...got, proceedsCents, taxable });
     }
-    sold.set(key, quantity);
+    sold.set(key, soldUnits);
   }
 
   const keyOf = (securityId: string, ticker: string | null) => holdingKey({ securityId, ticker, type: null, isCash: 0 });

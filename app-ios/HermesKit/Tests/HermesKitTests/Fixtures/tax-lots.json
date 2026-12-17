@@ -45,9 +45,6 @@
   "basisMatched": {
     "acct-tax-brokerage": true
   },
-  "basisUnavailable": {
-    "acct-tax-brokerage": false
-  },
   "unresolved": [
     {
       "accountId": "acct-tax-brokerage",

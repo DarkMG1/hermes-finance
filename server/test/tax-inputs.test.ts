@@ -220,6 +220,18 @@ test('one Roth transfer out cancels only one matching transfer in', async () => 
   assert.deepEqual(await list(), []);
 });
 
+test('a nearby Roth transfer can move to its other match so both incoming transfers are covered', async () => {
+  const { db, get } = setup();
+  for (const id of ['a', 'b']) seedAccount(db, { id, type: 'investment', subtype: 'roth' });
+  const add = db.prepare(`INSERT INTO investment_transactions (id, account_id, date, type, subtype, quantity, amount_cents, updated_at)
+    VALUES (?, ?, ?, 'transfer', 'transfer', 0, ?, 'x')`);
+  add.run('out1', 'b', '2026-01-02', 18700);
+  add.run('out2', 'b', '2026-01-08', 18700);
+  add.run('in1', 'a', '2026-01-07', -18700);
+  add.run('in2', 'a', '2026-01-14', -18700);
+  assert.deepEqual((await get('/v1/tax/roth-contributions?taxYear=2026')).json().contributions, []);
+});
+
 test('scenario moveDate edges: the first and last day of the year; year bounds', async () => {
   const { send } = setup();
   for (const d of ['2027-01-01', '2027-12-31']) assert.equal((await send('PUT', '/v1/tax/scenario/2027', { moveDate: d, moveTo: 'XA' })).statusCode, 200, d);
