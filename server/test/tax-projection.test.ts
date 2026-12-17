@@ -254,6 +254,26 @@ test('splitting a proposed sale of one lot keeps its cumulative cost and gain', 
   }
 });
 
+test('selling half a fractional lot at its purchase price rounds cost and proceeds to the same cent', async () => {
+  const { deps, db } = await setup();
+  seedAccount(db, { id: 'brk', type: 'investment', subtype: 'brokerage' });
+  security(db, 'sx', 'SYNQ');
+  buy(db, 'brk', 'sx', '2025-03-01', 340.003, 1700015);
+  holding(db, 'brk', 'sx', 340.003, 5000, 1700015);
+  const { sales } = whatIf(deps, 2026, TODAY, { sell: [{ accountId: 'brk', securityId: 'sx', quantity: 170.0015 }] });
+  assert.deepEqual(sales.map((s) => [s.costCents, s.proceedsCents]), [[850008, 850008]]);
+});
+
+test('proposed proceeds just below a half-cent stay below it after scaling', async () => {
+  const { deps, db } = await setup();
+  seedAccount(db, { id: 'brk', type: 'investment', subtype: 'brokerage' });
+  security(db, 'sx', 'SYNQ');
+  buy(db, 'brk', 'sx', '2025-03-01', 10000.475004999, 50012375);
+  holding(db, 'brk', 'sx', 10000.475004999, 5001, 50012375);
+  const { sales } = whatIf(deps, 2026, TODAY, { sell: [{ accountId: 'brk', securityId: 'sx', quantity: 10000.475004999 }] });
+  assert.deepEqual(sales.map((s) => s.proceedsCents), [50012375]);
+});
+
 test('what-if over an unverified lot is blocked', async () => {
   const { deps, db } = await setup();
   seedAccount(db, { id: 'brk', type: 'investment', subtype: 'brokerage' });
