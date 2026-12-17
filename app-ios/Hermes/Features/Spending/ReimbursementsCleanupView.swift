@@ -48,7 +48,11 @@ struct ReimbursementsCleanupView: View {
         .task { if entries == nil { await load() } }
         .refreshable { await load() }
         .sheet(item: $paying) { target in
-            PaybackPicker(target: target) { hidden.insert("\(target.transactionId)|\(target.lineId ?? "")") }
+            PaybackPicker(target: target) {
+                let id = "\(target.transactionId)|\(target.lineId ?? "")"
+                hidden.insert(id)
+                writeErrors[id] = nil
+            }
         }
     }
 
@@ -63,7 +67,11 @@ struct ReimbursementsCleanupView: View {
             if entry.amountCents > 0 {
                 let target = PaybackTarget(transactionId: entry.transaction.id, lineId: entry.lineId, personId: personId,
                                            paybackCents: entry.amountCents)
-                if try await model.tagPayback(target, idempotencyKey: writeGuard.key) { paying = target } else { hidden.insert(entry.id) }
+                if try await model.tagPayback(target, idempotencyKey: writeGuard.key, choicesRead: { readError = nil }) {
+                    paying = target
+                    return
+                }
+                hidden.insert(entry.id)
             } else if let lineId = entry.lineId {
                 _ = try await client.patchSplitLine(transactionId: entry.transaction.id, lineId: lineId,
                                                     body: PatchSplitLineBody(personId: .set(personId)), idempotencyKey: writeGuard.key)
@@ -83,7 +91,6 @@ struct ReimbursementsCleanupView: View {
             writeErrors[entry.id] = writeGuard.unresolved ? "Couldn't confirm. Try again." : errorMessage(error)
         }
         writes[slot] = writeGuard
-        if entry.amountCents > 0 { readError = nil } // its payback choices read succeeded
     }
 
     private func load() async {

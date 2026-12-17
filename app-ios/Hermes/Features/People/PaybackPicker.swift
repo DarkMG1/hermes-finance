@@ -30,10 +30,11 @@ extension AppModel {
 
     /// Tags a payback to a person. True when there is a choice to make: show `PaybackPicker` instead, it tags on save.
     /// Throws `PaybackChoicesUnavailable` when the read fails, so callers don't treat it as a write.
-    func tagPayback(_ target: PaybackTarget, idempotencyKey: String) async throws -> Bool {
+    func tagPayback(_ target: PaybackTarget, idempotencyKey: String, choicesRead: () -> Void = {}) async throws -> Bool {
         guard let client else { return false }
         let choices: PaybackChoices?
         do { choices = try await paybackChoices(target) } catch { throw PaybackChoicesUnavailable(message: errorMessage(error)) }
+        choicesRead()
         if let choices, !choices.linked.isEmpty
             || PaybackFill.hasChoice(choices.items, paybackCents: choices.cents(payback: target.paybackCents)) { return true }
         if let lineId = target.lineId {
