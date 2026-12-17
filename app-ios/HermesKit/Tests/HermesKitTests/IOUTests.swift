@@ -80,12 +80,25 @@ private func loadResult<T: Sendable>(_ value: T, cached: Bool = false) -> Loaded
     var reopened = RepaymentState()
     reopened.loaded(loadResult(rows, cached: true))
     #expect(reopened.suggestions.isEmpty)
-    #expect(reopened.readError != nil)
+    #expect(reopened.readError == nil)
     reopened.loaded(loadResult(rows))
     #expect(reopened.suggestions.map(\.id) == ["txn-5"])
     #expect(reopened.readError == nil)
     reopened.loaded(loadResult(rows, cached: true))
     #expect(reopened.suggestions.isEmpty)
+}
+
+@Test func cachedIOUReadsClearRefreshErrorsButKeepAnUnconfirmedWrite() {
+    var state = RepaymentState()
+    let attempt = state.begin("settings", choice: "a1")
+    state.failed("settings", choice: "a1", attempt: attempt, error: timeout, message: timeout.message)
+    state.readFailed("Can't load suggestions")
+    state.settingsReadError = "Can't load settings"
+    state.loaded(loadResult([], cached: true))
+    state.loadedSettings(loadResult(PeopleSettings(repaymentAccountId: "a1"), cached: true))
+    #expect(state.readError == nil)
+    #expect(state.settingsReadError == nil)
+    #expect(state.message("settings") != nil)
 }
 
 private let timeout = ClientError.transport("Offline")
@@ -154,7 +167,27 @@ private let rejection = ClientError.api(status: 400, body: APIErrorBody(code: "I
     _ = state.begin("txn-5", choice: "person-2")
     state.choicesRead("txn-5")
     state.finished("txn-5", needsPicker: true)
+    let refresh = state.cancelPicker("txn-5", writes: WriteGuard())
+    #expect(!refresh)
     #expect(state.message("txn-5") == nil)
+    #expect(state.suggestions.map(\.id) == ["txn-5"])
+}
+
+@Test func closingPickerAfterALostSaveReplyHidesTheOriginalConfirmUntilRefresh() throws {
+    var state = RepaymentState()
+    let rows = try decode([RepaymentSuggestion].self, "people-suggestions")
+    state.loaded(loadResult(rows))
+    #expect(state.suggestions.first?.personId == "person-1")
+    _ = state.begin("txn-5", choice: "person-2")
+    state.finished("txn-5", needsPicker: true)
+    var writes = WriteGuard()
+    writes.didFail(timeout)
+    let refresh = state.cancelPicker("txn-5", writes: writes)
+    #expect(refresh)
+    #expect(state.suggestions.isEmpty)
+    state.loaded(loadResult(rows, cached: true))
+    #expect(state.suggestions.isEmpty)
+    state.loaded(loadResult(rows))
     #expect(state.suggestions.map(\.id) == ["txn-5"])
 }
 
@@ -202,7 +235,7 @@ func cachedSettingsCannotReplaceASuccessfulSave(choice: String) {
     var state = RepaymentState()
     state.loadedSettings(loadResult(original, cached: true))
     #expect(state.settings == original)
-    #expect(state.settingsReadError != nil)
+    #expect(state.settingsReadError == nil)
     _ = state.begin("settings", choice: choice)
     state.confirmedSettings(saved)
     state.finished("settings")
@@ -210,7 +243,7 @@ func cachedSettingsCannotReplaceASuccessfulSave(choice: String) {
     #expect(state.settingsReadError == nil)
     state.loadedSettings(loadResult(original, cached: true))
     #expect(state.settings == saved)
-    #expect(state.settingsReadError != nil)
+    #expect(state.settingsReadError == nil)
     state.loadedSettings(loadResult(original))
     #expect(state.settings == original)
     #expect(state.settingsReadError == nil)

@@ -77,12 +77,19 @@ public struct RepaymentState: Sendable {
 
     public mutating func loadedSettings(_ result: Loaded<PeopleSettings>) {
         if result.fromCache {
-            settingsReadError = "Couldn't refresh the repayment account."
+            settingsReadError = nil
             if settings == nil { settings = result.value }
             return
         }
         confirmedSettings(result.value)
         if retries["settings"]?.choice == (result.value.repaymentAccountId ?? "") { finished("settings") }
+    }
+
+    public mutating func cancelPicker(_ row: String, writes: WriteGuard) -> Bool {
+        // After a lost reply, Confirm could retag the deposit and drop its new link.
+        guard writes.unresolved else { return false }
+        finished(row)
+        return true
     }
 
     public mutating func finished(_ row: String, needsPicker: Bool = false) {
@@ -99,12 +106,12 @@ public struct RepaymentState: Sendable {
     }
 
     public mutating func loaded(_ result: Loaded<[RepaymentSuggestion]>) {
+        readError = nil
         // Confirming a cached suggestion can undo a link saved on a previous visit.
         if result.fromCache {
-            readFailed("Couldn't refresh possible repayments.")
+            suggestions = []
             return
         }
-        readError = nil
         suggestions = result.value
         for id in errors.keys where id != "settings" && !suggestions.contains(where: { $0.id == id }) {
             errors[id] = nil

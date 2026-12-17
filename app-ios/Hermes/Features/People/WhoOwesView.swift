@@ -17,9 +17,11 @@ struct WhoOwesView: View {
             // swiftlint:disable:next multiple_closures_with_trailing_closure
             LoadingContent(state: state, retry: { Task { await load() } }) { loaded in
                 LastUpdated(loaded: loaded)
-                InlineError(message: repayments.readError)
-                if let message = repayments.settingsReadError, message != repayments.readError {
-                    InlineError(message: message)
+                if !loaded.fromCache {
+                    InlineError(message: repayments.readError)
+                    if let message = repayments.settingsReadError, message != repayments.readError {
+                        InlineError(message: message)
+                    }
                 }
                 if !repayments.suggestions.isEmpty {
                     Card {
@@ -60,10 +62,12 @@ struct WhoOwesView: View {
             }
         }
         .sheet(item: $paying) { target in
-            PaybackPicker(target: target) {
+            PaybackPicker(target: target, onCancel: { writes in
+                if repayments.cancelPicker(target.transactionId, writes: writes) { Task { await load() } }
+            }, onDone: {
                 repayments.finished(target.transactionId)
                 await load()
-            }
+            })
         }
     }
 

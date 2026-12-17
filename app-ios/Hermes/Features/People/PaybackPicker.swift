@@ -52,6 +52,7 @@ struct PaybackPicker: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let target: PaybackTarget
+    var onCancel: ((WriteGuard) -> Void)?
     let onDone: () async -> Void
     @State private var choices: PaybackChoices?
     @State private var selected: Set<String> = []
@@ -63,7 +64,7 @@ struct PaybackPicker: View {
 
     var body: some View {
         Sheet(title: "Paying back what?", canSave: choices != nil, busy: busy, unresolved: writes.unresolved,
-              onCancel: { dismiss() }, onSave: { Task { await save() } }) { // swiftlint:disable:this multiple_closures_with_trailing_closure
+              onCancel: { onCancel?(writes); dismiss() }, onSave: { Task { await save() } }) { // swiftlint:disable:this multiple_closures_with_trailing_closure
             InlineError(message: error)
             if let choices {
                 let fills = Dictionary(PaybackFill.amounts(choices.items, selected: selected, paybackCents: cents)
