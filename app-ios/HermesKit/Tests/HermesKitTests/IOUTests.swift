@@ -58,6 +58,44 @@ private func item(_ id: String, left: Int, total: Int? = nil, date: String = "20
     #expect(PaybackFill.amounts(many, selected: Set(many.map(\.id)), paybackCents: 1000).count == PaybackFill.maxItems)
 }
 
+@Test func repaymentErrorsStayWithTheFailedRowAcrossReadsAndOtherWrites() throws {
+    var state = RepaymentState()
+    let rows = try decode([RepaymentSuggestion].self, "people-suggestions")
+    state.loaded(rows)
+    state.writeErrors["txn-5"] = "Couldn't confirm. Try again."
+    state.writeErrors["txn-6"] = "Rejected"
+    state.readError = "Offline"
+    state.succeeded("txn-6")
+    #expect(state.readError == "Offline")
+    #expect(state.writeErrors["txn-5"] == "Couldn't confirm. Try again.")
+    #expect(state.suggestions.map(\.id) == ["txn-5"])
+    state.writeErrors["settings"] = "Rejected"
+    state.loaded(rows)
+    #expect(state.readError == nil)
+    #expect(state.writeErrors["txn-5"] == "Couldn't confirm. Try again.")
+    state.loaded([])
+    #expect(state.writeErrors == ["settings": "Rejected"])
+}
+
+@Test func exhaustedPaybackHasNoChoiceEvenWithSeveralOpenItems() {
+    let items = [item("a", left: 1), item("b", left: 2)]
+    #expect(!PaybackFill.hasChoice(items, paybackCents: 0))
+    #expect(PaybackFill.reachable(items, selected: ["a|", "b|"], paybackCents: 0).isEmpty)
+}
+
+@Test func repaymentRetryKeyExpiresAfterAnotherChoiceSucceedsOnThatRow() {
+    var state = RepaymentState()
+    var first = WriteGuard()
+    first.didFail(ClientError.transport("Offline"))
+    state.writes["settings", default: [:]]["a1"] = first
+    state.writeErrors["settings"] = "Couldn't confirm. Try again."
+    state.succeeded("txn-5")
+    #expect(state.writes["settings"]?["a1"]?.key == first.key)
+    state.succeeded("settings")
+    #expect(state.writes["settings"]?["a1"] == nil)
+    #expect(state.writeErrors.isEmpty)
+}
+
 @Test func noChoiceForOneItemOrAPaybackThatClearsThemAll() {
     #expect(!PaybackFill.hasChoice([], paybackCents: 100))
     #expect(!PaybackFill.hasChoice([item("a", left: 500)], paybackCents: 100))
@@ -76,6 +114,19 @@ private func item(_ id: String, left: Int, total: Int? = nil, date: String = "20
     let items = [item("a", left: 1000, date: "2026-03-01"), item("b", left: 2000, date: "2026-03-02"), item("c", left: 3000, date: "2026-03-03")]
     let filled = PaybackFill.amounts(items, selected: ["c|", "a|", "b|"], paybackCents: 2500)
     #expect(filled == [PaybackItem(transactionId: "a", lineId: nil, amountCents: 1000), PaybackItem(transactionId: "b", lineId: nil, amountCents: 1500)])
+}
+
+@Test func splitPaybackKeepsLineIdentityAndIgnoresStaleSelections() {
+    let items = ["L1", "L2"].map {
+        OpenItem(transactionId: "split", lineId: $0, date: "2024-02-29", payee: "Synthetic Moss",
+                 totalCents: 1_000_000_000, leftCents: 7, hasReceipt: false, paybacks: [])
+    }
+    let selected: Set<String> = ["split|", "split|L2", "split|gone"]
+    #expect(PaybackFill.reachable(items, selected: selected, paybackCents: 5) == ["split|L2"])
+    #expect(PaybackFill.amounts(items, selected: selected, paybackCents: 5) == [
+        PaybackItem(transactionId: "split", lineId: "L2", amountCents: 5)
+    ])
+    #expect(PaybackFill.amounts(items, selected: selected, paybackCents: -1).isEmpty)
 }
 
 @Test func amountsFromTheServerListFillOldestFirstEvenWhenTheExactMatchIsNewest() {

@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { randomUUID } from 'node:crypto';
-import { CreatePersonBody, ForgiveBody, ListPeopleQuery, PatchPersonBody, PaybackBody, PaybackQuery, PeopleSettings, type PaybackChoices } from '@hermes/shared';
+import { CreatePersonBody, ForgiveBody, ListPeopleQuery, PatchPersonBody, PaybackBody, PaybackQuery, PeopleSettings } from '@hermes/shared';
 import type { Deps } from '../deps.ts';
 import { localDay } from '../days.ts';
 import { ApiError } from '../errors.ts';
@@ -9,7 +9,7 @@ import { idempotentWrite } from '../idempotency.ts';
 import { REIMBURSEMENT } from '../cashflow.ts';
 import { memberships } from '../recurring.ts';
 import { TXN_COLS, assertCategoryExists, getTransaction, lookups, rowToTransaction, type TxnRow } from '../ledger.ts';
-import { dropLinks, entryKey, openItems, personEntries, personLinks, receiptIds, settle, settlePerson } from '../ious.ts';
+import { INSERT_LINK, dropLinks, entryKey, linkOrder, openItems, personEntries, personLinks, receiptIds, settle, settlePerson, type Link } from '../ious.ts';
 import { assertPersonTaggable, getPerson, listPeople, peopleSettings, suggestions } from '../people.ts';
 
 export function peopleRoutes(app: FastifyInstance, deps: Deps): void {
@@ -25,7 +25,7 @@ export function peopleRoutes(app: FastifyInstance, deps: Deps): void {
         OR EXISTS (SELECT 1 FROM split_lines sl JOIN categories c ON c.id = sl.category_id WHERE sl.transaction_id = t.id AND ${REIMBURSEMENT}))
       ORDER BY date DESC, created_at DESC, rowid DESC`).all() as TxnRow[];
     const l = lookups(db, rows, memberships(db, localDay(deps.now())));
-    const cats = new Set((db.prepare(`SELECT id FROM categories c WHERE ${REIMBURSEMENT}`).all() as { id: string }[]).map((c) => c.id));
+    const cats = new Set(db.prepare(`SELECT id FROM categories c WHERE ${REIMBURSEMENT}`).pluck().all());
     // one entry per unsplit row or per split line in the category
     return { rows: rows.map((r) => rowToTransaction(r, l)).flatMap((transaction) => (transaction.splitLines.length
       ? transaction.splitLines.filter((sl) => cats.has(sl.categoryId ?? '')).map((sl) => sl.id) : [null]).map((lineId) => ({ transaction, lineId }))) };
@@ -43,22 +43,23 @@ export function peopleRoutes(app: FastifyInstance, deps: Deps): void {
 
   app.post<{ Params: { id: string } }>('/v1/people/:id/forgive', async (req, reply) => {
     const body = parseBody(ForgiveBody, req.body);
-    assertOwnerDate(body.date, localDay(deps.now()));
     const r = idempotentWrite(deps, req, () => {
-      const detail = getPerson(db, req.params.id);
-      if (!detail) throw new ApiError(404, 'NOT_FOUND', 'person not found');
-      // positive: forgive what they owe; negative: write off what the owner owes them or what they overpaid
-      const owed = detail.person.balanceCents;
+      const name = db.prepare('SELECT name FROM people WHERE id = ?').pluck().get(req.params.id) as string | undefined;
+      if (name === undefined) throw new ApiError(404, 'NOT_FOUND', 'person not found');
+      assertOwnerDate(body.date, localDay(deps.now()));
+      const entries = personEntries(db, req.params.id);
+      const owed = entries.reduce((sum, t) => sum - t.amount, 0);
       if (owed === 0) throw new ApiError(409, 'NOTHING_OWED', 'nothing is owed either way');
       if (body.amountCents > Math.abs(owed)) throw new ApiError(400, 'INVALID_REQUEST', 'amountCents: more than the balance', 'amountCents');
       const sign = Math.sign(owed);
-      // the owner owes them only for rows they paid: the write-off lowers the newest one's spending; any overpayment in it goes to Gifts
-      const entries = personEntries(db, req.params.id);
-      const { credit } = settle(entries, personLinks(db, entries));
-      const rest = entries.filter((t) => (credit.get(entryKey(t.transaction_id, t.line_id)) ?? 0) > 0);
-      const last = sign < 0 && rest.length && rest.every((t) => t.paid_by) ? rest.at(-1) : undefined;
-      let categoryId = body.categoryId ?? (last ? db.prepare(`SELECT c.id FROM transactions t JOIN categories c ON c.id = t.category_id
-        WHERE t.id = ? AND c.is_income = 0 AND c.is_transfer = 0`).pluck().get(last.transaction_id) as string | undefined : undefined) ?? null;
+      let categoryId = body.categoryId;
+      if (!categoryId && owed < 0) {
+        const { credit } = settle(entries, personLinks(db, entries));
+        const rest = entries.filter((t) => credit.get(entryKey(t.transaction_id, t.line_id)));
+        const last = rest.at(-1);
+        if (last && rest.every((t) => t.paid_by)) categoryId = db.prepare(`SELECT c.id FROM transactions t JOIN categories c ON c.id = t.category_id
+          WHERE t.id = ? AND c.is_income = 0 AND c.is_transfer = 0`).pluck().get(last.transaction_id) as string | undefined;
+      }
       if (categoryId) assertCategoryExists(db, categoryId, 'categoryId');
       else {
         categoryId = (db.prepare("SELECT id FROM categories WHERE lower(name) = 'gifts'").pluck().get() as string | undefined) ?? randomUUID();
@@ -69,7 +70,7 @@ export function peopleRoutes(app: FastifyInstance, deps: Deps): void {
       const id = randomUUID();
       const now = deps.now().toISOString();
       db.prepare(`INSERT INTO transactions (id, account_id, source, date, amount_cents, bank_description, payee, notes, forgiven, created_at, updated_at)
-        VALUES (?, 'manual', 'manual', ?, 0, '', ?, ?, 1, ?, ?)`).run(id, body.date, `${sign > 0 ? 'Forgave' : 'Called it even with'} ${detail.person.name}`,
+        VALUES (?, 'manual', 'manual', ?, 0, '', ?, ?, 1, ?, ?)`).run(id, body.date, `${sign > 0 ? 'Forgave' : 'Called it even with'} ${name}`,
         body.notes ?? null, now, now);
       // opposite-sign lines on a $0 row: writeSplit's same-sign check would refuse them
       const line = db.prepare('INSERT INTO split_lines (id, transaction_id, amount_cents, category_id, person_id) VALUES (?, ?, ?, ?, ?)');
@@ -94,7 +95,7 @@ export function peopleRoutes(app: FastifyInstance, deps: Deps): void {
         db.prepare("INSERT INTO settings (key, value) VALUES ('repayment_account_id', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
           .run(body.repaymentAccountId);
       }
-      return { status: 200, body: peopleSettings(db) };
+      return { status: 200, body };
     });
     return reply.code(r.status).send(r.body);
   });
@@ -111,7 +112,7 @@ export function peopleRoutes(app: FastifyInstance, deps: Deps): void {
       const id = randomUUID();
       db.prepare('INSERT INTO people (id, name, match_text, created_at) VALUES (?, ?, ?, ?)')
         .run(id, body.name, body.matchText ?? null, deps.now().toISOString());
-      return { status: 201, body: getPerson(db, id)!.person };
+      return { status: 201, body: { id, name: body.name, matchText: body.matchText ?? null, archived: false, balanceCents: 0 } };
     });
     return reply.code(r.status).send(r.body);
   });
@@ -124,69 +125,61 @@ export function peopleRoutes(app: FastifyInstance, deps: Deps): void {
       if (body.archived && current.person.balanceCents !== 0) {
         throw new ApiError(409, 'PERSON_HAS_BALANCE', 'archive a person once they are settled up', 'archived');
       }
-      const sets: string[] = [];
-      const args: unknown[] = [];
-      if (body.name !== undefined) { sets.push('name = ?'); args.push(body.name); }
-      if (body.matchText !== undefined) { sets.push('match_text = ?'); args.push(body.matchText); }
-      if (body.archived !== undefined) { sets.push('archived = ?'); args.push(body.archived ? 1 : 0); }
-      db.prepare(`UPDATE people SET ${sets.join(', ')} WHERE id = ?`).run(...args, req.params.id);
-      return { status: 200, body: getPerson(db, req.params.id)!.person };
+      const person = { ...current.person, ...body };
+      db.prepare('UPDATE people SET name = ?, match_text = ?, archived = ? WHERE id = ?')
+        .run(person.name, person.matchText, Number(person.archived), person.id);
+      return { status: 200, body: person };
     });
     return reply.code(r.status).send(r.body);
   });
 
-  /** The deposit (or one positive split line) as a payback: what it must be, and its entry key. */
-  const paybackTarget = (id: string, lineId: string | null | undefined) => {
+  const paybackTarget = (id: string, { personId, lineId = null }: Pick<PaybackBody, 'personId' | 'lineId'>) => {
     const txn = getTransaction(db, id, localDay(deps.now()));
     if (!txn) throw new ApiError(404, 'NOT_FOUND', 'transaction not found');
     if (txn.forgiven) throw new ApiError(409, 'FORGIVENESS_LOCKED', 'delete the forgiveness to change it');
     if (txn.splitLines.length && !lineId) throw new ApiError(409, 'SPLIT_TRANSACTION', 'tag a split transaction through its lines', 'lineId');
-    const line = lineId ? txn.splitLines.find((l) => l.id === lineId) : undefined;
-    if (lineId && !line) throw new ApiError(404, 'NOT_FOUND', 'split line not found');
-    if ((line?.amountCents ?? txn.amountCents) <= 0 || txn.paidByPersonId) throw new ApiError(400, 'INVALID_REQUEST', 'personId: a payback is money in', 'personId');
-    return { txn, lineId: line?.id ?? null, cents: line?.amountCents ?? txn.amountCents, personId: line ? line.personId : txn.personId };
+    const target = lineId ? txn.splitLines.find((l) => l.id === lineId) : txn;
+    if (!target) throw new ApiError(404, 'NOT_FOUND', 'split line not found');
+    if (target.amountCents <= 0 || txn.paidByPersonId) throw new ApiError(400, 'INVALID_REQUEST', 'personId: a payback is money in', 'personId');
+    const settled = settlePerson(db, personId, entryKey(id, lineId));
+    return { id, lineId, personId: target.personId, settled, capacityCents: Math.max(0, target.amountCents - settled.shortCents) };
   };
 
   app.get<{ Params: { id: string } }>('/v1/transactions/:id/payback', async (req) => {
     const q = parseBody(PaybackQuery, req.query);
-    const t = paybackTarget(req.params.id, q.lineId);
-    const key = entryKey(t.txn.id, t.lineId);
-    const linked = (db.prepare('SELECT item_transaction_id AS transactionId, item_line_id AS lineId, amount_cents AS amountCents FROM iou_links WHERE payback_transaction_id = ? AND payback_line_id IS ? ORDER BY created_at, id')
-      .all(t.txn.id, t.lineId) as PaybackChoices['linked']);
-    const s = settlePerson(db, q.personId, key);
-    return { items: openItems(s, receiptIds(db)), linked: t.personId === q.personId ? linked : [], capacityCents: Math.max(0, t.cents - s.shortCents) };
+    const t = paybackTarget(req.params.id, q);
+    const linked = t.personId === q.personId ? (db.prepare('SELECT * FROM iou_links WHERE payback_transaction_id = ? AND payback_line_id IS ?')
+      .all(t.id, t.lineId) as Link[]).sort(linkOrder).map((k) => ({ transactionId: k.item_transaction_id, lineId: k.item_line_id, amountCents: k.amount_cents })) : [];
+    return { items: openItems(t.settled, receiptIds(db)), linked, capacityCents: t.capacityCents };
   });
 
   app.put<{ Params: { id: string } }>('/v1/transactions/:id/payback', async (req, reply) => {
     const body = parseBody(PaybackBody, req.body);
     const r = idempotentWrite(deps, req, () => {
-      const t = paybackTarget(req.params.id, body.lineId);
-      assertPersonTaggable(db, body.personId, 'personId', t.txn.id);
-      const s = settlePerson(db, body.personId, entryKey(t.txn.id, t.lineId));
-      const open = new Map(openItems(s, new Set()).map((i) => [entryKey(i.transactionId, i.lineId), i]));
-      const seen = new Set<string>();
+      const t = paybackTarget(req.params.id, body);
+      assertPersonTaggable(db, body.personId, 'personId', t.id);
       body.items.forEach((it, i) => {
         const k = entryKey(it.transactionId, it.lineId ?? null);
-        if (!open.has(k) || seen.has(k)) throw new ApiError(400, 'INVALID_REQUEST', `items.${i}.transactionId: not an open item of this person`, `items.${i}.transactionId`);
-        seen.add(k);
-        if (it.amountCents > open.get(k)!.leftCents) throw new ApiError(400, 'INVALID_REQUEST', `items.${i}.amountCents: more than is left`, `items.${i}.amountCents`);
+        const item = t.settled.items.get(k);
+        if (!item?.leftCents) throw new ApiError(400, 'INVALID_REQUEST', `items.${i}.transactionId: not an open item of this person`, `items.${i}.transactionId`);
+        if (it.amountCents > item.leftCents) throw new ApiError(400, 'INVALID_REQUEST', `items.${i}.amountCents: more than is left`, `items.${i}.amountCents`);
+        t.settled.items.delete(k);
       });
-      if (body.items.reduce((sum, it) => sum + it.amountCents, 0) > t.cents - s.shortCents) throw new ApiError(400, 'INVALID_REQUEST', 'items: more than the payback', 'items');
+      if (body.items.reduce((sum, it) => sum + it.amountCents, 0) > t.capacityCents) throw new ApiError(400, 'INVALID_REQUEST', 'items: more than the payback', 'items');
       const now = deps.now().toISOString();
       // tag exactly like the person PATCH: the person clears the category and the owner decided
       if (t.lineId) {
         db.prepare('UPDATE split_lines SET person_id = ?, category_id = NULL WHERE id = ?').run(body.personId, t.lineId);
-        db.prepare('UPDATE transactions SET updated_at = ? WHERE id = ?').run(now, t.txn.id);
+        db.prepare('UPDATE transactions SET updated_at = ? WHERE id = ?').run(now, t.id);
       } else {
-        db.prepare('UPDATE transactions SET person_id = ?, category_id = NULL, category_owner_set = 1, updated_at = ? WHERE id = ?').run(body.personId, now, t.txn.id);
+        db.prepare('UPDATE transactions SET person_id = ?, category_id = NULL, category_owner_set = 1, updated_at = ? WHERE id = ?').run(body.personId, now, t.id);
       }
       // a new person drops both sides (a bank sign flip can leave links where this row was the item); else only its own paybacks
-      if (t.personId !== body.personId) dropLinks(db, t.txn.id, t.lineId);
-      db.prepare('DELETE FROM iou_links WHERE payback_transaction_id = ? AND payback_line_id IS ?').run(t.txn.id, t.lineId);
-      const ins = db.prepare(`INSERT INTO iou_links (id, payback_transaction_id, payback_line_id, item_transaction_id, item_line_id, amount_cents, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)`);
-      body.items.forEach((it, i) => ins.run(randomUUID(), t.txn.id, t.lineId, it.transactionId, it.lineId ?? null, it.amountCents, `${now}#${String(i).padStart(2, '0')}`));
-      return { status: 200, body: getTransaction(db, t.txn.id, localDay(deps.now())) };
+      if (t.personId !== body.personId) dropLinks(db, t.id, t.lineId);
+      else db.prepare('DELETE FROM iou_links WHERE payback_transaction_id = ? AND payback_line_id IS ?').run(t.id, t.lineId);
+      const ins = db.prepare(INSERT_LINK);
+      body.items.forEach((it, i) => ins.run(randomUUID(), t.id, t.lineId, it.transactionId, it.lineId ?? null, it.amountCents, `${now}#${String(i).padStart(2, '0')}`));
+      return { status: 200, body: getTransaction(db, t.id, localDay(deps.now())) };
     });
     return reply.code(r.status).send(r.body);
   });

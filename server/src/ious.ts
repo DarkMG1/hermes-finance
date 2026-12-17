@@ -1,8 +1,7 @@
 import type { OpenItem } from '@hermes/shared';
 import type { Db } from './db.ts';
 
-// Every live amount between the owner and a person: split lines and unsplit transactions tagged with them, and manual rows they paid.
-// Money out (negative) raises what they owe; money in, and a row they paid (its share counted as positive), lowers it.
+// Rows they paid count as credit, the opposite sign of the spending entry.
 export const TAGGED = `
   SELECT sl.person_id AS person_id, t.id AS transaction_id, sl.id AS line_id, t.date AS date,
          COALESCE(sl.payee, t.payee, t.merchant_name, t.bank_description) AS payee, sl.amount_cents AS amount, 0 AS paid_by,
@@ -21,7 +20,7 @@ export const TAGGED = `
 
 export type Tagged = { person_id: string; transaction_id: string; line_id: string | null; date: string; payee: string; amount: number; paid_by: number; created_at: string; row_order: number; forgiven: number };
 export type Link = { id: string; payback_transaction_id: string; payback_line_id: string | null; item_transaction_id: string; item_line_id: string | null; amount_cents: number; created_at: string };
-export type ItemState = { entry: Tagged; leftCents: number; paybacks: { transactionId: string; lineId: string | null; date: string; amountCents: number }[] };
+export type ItemState = { entry: Tagged; leftCents: number; paybacks: OpenItem['paybacks'] };
 /** shortCents: written-off credit that unlinked credit could not cover (the payback picker's capacity cut); credit: what each credit has left. */
 export type Settled = { items: Map<string, ItemState>; paidBack: Map<string, { transactionId: string; lineId: string | null; amountCents: number }[]>;
   shortCents: number; credit: Map<string, number> };
@@ -29,6 +28,9 @@ export type Settled = { items: Map<string, ItemState>; paidBack: Map<string, { t
 export const entryKey = (txn: string, line: string | null): string => `${txn}|${line ?? ''}`;
 const isItem = (t: Tagged) => t.amount < 0 && !t.paid_by && !t.forgiven;
 const isPayback = (t: Tagged) => t.amount > 0 && !t.paid_by && !t.forgiven;
+// Existing links have two-digit suffixes through #99, then #100.
+const byTime = new Intl.Collator('en', { numeric: true });
+export const linkOrder = (a: Link, b: Link) => byTime.compare(a.created_at, b.created_at) || a.id.localeCompare(b.id);
 
 // two links from one payback to one item (lines collapsed by a split rewrite) report as one
 const add = <T extends { transactionId: string; lineId: string | null; amountCents: number }>(list: T[], e: T) => {
@@ -36,26 +38,9 @@ const add = <T extends { transactionId: string; lineId: string | null; amountCen
   if (prior) prior.amountCents += e.amountCents; else list.push(e);
 };
 
-/** One person's open items, computed on every read like the balance: links first (capped by what each side has left),
- * then every credit's unapplied money settles the oldest open items, unlinked paybacks only with fifo. Sum of leftCents = max(balance, 0) with fifo. */
-export function settle(entries: Tagged[], links: Link[], fifo = true): Settled {
+function applyLinks(entries: Tagged[], byPayback: Map<string, Link[]>, credit: Map<string, number>) {
   const items = new Map<string, ItemState>();
   for (const t of entries) if (isItem(t)) items.set(entryKey(t.transaction_id, t.line_id), { entry: t, leftCents: -t.amount, paybacks: [] });
-  const credit = new Map(entries.filter((t) => t.amount > 0).map((t) => [entryKey(t.transaction_id, t.line_id), t.amount]));
-  const byPayback = Map.groupBy([...links].sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id)),
-    (k) => entryKey(k.payback_transaction_id, k.payback_line_id));
-  // a write-off of what the owner owes (a forgiven negative line) takes up the leftover credit before any link or item, whatever its date:
-  // unlinked credit oldest first, then (only with fifo) linked credit
-  let short = -entries.reduce((s, t) => s + (t.amount < 0 && t.forgiven && !t.paid_by ? t.amount : 0), 0);
-  let shortCents = 0;
-  for (const linked of fifo ? [false, true] : [false]) {
-    for (const [k, c] of credit) {
-      const take = Math.min(short, linked ? c : Math.max(0, c - (byPayback.get(k) ?? []).reduce((s, x) => s + x.amount_cents, 0)));
-      credit.set(k, c - take);
-      short -= take;
-    }
-    if (!linked) shortCents = short;
-  }
   const paidBack: Settled['paidBack'] = new Map();
   for (const p of entries.filter(isPayback)) {
     const pk = entryKey(p.transaction_id, p.line_id);
@@ -70,19 +55,43 @@ export function settle(entries: Tagged[], links: Link[], fifo = true): Settled {
       add(paidBack.get(pk)!, { transactionId: item.entry.transaction_id, lineId: item.entry.line_id, amountCents: cents });
     }
   }
-  const open = [...items.values()];
+  return { items, paidBack };
+}
+
+export function settle(entries: Tagged[], links: Link[], fifo = true): Settled {
+  const credit = new Map(entries.filter((t) => t.amount > 0).map((t) => [entryKey(t.transaction_id, t.line_id), t.amount]));
+  const byPayback = Map.groupBy(links.toSorted(linkOrder), (k) => entryKey(k.payback_transaction_id, k.payback_line_id));
+  let short = entries.reduce((s, t) => t.amount < 0 && t.forgiven && !t.paid_by ? s - t.amount : s, 0);
+  const absorb = (available: Map<string, number>) => {
+    for (const [k, cents] of available) {
+      if (!short) break;
+      const take = Math.min(short, cents);
+      credit.set(k, credit.get(k)! - take);
+      short -= take;
+    }
+  };
+  // A changed or missing charge can leave part of a saved link available for the write-off.
+  const unlinked = short && links.length ? new Map(credit) : credit;
+  if (unlinked !== credit) applyLinks(entries, byPayback, unlinked);
+  absorb(unlinked);
+  const shortCents = short;
+  if (fifo && short) absorb(credit);
+  const { items, paidBack } = applyLinks(entries, byPayback, credit);
+  const open = items.values();
+  let item = open.next().value;
   // forgiveness is spent first, so credit left over (what the owner owes) sits on real money: a row they paid or a payback
   for (const t of entries.toSorted((a, b) => b.forgiven - a.forgiven)) {
-    if (!fifo && isPayback(t)) continue;
+    if (!item) break;
+    if (t.amount <= 0 || (!fifo && isPayback(t))) continue;
     const k = entryKey(t.transaction_id, t.line_id);
-    let rest = credit.get(k) ?? 0;
-    for (const item of open) {
-      if (rest <= 0) break;
+    let rest = credit.get(k)!;
+    while (item && rest > 0) {
       const cents = Math.min(rest, item.leftCents);
       item.leftCents -= cents;
       rest -= cents;
+      if (!item.leftCents) item = open.next().value;
     }
-    if (credit.has(k)) credit.set(k, rest);
+    credit.set(k, rest);
   }
   return { items, paidBack, shortCents, credit };
 }
@@ -97,16 +106,13 @@ export function personLinks(db: Db, entries: Tagged[]): Link[] {
   return db.prepare('SELECT * FROM iou_links WHERE payback_transaction_id IN (SELECT value FROM json_each(?))').all(ids) as Link[];
 }
 
-/** without: an entryKey settled as if it weren't in the ledger (the payback being edited). Then other paybacks count by their links
- * only: explicit links override FIFO, so an unlinked payback never closes an item this one may link (R2). Credit that can't be linked
- * (a row they paid, a forgiveness) still settles the oldest items. */
+// Editing a payback excludes it and skips FIFO for other paybacks so explicit links can override FIFO.
 export function settlePerson(db: Db, personId: string, without?: string): Settled {
   const entries = personEntries(db, personId).filter((t) => entryKey(t.transaction_id, t.line_id) !== without);
   return settle(entries, personLinks(db, entries), without === undefined);
 }
 
-export const receiptIds = (db: Db): Set<string> =>
-  new Set((db.prepare('SELECT transaction_id AS id FROM receipts').all() as { id: string }[]).map((r) => r.id));
+export const receiptIds = (db: Db) => new Set(db.prepare('SELECT transaction_id FROM receipts').pluck().all() as string[]);
 
 export function openItems(s: Settled, receipts: Set<string>): OpenItem[] {
   return [...s.items.values()].filter((i) => i.leftCents > 0).map(({ entry: t, leftCents, paybacks }) => ({
@@ -115,7 +121,9 @@ export function openItems(s: Settled, receipts: Set<string>): OpenItem[] {
   }));
 }
 
-/** R6: a row's person changed, so it no longer pays or is paid by its old links. */
+export const INSERT_LINK = `INSERT INTO iou_links (id, payback_transaction_id, payback_line_id, item_transaction_id, item_line_id, amount_cents, created_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?)`;
+
 export function dropLinks(db: Db, txnId: string, lineId: string | null): void {
   db.prepare(`DELETE FROM iou_links WHERE (payback_transaction_id = ? AND payback_line_id IS ?) OR (item_transaction_id = ? AND item_line_id IS ?)`)
     .run(txnId, lineId, txnId, lineId);
@@ -125,43 +133,46 @@ type Line = { id: string; p: string | null; a: number };
 /** pos: the old line's index (ORDER BY id), null when unsplit; rank: its index among the `peers` lines with the same person and sign. */
 export type Captured = { link: Link; side: 'payback' | 'item'; personId: string | null; sign: number; pos: number | null; rank: number; peers: number };
 
-const linesOf = (db: Db, txnId: string) =>
-  db.prepare('SELECT id, person_id AS p, amount_cents AS a FROM split_lines WHERE transaction_id = ? ORDER BY id').all(txnId) as Line[];
-const alike = (l: { p: string | null; a: number }) => (x: { p: string | null; a: number } | undefined) => x?.p === l.p && Math.sign(x.a) === Math.sign(l.a);
+const targets = (db: Db, id: string) => ({
+  row: db.prepare('SELECT id, person_id AS p, amount_cents AS a FROM transactions WHERE id = ?').get(id) as Line | undefined,
+  lines: db.prepare('SELECT id, person_id AS p, amount_cents AS a FROM split_lines WHERE transaction_id = ? ORDER BY id').all(id) as Line[],
+});
+const alike = (p: string | null, sign: number) => (x?: Line) => x?.p === p && Math.sign(x.a) === sign;
 
 /** R3: split rewrites delete and recreate lines; remember which person (and which of their lines) each link on this transaction had. */
 export function captureLinks(db: Db, txnId: string): Captured[] {
-  const lines = linesOf(db, txnId);
-  const row = db.prepare('SELECT person_id AS p, amount_cents AS a FROM transactions WHERE id = ?').get(txnId) as { p: string | null; a: number } | undefined;
-  return (db.prepare('SELECT * FROM iou_links WHERE payback_transaction_id = ? OR item_transaction_id = ?').all(txnId, txnId) as Link[]).flatMap((link) => {
+  const links = db.prepare('SELECT * FROM iou_links WHERE payback_transaction_id = ? OR item_transaction_id = ?').all(txnId, txnId) as Link[];
+  if (!links.length) return [];
+  const { lines, row } = targets(db, txnId);
+  return links.flatMap((link) => {
     const side = link.payback_transaction_id === txnId ? 'payback' : 'item';
     const lineId = side === 'payback' ? link.payback_line_id : link.item_line_id;
     const at = lineId ? lines.find((l) => l.id === lineId) : row;
     if (!at) return [];
-    const peers = lines.filter(alike(at));
-    return [{ link, side, personId: at.p, sign: Math.sign(at.a), pos: lineId ? lines.indexOf(at as Line) : null, rank: peers.indexOf(at as Line), peers: peers.length }];
+    const sign = Math.sign(at.a);
+    const peers = lines.filter(alike(at.p, sign));
+    return [{ link, side, personId: at.p, sign, pos: lineId ? lines.indexOf(at) : null, rank: peers.indexOf(at), peers: peers.length }];
   });
 }
 
-/** Retarget each captured link: to the row if it is unsplit and has that person, else (from an unsplit row) their first line with that sign.
- * Split → split: while that person's count of same-sign lines is unchanged, the one at the same rank among them (other lines may move);
- * else the line at the same position if it still has that person and sign; else the line's person changed and the link drops (R6).
- * moved (old line id → new, from a save that sent line ids): a link follows its own line, and drops if that line went or changed person. */
+// Without line ids, rank survives a reorder only if the number of matching lines stayed the same.
 export function restoreLinks(db: Db, txnId: string, captured: Captured[], moved = new Map<string, string>()): void {
-  const row = db.prepare('SELECT person_id AS p, amount_cents AS a FROM transactions WHERE id = ?').get(txnId) as { p: string | null; a: number } | undefined;
-  const lines = linesOf(db, txnId);
+  if (!captured.length) return;
+  const { lines, row } = targets(db, txnId);
   const del = db.prepare('DELETE FROM iou_links WHERE id = ?');
-  const ins = db.prepare(`INSERT INTO iou_links (id, payback_transaction_id, payback_line_id, item_transaction_id, item_line_id, amount_cents, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)`);
+  const ins = db.prepare(INSERT_LINK);
   for (const c of captured) {
     del.run(c.link.id);
     if (!c.personId) continue;
-    const same = alike({ p: c.personId, a: c.sign });
+    const same = alike(c.personId, c.sign);
     const peers = lines.filter(same);
     const oldLine = c.side === 'payback' ? c.link.payback_line_id : c.link.item_line_id;
-    const target = moved.size ? (oldLine === null ? undefined : lines.find((l) => l.id === moved.get(oldLine) && same(l))?.id)
-      : !lines.length ? (same(row) ? null : undefined)
-      : c.pos === null ? peers[0]?.id : peers.length === c.peers ? peers[c.rank]?.id : same(lines[c.pos]) ? lines[c.pos]!.id : undefined;
+    let target: string | null | undefined;
+    if (moved.size) target = peers.find((l) => oldLine && l.id === moved.get(oldLine))?.id;
+    else if (!lines.length) target = same(row) ? null : undefined;
+    else if (c.pos === null) target = peers[0]?.id;
+    else if (peers.length === c.peers) target = peers[c.rank]?.id;
+    else if (same(lines[c.pos])) target = lines[c.pos]?.id;
     if (target === undefined) continue;
     const k = c.link;
     ins.run(k.id, k.payback_transaction_id, c.side === 'payback' ? target : k.payback_line_id, k.item_transaction_id,

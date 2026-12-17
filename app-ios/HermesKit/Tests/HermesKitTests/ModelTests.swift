@@ -130,6 +130,12 @@ func json(_ value: some Encodable) throws -> String {
     #expect(try json(SplitLineBody(amountCents: -500, categoryId: "c", notes: nil)) == #"{"amountCents":-500,"categoryId":"c","payee":null,"personId":null}"#)
 }
 
+@Test func archivingOmitsDraftEditsAndSavingCanClearTheMatch() throws {
+    #expect(try json(PatchPersonBody(archived: true)) == #"{"archived":true}"#)
+    #expect(try json(PatchPersonBody(archived: false)) == #"{"archived":false}"#)
+    #expect(try json(PatchPersonBody(name: "Synthetic Fern", matchText: .set(nil))) == #"{"matchText":null,"name":"Synthetic Fern"}"#)
+}
+
 @Test func transactionCachedByAnOlderBuildStillDecodes() throws {
     let old = #"{"id":"t","accountId":"a","source":"manual","date":"2026-03-01","amountCents":-100,"payee":"P","bankDescription":"","#
         + #""merchantName":null,"pending":false,"categoryId":null,"notes":null,"splitLines":[]}"#
@@ -167,6 +173,12 @@ func json(_ value: some Encodable) throws -> String {
     #expect(SharedCost.evenShares(totalCents: -1000, justMineCents: 0, people: 1) == nil)
     #expect(SharedCost.evenShares(totalCents: 100, justMineCents: -1, people: 1) == nil)
     #expect(SharedCost.evenShares(totalCents: 100, justMineCents: 0, people: 0) == nil)
+}
+
+@Test func sharedCostLeavesAtLeastOneCentPerPersonAndKeepsTheRemainder() {
+    #expect(SharedCost.evenShares(totalCents: 1_000_000_000, justMineCents: 999_999_997, people: 3) == nil)
+    #expect(SharedCost.evenShares(totalCents: 1_000_000_000, justMineCents: 999_999_996, people: 3) == [999_999_997, 1, 1, 1])
+    #expect(SharedCost.yourShare(totalCents: 1_000_000_000, justMineCents: 1, justTheirsCents: 2) == 500_000_000)
 }
 
 @Test func balancePhrases() {

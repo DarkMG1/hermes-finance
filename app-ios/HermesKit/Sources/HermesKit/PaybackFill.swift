@@ -12,7 +12,7 @@ public enum PaybackFill {
 
     /// False when every answer ends the same: one item, or a payback that clears them all.
     public static func hasChoice(_ items: [OpenItem], paybackCents: Int) -> Bool {
-        items.count > 1 && items.reduce(0) { $0 + $1.leftCents } > paybackCents
+        paybackCents > 0 && items.count > 1 && items.reduce(0) { $0 + $1.leftCents } > paybackCents
     }
 
     /// The server's cap on items in one payback.
@@ -31,5 +31,25 @@ public enum PaybackFill {
     /// The ticked items Save would send: one the payback can't reach shows unticked.
     public static func reachable(_ items: [OpenItem], selected: Set<String>, paybackCents: Int) -> Set<String> {
         Set(amounts(items, selected: selected, paybackCents: paybackCents).map { "\($0.transactionId)|\($0.lineId ?? "")" })
+    }
+}
+
+public struct RepaymentState: Sendable {
+    public private(set) var suggestions: [RepaymentSuggestion] = []
+    public var readError: String?
+    public var writeErrors: [String: String] = [:]
+    public var writes: [String: [String: WriteGuard]] = [:]
+
+    public init() {}
+
+    public mutating func succeeded(_ row: String) {
+        writeErrors[row] = nil
+        writes[row] = nil
+    }
+
+    public mutating func loaded(_ rows: [RepaymentSuggestion]) {
+        suggestions = rows
+        readError = nil
+        for id in writeErrors.keys where id != "settings" && !rows.contains(where: { $0.id == id }) { succeeded(id) }
     }
 }

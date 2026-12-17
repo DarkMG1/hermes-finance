@@ -1,7 +1,6 @@
 import HermesKit
 import SwiftUI
 
-/// Add a person (person == nil) or edit one: name, how they appear on Zelle, archive once settled.
 struct PersonSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -33,14 +32,14 @@ struct PersonSheet: View {
             if let person {
                 Section {
                     if person.archived {
-                        HButton(title: "Unarchive", busy: busy) { Task { await archive(person, false) } }
+                        HButton(title: "Unarchive", busy: busy) { Task { await save(archived: false) } }
                             .disabled(writes.unresolved)
                     } else {
                         HButton(title: "Archive", kind: .destructive, busy: busy) { confirmArchive = true }
                             .disabled(person.balanceCents != 0 || writes.unresolved)
                             .confirmationDialog("Archive \(person.name)? They'll be hidden from pickers.", isPresented: $confirmArchive,
                                                 titleVisibility: .visible) {
-                                Button("Archive", role: .destructive) { Task { await archive(person, true) } }
+                                Button("Archive", role: .destructive) { Task { await save(archived: true) } }
                             }
                     }
                 } footer: {
@@ -63,42 +62,28 @@ struct PersonSheet: View {
         return trimmedName != person.name || trimmedMatch != (person.matchText ?? "")
     }
 
-    private func save() async {
-        guard let client = model.client else { return }
+    private func save(archived: Bool? = nil) async {
+        guard !busy, let client = model.client else { return }
+        let pending = archived == nil ? $writes : $archiveWrites
         busy = true
         defer { busy = false }
         do {
             let match = trimmedMatch.isEmpty ? nil : trimmedMatch
             let result: Person
             if let person {
-                result = try await client.patchPerson(id: person.id, body: PatchPersonBody(name: trimmedName, matchText: .set(match)),
-                                                      idempotencyKey: writes.key)
+                let body = archived.map { PatchPersonBody(archived: $0) } ?? PatchPersonBody(name: trimmedName, matchText: .set(match))
+                result = try await client.patchPerson(id: person.id, body: body, idempotencyKey: pending.wrappedValue.key)
             } else {
                 result = try await client.createPerson(CreatePersonBody(name: trimmedName, matchText: match), idempotencyKey: writes.key)
             }
-            writes.didSucceed()
+            pending.wrappedValue.didSucceed()
             await model.refreshReferenceData()
             await onDone(result)
             dismiss()
         } catch {
-            writes.didFail(error)
-            self.error = writes.unresolved ? "Couldn't confirm the save. Tap Save to retry." : errorMessage(error)
-        }
-    }
-
-    private func archive(_ person: Person, _ archived: Bool) async {
-        guard let client = model.client else { return }
-        busy = true
-        defer { busy = false }
-        do {
-            let result = try await client.patchPerson(id: person.id, body: PatchPersonBody(archived: archived), idempotencyKey: archiveWrites.key)
-            archiveWrites.didSucceed()
-            await model.refreshReferenceData()
-            await onDone(result)
-            dismiss()
-        } catch {
-            archiveWrites.didFail(error)
-            self.error = archiveWrites.unresolved ? "Couldn't confirm. Try again." : errorMessage(error)
+            pending.wrappedValue.didFail(error)
+            let retry = archived == nil ? "Couldn't confirm the save. Tap Save to retry." : "Couldn't confirm. Try again."
+            self.error = pending.wrappedValue.unresolved ? retry : errorMessage(error)
         }
     }
 }

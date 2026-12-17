@@ -34,6 +34,24 @@ test('people: create, list by balance, archive only when settled, archived peopl
   assert.equal((await send('POST', '/v1/people', 'pc-2', { name: '   ' })).statusCode, 400);
 });
 
+test('concurrent people patches keep omitted fields and replay without undoing later edits', async () => {
+  const { get, send } = setup();
+  const url = '/v1/people/p1';
+  const name = 'Synthetic Quill ✦';
+  const rename = () => send('PATCH', url, 'rename', { name: `  ${name}  ` });
+  const changes = await Promise.all([rename(), send('PATCH', url, 'clear', { matchText: null, archived: true })]);
+  assert.deepEqual(changes.map((r) => r.statusCode), [200, 200]);
+  const person = { id: 'p1', name, matchText: null, archived: true, balanceCents: 0 };
+  assert.deepEqual((await get(url)).person, person);
+  assert.deepEqual((await send('PATCH', url, 'restore', { archived: false, name: 'Synthetic Fern' })).json(),
+    { ...person, archived: false, name: 'Synthetic Fern' });
+  assert.deepEqual((await rename()).json(), changes[0].json());
+  assert.equal((await get(url)).person.name, 'Synthetic Fern');
+  for (const body of [{}, { name: ' '.repeat(100) }, { name: '✦'.repeat(101) }, { matchText: '✦'.repeat(201) }]) {
+    assert.equal((await send('PATCH', url, 'bad', body)).statusCode, 400);
+  }
+});
+
 test('tagging a transaction: person clears category and back; both at once is 400; a split row is 409; archived people cannot be newly tagged', async () => {
   const { deps, get, send } = setup();
   seedTxn(deps.db, { id: 't1', accountId: 'a1', date: '2026-03-01', amountCents: -500, categoryId: 'c-food' });
@@ -103,6 +121,22 @@ test('suggestions: recent untagged deposits, matched by matchText, then name, th
   const home = await get('/v1/home');
   assert.equal(home.repaymentSuggestions, 4);
   assert.equal(home.owedToYouCents, 0, 'people who are ahead count as zero');
+});
+
+test('suggestions and Home keep day 60 until local midnight at month end', async (t) => {
+  const zone = process.env.TZ;
+  t.after(() => { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; });
+  process.env.TZ = 'Etc/GMT+5';
+  const { deps, get } = setup();
+  deps.now = () => new Date('2026-04-01T04:59:59Z');
+  for (const date of ['2026-01-29', '2026-01-30']) {
+    seedTxn(deps.db, { id: date, accountId: 'a1', date, amountCents: 1, bankDescription: 'SYNTHETIC QUILLON' });
+  }
+  assert.deepEqual((await get('/v1/people/suggestions')).map((s: { transaction: { id: string } }) => s.transaction.id), ['2026-01-30']);
+  assert.equal((await get('/v1/home')).repaymentSuggestions, 1);
+  deps.now = () => new Date('2026-04-01T05:00:00Z');
+  assert.deepEqual(await get('/v1/people/suggestions'), []);
+  assert.equal((await get('/v1/home')).repaymentSuggestions, 0);
 });
 
 test('an amount matching exactly one person balance or open item is suggested; two matches suggest nobody', async () => {
