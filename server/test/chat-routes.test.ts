@@ -399,7 +399,17 @@ test('Stop accepts the active client id and the saved answer id', async () => {
       await until(() => s.fake.requests.length === i);
       const answer = () => getChat(s.db, id)!.messages.at(-1)!;
       const key = i === 1 ? 'clientId' : 'messageId';
-      const stop = (value: string) => s.app.inject({ method: 'POST', url: `/v1/chats/${id}/stop?${key}=${value}`, headers: AUTH });
+      const stop = async (value: string) => {
+        // If Stop waits for the held stream without aborting it, cleanup must still release it.
+        const timeout = Promise.withResolvers<never>();
+        const timer = setTimeout(() => timeout.reject(new Error(`Stop timed out for ${key}`)), 2_000);
+        try {
+          const request = s.app.inject({ method: 'POST', url: `/v1/chats/${id}/stop?${key}=${value}`, headers: AUTH });
+          return await Promise.race([request, timeout.promise]);
+        } finally {
+          clearTimeout(timer);
+        }
+      };
       assert.equal((await stop('other')).statusCode, 204);
       assert.equal(answer().status, 'streaming');
       assert.equal((await stop(i === 1 ? String(i) : answer().id)).statusCode, 204);

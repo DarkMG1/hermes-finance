@@ -394,12 +394,12 @@ public enum TypingPace {
             let start = (c[..<n].lastIndex(where: \.isWhitespace) ?? -1) + 1
             if n - start < longestWord { return start }
         }
-        let start = lineStart(c, n - 1), end = c[start...].firstIndex(where: \.isNewline)
+        let start = lineStart(c, n - 1)
         let first = contentStart(c, start)
         if first == c.count && !complete { return start }
-        if first < c.count, c[first] == "|" { return tableRow(c, start: start, end: end, complete: complete) }
-        if c[first...].starts(with: "```") { return n }
-        return span(c, n, start: start, held: held, complete: complete)
+        guard let paragraph = paragraph(c, at: start) else { return n }
+        if first < c.count, c[first] == "|" { return tableRow(c, start: start, end: paragraph.upperBound, complete: complete) }
+        return span(c, n, paragraph: paragraph, held: held, complete: complete)
     }
 
     private static func contentStart(_ c: [Character], _ start: Int) -> Int {
@@ -408,8 +408,8 @@ public enum TypingPace {
         return i
     }
 
-    private static func tableRow(_ c: [Character], start: Int, end: Int?, complete: Bool) -> Int {
-        guard let end else { return complete ? c.count : start }
+    private static func tableRow(_ c: [Character], start: Int, end: Int, complete: Bool) -> Int {
+        guard end < c.count else { return complete ? c.count : start }
         let separator = end + 1
         if start > 0, c[contentStart(c, lineStart(c, start - 1))] == "|" { return separator }
         let first = contentStart(c, separator)
@@ -419,28 +419,60 @@ public enum TypingPace {
         return complete ? c.count : start
     }
 
-    private static func startsBlock(_ c: [Character], _ start: Int) -> Bool {
-        let first = contentStart(c, start)
-        guard first < c.count else { return false }
-        if c[first].isNewline || c[first] == "|" || c[first...].starts(with: "```") { return true }
-        var i = first
-        while i < c.count, i - first < 9, c[i].isNumber { i += 1 }
-        guard i + 1 < c.count, c[i + 1].isWhitespace else { return false }
-        return i == first ? "-+*".contains(c[i]) : ".)".contains(c[i])
+    private static func fenced(_ line: ArraySlice<Character>, opener: inout ArraySlice<Character>?) -> Bool {
+        if let open = opener {
+            if line.starts(with: open), line.drop(while: { $0 == open.first }).allSatisfy(\.isWhitespace) { opener = nil }
+            return true
+        }
+        guard let first = line.first, first == "`" || first == "~" else { return false }
+        let run = line.prefix { $0 == first }
+        guard run.count >= 3, first != "`" || !line.dropFirst(run.count).contains("`") else { return false }
+        opener = run
+        return true
     }
 
-    private static func paragraphStart(_ c: [Character], _ start: Int) -> Int {
-        var i = start
-        while i > 0 && !startsBlock(c, i) {
-            let previous = lineStart(c, i - 1)
-            let first = contentStart(c, previous)
-            if c[first].isNewline || c[first] == "|" || c[first...].starts(with: "```") { break }
-            i = previous
+    private static func orderedMarker(_ line: ArraySlice<Character>) -> Int? {
+        let digits = line.prefix(9).prefix(while: \.isNumber)
+        let rest = line.dropFirst(digits.count)
+        guard !digits.isEmpty, let delimiter = rest.first, ".)".contains(delimiter),
+              rest.dropFirst().first?.isWhitespace == true else { return nil }
+        return Int(String(digits))
+    }
+
+    // Both sides of a cut need the same paragraph boundaries, and fenced lines have no inline Markdown.
+    private static func paragraph(_ c: [Character], at start: Int) -> Range<Int>? {
+        var line = 0, lower = 0, ordered = false
+        var fence: ArraySlice<Character>?
+        while line < c.count {
+            let first = contentStart(c, line)
+            guard first < c.count else { break }
+            let end = c[first...].firstIndex(where: \.isNewline) ?? c.count
+            let code = fenced(c[first..<end], opener: &fence)
+            if code || c[first].isNewline || c[first] == "|" {
+                if line > start { return lower..<line }
+                if line == start { return code ? nil : line..<end }
+                lower = end + 1
+                ordered = false
+            } else {
+                let number = orderedMarker(c[first...])
+                let bullet = "-+*".contains(c[first]) && c[(first + 1)...].first?.isWhitespace == true
+                // Only an ordered list starting at one can interrupt ordinary prose.
+                if bullet || (number != nil && (lower == line || ordered || number == 1)) {
+                    if line > start { return lower..<line }
+                    lower = line
+                    ordered = number != nil
+                }
+            }
+            line = end + 1
         }
-        return i
+        return lower..<c.count
     }
 
     private typealias Opener = (at: Int, run: Int)
+
+    private static func isCardMask(_ c: [Character], _ opener: Opener) -> Bool {
+        opener.run >= 4 && c[(opener.at + opener.run)...].prefix(while: \.isNumber).count == 4
+    }
 
     private static func matchingOpener(_ open: [Opener], _ run: Int) -> Int? {
         var remaining = run
@@ -451,15 +483,14 @@ public enum TypingPace {
         return nil
     }
 
-    private static func span(_ c: [Character], _ n: Int, start: Int, held: Bool, complete: Bool) -> Int {
-        var code: Int?, open: [Opener] = [], i = paragraphStart(c, start)
+    private static func span(_ c: [Character], _ n: Int, paragraph: Range<Int>, held: Bool, complete: Bool) -> Int {
+        var code: Int?, open: [Opener] = [], i = paragraph.lowerBound
         var result = n
         func close(_ at: Int, _ end: Int) {
             guard at < n, n < end else { return }
             result = held ? min(result, at) : end
         }
-        while i < c.count && (i < n || code != nil || !open.isEmpty) {
-            if c[i].isNewline, startsBlock(c, i + 1) { break }
+        while i < paragraph.upperBound && (i < n || code != nil || !open.isEmpty) {
             if c[i] == "`" {
                 if let code { close(code, i + 1) }
                 code = code == nil ? i : nil
@@ -482,7 +513,8 @@ public enum TypingPace {
         if !complete, i == c.count {
             // A lone star on an earlier line can be multiplication or a footnote.
             let last = lineStart(c, i)
-            if let at = open.first(where: { $0.at >= last || $0.run > 1 })?.at ?? code { return min(result, at) }
+            let pending = open.first { ($0.at >= last || $0.run > 1) && !isCardMask(c, $0) }
+            if let at = pending?.at ?? code { return min(result, at) }
         }
         return result
     }
