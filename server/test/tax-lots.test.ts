@@ -112,6 +112,31 @@ test('lot rounding tolerance cannot create shares when none are left', async () 
   assert.equal(db.prepare('SELECT count(*) FROM lot_entries').pluck().get(), 1);
 });
 
+test('fractional lots exhaust held and received shares without losing the last millionth', async () => {
+  for (const [held, first, last, receivedId] of [[0.8, 0.1, 0.7, undefined], [1, 0.7, 0.3, 'quill'], [10, 9.999999, 0.000001, undefined]] as const) {
+    const { db, send } = setup();
+    holding(db, 'brk', 'sx', held, null);
+    if (receivedId) db.prepare(`INSERT INTO investment_transactions (id, account_id, security_id, date, type, quantity, amount_cents, source, updated_at)
+      VALUES (?, 'brk', 'sx', '2025-01-01', 'transfer', ?, 0, 'broker', 'x')`).run(receivedId, held);
+    const enter = (quantity: number, acquiredOn: string) => send('POST', '/v1/tax/lots', { accountId: 'brk', securityId: 'sx', receivedId, acquiredOn, quantity, costCents: 1 });
+    assert.equal((await enter(first, '2024-01-01')).statusCode, 201);
+    assert.equal((await enter(last, '2024-02-01')).statusCode, 201);
+    const extra = await enter(0.000001, '2024-03-01');
+    assert.deepEqual([extra.statusCode, extra.json().field], [400, 'quantity'], `${held} - ${first} - ${last}`);
+    assert.equal(db.prepare('SELECT count(*) FROM lot_entries').pluck().get(), 2);
+  }
+});
+
+test('a lot too small to appear in the list cannot consume shares or hide its cost', async () => {
+  const { db, send, get } = setup();
+  holding(db, 'brk', 'sx', 1, null);
+  const url = '/v1/tax/lots';
+  const before = (await get(url)).json().lots;
+  const res = await send('POST', url, { accountId: 'brk', securityId: 'sx', acquiredOn: '2024-01-01', quantity: 0.0000005, costCents: 1 });
+  assert.deepEqual([res.statusCode, res.json().field], [400, 'quantity']);
+  assert.deepEqual((await get(url)).json().lots, before);
+});
+
 test('an owner-set method wins over inference', async () => {
   const { db, get, send } = setup();
   twoLotsOneSale(db, 80000);

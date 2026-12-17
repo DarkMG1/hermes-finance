@@ -92,8 +92,9 @@ const NO_SPLIT = {
 };
 export type NoSplit = keyof typeof NO_SPLIT;
 
-// Only stubs saved before reimbursement tracking fall back to other pay.
+// Previews can try unlinked transactionIds and reuse the loaded people so they need no writes or repeated balance lookups.
 export function reimbursementSplit(db: Db, stub: PayStub, transactionIds?: string[], people?: Person[]): ReimbursementSplit | NoSplit {
+  // Older stubs lack a reimbursement amount, while an explicit zero rules out the other-pay fallback.
   const cents = stub.reimbursementCents ?? stub.otherPayCents;
   if (!cents) return 'none';
   if (!stub.jobId) return 'no_job';
@@ -122,7 +123,7 @@ export function reimbursementSplit(db: Db, stub: PayStub, transactionIds?: strin
     balanceAfterCents: (people ?? listPeople(db, true)).find((p) => p.id === person.id)!.balanceCents - cents };
 }
 
-// Link-time splits require a stated reimbursement.
+// Recheck the deposit at write time so a second split gets 409 and link-time splits require a stated reimbursement.
 export function splitReimbursement(db: Db, stub: PayStub, nowIso: string, stated = false): void {
   const s = stated && !stub.reimbursementCents ? 'none' : reimbursementSplit(db, stub);
   if (typeof s === 'string') throw new ApiError(409, 'NO_REIMBURSEMENT_SPLIT', NO_SPLIT[s]);
@@ -151,7 +152,7 @@ export function payStubs(db: Db, q: { from?: string; to?: string; jobId?: string
   const params = { from: q.from ?? null, to: q.to ?? null, jobId: q.jobId ?? null };
   const filter = '(@to IS NULL OR pay_date <= @to) AND (@jobId IS NULL OR job_id = @jobId)';
   const stubs = stubRows(db.prepare(`${STUB} WHERE ${filter} AND (@from IS NULL OR pay_date >= @from) ORDER BY pay_date DESC, created_at DESC, id`).all(params));
-  // Filter on the group's last payday so earlier checks still count toward YTD.
+  // Apply from to the last payday so each job's YTD spans Jan 1 through its latest returned check.
   const sums = Object.entries(SUMS).map(([k, c]) => `SUM(${c}) AS ${k}`).join(', ');
   const ytd = db.prepare(`SELECT job_id AS jobId, CAST(substr(pay_date, 1, 4) AS INTEGER) AS year, ${sums}
     FROM pay_stubs WHERE ${filter} GROUP BY year, job_id HAVING @from IS NULL OR MAX(pay_date) >= @from`).all(params) as
@@ -201,13 +202,14 @@ export function vestEvents(g: Pick<EquityGrant, 'id' | 'shares' | 'valueCents' |
   const months = [];
   for (let m = g.cliffMonths || g.vestEveryMonths; m < g.vestMonths; m += g.vestEveryMonths) months.push(m);
   months.push(g.vestMonths);
-  // Round cumulative vesting down and give the last event the remainder.
+  // Round cumulative vesting down so the last event gets the remainder and empty events can be skipped.
   const share = (total: number | null, m: number, given: number) =>
     total === null ? null : m === g.vestMonths ? total - given : Math.floor((total * m) / g.vestMonths) - given;
   const events: VestEvent[] = [];
   let shares = 0;
   let cents = 0;
   for (const m of months) {
+    // Count from the grant date so a short month clamps that vest without shifting later month ends.
     const e = { date: addInterval(g.grantDate, 'monthly', m)!, shares: share(g.shares, m, shares), valueCents: share(g.valueCents, m, cents), grantId: g.id };
     shares += e.shares ?? 0;
     cents += e.valueCents ?? 0;

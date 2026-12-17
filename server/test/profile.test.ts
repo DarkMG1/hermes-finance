@@ -238,6 +238,8 @@ test('vesting on leap day counts a terminal cliff once and excludes the cutoff d
   assert.deepEqual(vestEvents(g, '2024-02-28', 4), [{ grantId: 'quill', date: '2024-02-29', shares: 1.5, valueCents: 1 }]);
   assert.deepEqual(vestEvents(g, '2024-02-29', 4), []);
   assert.deepEqual(vestEvents({ ...g, cliffMonths: 0, vestMonths: 3, shares: 3 }, '2024-02-29', 1).map((v) => v.date), ['2024-03-31']);
+  assert.deepEqual(vestEvents({ ...g, vestMonths: 3 }, '2024-01-31', 2).map((v) => [v.date, v.shares, v.valueCents]),
+    [['2024-03-31', 1, 0], ['2024-04-30', 0.5, 1]], 'the empty February cliff uses no slot and April gets the remainder');
 });
 
 test('vesting: 4-year RSU, 12-month cliff, quarterly after', () => {

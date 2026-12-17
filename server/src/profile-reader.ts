@@ -9,7 +9,7 @@ import { jsonSchema } from './chat/tools.ts';
 export type ProfileReadOutput = ProfileReadResult & { model: string };
 export interface ProfileReader { read(kind: ProfileKind, pages: Buffer[]): Promise<ProfileReadOutput> }
 
-// Mirror the phone's Redaction rules on text the reader still picked up.
+// Match the phone's redaction even for one digit per cell, while sparing ZIP+4 and amounts marked by $ or a decimal fraction.
 const SEP = '(?:[-\u2013\u2014.]| +)';
 const IDENTIFIER = new RegExp(`(?<![\\d$])(?:\\d{3}(?:${SEP}\\d{2}${SEP}|\\d{2})\\d{4}|\\d{2}${SEP}\\d{7}|\\d(?: +\\d){8})(?!\\d|\\.\\d)`);
 // with an identifier's label: any run of 5+ digits, spaces and dashes (not a date), like the app's digits under such a label

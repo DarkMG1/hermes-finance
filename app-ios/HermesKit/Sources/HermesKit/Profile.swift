@@ -415,6 +415,13 @@ public struct TaxYears: Codable, Sendable, Equatable {
         public let forms: [TaxForm]
         /// the federal return's total tax / total income; nil without one
         public let effectiveRate: Double?
+
+        /// Round once from cents because the API rate is already rounded to four places.
+        public var effectiveRateText: String? {
+            guard let federal = returns.first(where: { $0.jurisdiction == "federal" }),
+                  let tax = federal.totalTaxCents, let income = federal.totalIncomeCents, income > 0 else { return nil }
+            return (Decimal(tax) / Decimal(income)).formatted(.percent.precision(.fractionLength(1)))
+        }
     }
     public let years: [Year]
 }

@@ -544,10 +544,11 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
     }
     if (!db.prepare('SELECT 1 FROM securities WHERE id = ?').get(b.securityId)) throw new ApiError(400, 'INVALID_REQUEST', 'securityId: unknown security', 'securityId');
     return write(req, reply, () => {
+      if (b.quantity < DUST) throw new ApiError(400, 'INVALID_REQUEST', `quantity: enter at least ${DUST} shares`, 'quantity');
       // a lot covers shares held before the history that no entered lot covers yet, never more
       const left = preHistoryRemainder(db, b.accountId, b.securityId, today(), b.receivedId);
       const what = b.receivedId ? 'received there' : 'held before the history';
-      if (!left || b.quantity - left > DUST) throw new ApiError(400, 'INVALID_REQUEST', `quantity: only ${+left.toFixed(6)} shares ${what} have no lot`, 'quantity');
+      if (left < DUST / 2 || b.quantity - left > DUST) throw new ApiError(400, 'INVALID_REQUEST', `quantity: only ${+left.toFixed(6)} shares ${what} have no lot`, 'quantity');
       const id = randomUUID();
       db.prepare('INSERT INTO lot_entries (id, account_id, security_id, acquired_on, quantity, cost_cents, received_id) VALUES (?, ?, ?, ?, ?, ?, ?)')
         .run(id, b.accountId, b.securityId, b.acquiredOn, b.quantity, b.costCents, b.receivedId ?? null);
