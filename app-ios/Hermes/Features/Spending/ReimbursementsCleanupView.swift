@@ -70,8 +70,9 @@ struct ReimbursementsCleanupView: View {
             }
             writeGuard.didSucceed()
             errors.write = nil
+            errors.read = nil
         } catch let error as PaybackChoicesUnavailable {
-            errors.write = error.localizedDescription
+            errors.read = error.localizedDescription
         } catch {
             writeGuard.didFail(error)
             errors.write = writeGuard.unresolved ? "Couldn't confirm. Try again." : errorMessage(error)
