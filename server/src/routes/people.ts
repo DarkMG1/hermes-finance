@@ -51,8 +51,10 @@ export function peopleRoutes(app: FastifyInstance, deps: Deps): void {
       const owed = entries.reduce((sum, t) => sum - t.amount, 0);
       if (owed === 0) throw new ApiError(409, 'NOTHING_OWED', 'nothing is owed either way');
       if (body.amountCents > Math.abs(owed)) throw new ApiError(400, 'INVALID_REQUEST', 'amountCents: more than the balance', 'amountCents');
+      // The person line offsets their debt when positive and writes off what the owner owes when negative.
       const sign = Math.sign(owed);
       let categoryId = body.categoryId;
+      // Reduce the newest bill only if all remaining credit comes from bills they paid. Overpayments default to Gifts.
       if (!categoryId && owed < 0) {
         const { credit } = settle(entries, personLinks(db, entries));
         const rest = entries.filter((t) => credit.get(entryKey(t.transaction_id, t.line_id)));

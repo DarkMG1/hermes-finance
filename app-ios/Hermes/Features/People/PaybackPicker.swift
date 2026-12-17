@@ -35,8 +35,7 @@ extension AppModel {
         let choices: PaybackChoices?
         do { choices = try await paybackChoices(target) } catch { throw PaybackChoicesUnavailable(message: errorMessage(error)) }
         choicesRead()
-        if let choices, !choices.linked.isEmpty
-            || PaybackFill.hasChoice(choices.items, paybackCents: choices.cents(payback: target.paybackCents)) { return true }
+        if let choices, !choices.linked.isEmpty || choices.hasChoice(payback: target.paybackCents) { return true }
         if let lineId = target.lineId {
             _ = try await client.patchSplitLine(transactionId: target.transactionId, lineId: lineId,
                                                 body: PatchSplitLineBody(personId: .set(target.personId)), idempotencyKey: idempotencyKey)

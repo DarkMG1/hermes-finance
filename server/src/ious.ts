@@ -73,6 +73,7 @@ export function settle(entries: Tagged[], links: Link[], fifo = true): Settled {
   // A changed or missing charge can leave part of a saved link available for the write-off.
   const unlinked = short && links.length ? new Map(credit) : credit;
   if (unlinked !== credit) applyLinks(entries, byPayback, unlinked);
+  // Protect explicit links by writing off the oldest unused credit first, then linked credit only in FIFO settlement.
   absorb(unlinked);
   const shortCents = short;
   if (fifo && short) absorb(credit);
@@ -106,7 +107,7 @@ export function personLinks(db: Db, entries: Tagged[]): Link[] {
   return db.prepare('SELECT * FROM iou_links WHERE payback_transaction_id IN (SELECT value FROM json_each(?))').all(ids) as Link[];
 }
 
-// Editing a payback excludes it and skips FIFO for other paybacks so explicit links can override FIFO.
+// R2: explicit links override FIFO, so only other paybacks' links count while editing. Non-linkable credits still settle oldest first.
 export function settlePerson(db: Db, personId: string, without?: string): Settled {
   const entries = personEntries(db, personId).filter((t) => entryKey(t.transaction_id, t.line_id) !== without);
   return settle(entries, personLinks(db, entries), without === undefined);
@@ -124,6 +125,7 @@ export function openItems(s: Settled, receipts: Set<string>): OpenItem[] {
 export const INSERT_LINK = `INSERT INTO iou_links (id, payback_transaction_id, payback_line_id, item_transaction_id, item_line_id, amount_cents, created_at)
   VALUES (?, ?, ?, ?, ?, ?, ?)`;
 
+// R6: changing the person invalidates both sides of a link, even if the bank later reverses the sign.
 export function dropLinks(db: Db, txnId: string, lineId: string | null): void {
   db.prepare(`DELETE FROM iou_links WHERE (payback_transaction_id = ? AND payback_line_id IS ?) OR (item_transaction_id = ? AND item_line_id IS ?)`)
     .run(txnId, lineId, txnId, lineId);
@@ -155,7 +157,7 @@ export function captureLinks(db: Db, txnId: string): Captured[] {
   });
 }
 
-// Without line ids, rank survives a reorder only if the number of matching lines stayed the same.
+// R3: follow line IDs across reorders. Without IDs, use same-person, same-sign rank if the count holds, else require a match at the old position.
 export function restoreLinks(db: Db, txnId: string, captured: Captured[], moved = new Map<string, string>()): void {
   if (!captured.length) return;
   const { lines, row } = targets(db, txnId);

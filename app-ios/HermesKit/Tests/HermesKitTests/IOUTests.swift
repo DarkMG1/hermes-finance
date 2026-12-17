@@ -58,23 +58,99 @@ private func item(_ id: String, left: Int, total: Int? = nil, date: String = "20
     #expect(PaybackFill.amounts(many, selected: Set(many.map(\.id)), paybackCents: 1000).count == PaybackFill.maxItems)
 }
 
+private func loadResult<T: Sendable>(_ value: T, cached: Bool = false) -> Loaded<T> {
+    Loaded(value: value, savedAt: .now, fromCache: cached)
+}
+
+@Test func savedRepaymentStaysGoneUntilFreshSuggestionsArrive() throws {
+    var state = RepaymentState()
+    let rows = try decode([RepaymentSuggestion].self, "people-suggestions")
+    state.loaded(loadResult(rows))
+    state.finished("txn-5")
+    #expect(state.suggestions.isEmpty)
+    state.readFailed("Offline")
+    state.loaded(loadResult(rows, cached: true))
+    #expect(state.suggestions.isEmpty)
+    state.loaded(loadResult(rows))
+    #expect(state.suggestions.map(\.id) == ["txn-5"])
+}
+
+private let timeout = ClientError.transport("Offline")
+private let rejection = ClientError.api(status: 400, body: APIErrorBody(code: "INVALID_REQUEST", message: "rejected"))
+
 @Test func repaymentErrorsStayWithTheFailedRowAcrossReadsAndOtherWrites() throws {
     var state = RepaymentState()
     let rows = try decode([RepaymentSuggestion].self, "people-suggestions")
-    state.loaded(rows)
-    state.writeErrors["txn-5"] = "Couldn't confirm. Try again."
-    state.writeErrors["txn-6"] = "Rejected"
-    state.readError = "Offline"
-    state.succeeded("txn-6")
-    #expect(state.readError == "Offline")
-    #expect(state.writeErrors["txn-5"] == "Couldn't confirm. Try again.")
+    state.loaded(loadResult(rows))
+    let attempt = state.begin("txn-5", choice: "person-1")
+    state.failed("txn-5", choice: "person-1", attempt: attempt, error: timeout, message: timeout.message)
+    state.finished("txn-6")
+    #expect(state.message("txn-5") == "Couldn't confirm. Try again.")
     #expect(state.suggestions.map(\.id) == ["txn-5"])
-    state.writeErrors["settings"] = "Rejected"
-    state.loaded(rows)
+    state.readFailed("Offline")
+    #expect(state.readError == "Offline")
+    #expect(state.suggestions.isEmpty)
+    let account = state.begin("settings", choice: "a1")
+    state.failed("settings", choice: "a1", attempt: account, error: rejection, message: rejection.message)
+    state.loaded(loadResult(rows))
     #expect(state.readError == nil)
-    #expect(state.writeErrors["txn-5"] == "Couldn't confirm. Try again.")
-    state.loaded([])
-    #expect(state.writeErrors == ["settings": "Rejected"])
+    #expect(state.message("txn-5") == "Couldn't confirm. Try again.")
+    state.loaded(loadResult([], cached: true))
+    #expect(state.message("txn-5") != nil)
+    state.loaded(loadResult([]))
+    #expect(state.message("txn-5") == nil)
+    #expect(state.message("settings") == "Rejected")
+}
+
+@Test func openingAnotherPickerDoesNotClearRowOrSettingsReadErrors() throws {
+    var state = RepaymentState()
+    let rows = try decode([RepaymentSuggestion].self, "people-suggestions")
+    state.loaded(loadResult(rows))
+    state.choicesRead("txn-5", error: "Can't load items")
+    state.settingsReadError = "Can't load settings"
+    state.choicesRead("txn-6")
+    #expect(state.message("txn-5") == "Can't load items")
+    #expect(state.settingsReadError == "Can't load settings")
+    state.loaded(loadResult(rows))
+    #expect(state.message("txn-5") == "Can't load items")
+    state.choicesRead("txn-5")
+    #expect(state.message("txn-5") == nil)
+}
+
+@Test func suggestionsAndSettingsReadErrorsRecoverIndependently() {
+    var state = RepaymentState()
+    state.readFailed("Can't load suggestions")
+    state.settingsReadError = "Can't load settings"
+    state.loaded(loadResult([]))
+    #expect(state.readError == nil)
+    #expect(state.settingsReadError == "Can't load settings")
+    state.readFailed("Can't load suggestions")
+    #expect(state.readError == "Can't load suggestions")
+    #expect(state.settingsReadError == "Can't load settings")
+    state.loadedSettings(loadResult(PeopleSettings(repaymentAccountId: nil)))
+    #expect(state.settingsReadError == nil)
+    #expect(state.readError == "Can't load suggestions")
+}
+
+@Test func openingAndCancellingPickerClearsRejectionButKeepsSuggestion() throws {
+    var state = RepaymentState()
+    state.loaded(loadResult(try decode([RepaymentSuggestion].self, "people-suggestions")))
+    let first = state.begin("txn-5", choice: "person-1")
+    state.failed("txn-5", choice: "person-1", attempt: first, error: rejection, message: rejection.message)
+    #expect(state.message("txn-5") == "Rejected")
+    _ = state.begin("txn-5", choice: "person-2")
+    state.choicesRead("txn-5")
+    state.finished("txn-5", needsPicker: true)
+    #expect(state.message("txn-5") == nil)
+    #expect(state.suggestions.map(\.id) == ["txn-5"])
+}
+
+@Test func paybackChoiceUsesRemainingCapacityAfterAWriteOff() {
+    let items = [item("a", left: 100), item("b", left: 200)]
+    let partial = PaybackChoices(items: items, linked: [], capacityCents: 200)
+    let exhausted = PaybackChoices(items: items, linked: [], capacityCents: 0)
+    #expect(partial.hasChoice(payback: 300))
+    #expect(!exhausted.hasChoice(payback: 100))
 }
 
 @Test func exhaustedPaybackHasNoChoiceEvenWithSeveralOpenItems() {
@@ -83,17 +159,42 @@ private func item(_ id: String, left: Int, total: Int? = nil, date: String = "20
     #expect(PaybackFill.reachable(items, selected: ["a|", "b|"], paybackCents: 0).isEmpty)
 }
 
-@Test func repaymentRetryKeyExpiresAfterAnotherChoiceSucceedsOnThatRow() {
+@Test(arguments: ["settings", "txn-5"])
+func repaymentRetryKeyOnlySurvivesConsecutiveAttemptsOnTheSameRow(row: String) {
     var state = RepaymentState()
-    var first = WriteGuard()
-    first.didFail(ClientError.transport("Offline"))
-    state.writes["settings", default: [:]]["a1"] = first
-    state.writeErrors["settings"] = "Couldn't confirm. Try again."
-    state.succeeded("txn-5")
-    #expect(state.writes["settings"]?["a1"]?.key == first.key)
-    state.succeeded("settings")
-    #expect(state.writes["settings"]?["a1"] == nil)
-    #expect(state.writeErrors.isEmpty)
+    let first = state.begin(row, choice: "a")
+    state.failed(row, choice: "a", attempt: first, error: timeout, message: timeout.message)
+    state.finished("txn-6")
+    let retry = state.begin(row, choice: "a")
+    #expect(retry.key == first.key)
+    state.failed(row, choice: "a", attempt: retry, error: timeout, message: timeout.message)
+    let other = state.begin(row, choice: "b")
+    #expect(other.key != first.key)
+    state.failed(row, choice: "b", attempt: other, error: timeout, message: timeout.message)
+    let again = state.begin(row, choice: "a")
+    #expect(again.key != first.key)
+    state.failed(row, choice: "a", attempt: again, error: rejection, message: rejection.message)
+    #expect(state.begin(row, choice: "a").key != again.key)
+    let last = state.begin(row, choice: "b")
+    state.failed(row, choice: "b", attempt: last, error: timeout, message: timeout.message)
+    state.finished(row)
+    #expect(state.message(row) == nil)
+    #expect(state.begin(row, choice: "b").key != last.key)
+}
+
+@Test(arguments: ["a1", ""])
+func onlyAFreshMatchingAccountResolvesAnUncertainSave(choice: String) {
+    var state = RepaymentState()
+    let account = PeopleSettings(repaymentAccountId: choice.isEmpty ? nil : choice)
+    let first = state.begin("settings", choice: choice)
+    state.failed("settings", choice: choice, attempt: first, error: timeout, message: timeout.message)
+    state.loadedSettings(loadResult(account, cached: true))
+    #expect(state.message("settings") != nil)
+    state.loadedSettings(loadResult(PeopleSettings(repaymentAccountId: "a2")))
+    #expect(state.message("settings") != nil)
+    state.loadedSettings(loadResult(account))
+    #expect(state.message("settings") == nil)
+    #expect(state.begin("settings", choice: choice).key != first.key)
 }
 
 @Test func noChoiceForOneItemOrAPaybackThatClearsThemAll() {

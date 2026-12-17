@@ -34,22 +34,74 @@ public enum PaybackFill {
     }
 }
 
+public extension PaybackChoices {
+    func hasChoice(payback: Int) -> Bool {
+        PaybackFill.hasChoice(items, paybackCents: cents(payback: payback))
+    }
+}
+
 public struct RepaymentState: Sendable {
     public private(set) var suggestions: [RepaymentSuggestion] = []
-    public var readError: String?
-    public var writeErrors: [String: String] = [:]
-    public var writes: [String: [String: WriteGuard]] = [:]
+    public private(set) var settings: PeopleSettings?
+    public private(set) var readError: String?
+    public var settingsReadError: String?
+    private var errors: [String: RequestErrors] = [:]
+    private var retries: [String: (choice: String, attempt: WriteGuard)] = [:]
+    private var handled: Set<String> = []
 
     public init() {}
 
-    public mutating func succeeded(_ row: String) {
-        writeErrors[row] = nil
-        writes[row] = nil
+    public func message(_ row: String) -> String? { errors[row]?.message }
+
+    public mutating func begin(_ row: String, choice: String) -> WriteGuard {
+        errors[row]?.write = nil
+        if let retry = retries[row], retry.choice == choice { return retry.attempt }
+        retries[row] = nil
+        return WriteGuard()
     }
 
-    public mutating func loaded(_ rows: [RepaymentSuggestion]) {
-        suggestions = rows
+    public mutating func failed(_ row: String, choice: String, attempt: WriteGuard, error: Error, message: String) {
+        var writeGuard = attempt
+        writeGuard.didFail(error)
+        retries[row] = writeGuard.unresolved ? (choice, writeGuard) : nil
+        errors[row, default: RequestErrors()].write = writeGuard.unresolved ? "Couldn't confirm. Try again." : message
+    }
+
+    public mutating func choicesRead(_ row: String, error: String? = nil) {
+        errors[row, default: RequestErrors()].read = error
+    }
+
+    public mutating func loadedSettings(_ result: Loaded<PeopleSettings>) {
+        settingsReadError = nil
+        settings = result.value
+        if !result.fromCache, retries["settings"]?.choice == (result.value.repaymentAccountId ?? "") { finished("settings") }
+    }
+
+    public mutating func finished(_ row: String, needsPicker: Bool = false) {
+        guard !needsPicker else { return }
+        errors[row] = nil
+        retries[row] = nil
+        guard row != "settings" else { return }
+        handled.insert(row)
+        suggestions.removeAll { $0.id == row }
+    }
+
+    public mutating func readFailed(_ message: String) {
+        suggestions = []
+        readError = message
+    }
+
+    public mutating func loaded(_ result: Loaded<[RepaymentSuggestion]>) {
         readError = nil
-        for id in writeErrors.keys where id != "settings" && !rows.contains(where: { $0.id == id }) { succeeded(id) }
+        if result.fromCache {
+            suggestions = result.value.filter { !handled.contains($0.id) }
+            return
+        }
+        handled.removeAll()
+        suggestions = result.value
+        for id in errors.keys where id != "settings" && !suggestions.contains(where: { $0.id == id }) {
+            errors[id] = nil
+            retries[id] = nil
+        }
     }
 }

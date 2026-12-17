@@ -136,9 +136,11 @@ test('a write-off uses excess from a shrunken charge before cutting another link
 
 test('a removed charge releases its payback to cover a write-off', () => {
   const es = [e('a', -10), e('first', 10), e('second', 10), e('even', -10, { forgiven: 1 })];
-  const s = settle(es, [l('first', 'a', 10), l('second', 'removed', 10)]);
+  const links = [l('first', 'a', 10), l('second', 'removed', 10)];
+  const s = settle(es, links);
   assert.equal(s.paidBack.get('first|')?.[0]?.amountCents, 10);
   assert.deepEqual(left(s), { a: 0 });
+  assert.equal(settle([...es, e('later', 10)], links).credit.get('later|'), 10, 'the write-off uses the oldest unlinked credit first');
 });
 
 function app() {
@@ -235,7 +237,11 @@ test('competing paybacks claim a charge once and the winning retry replays', asy
   const results = await Promise.all(ids.map((id) => put(id, amountCents)));
   assert.deepEqual(results.map((r) => r.statusCode).sort(), [200, 400]);
   const winner = results.find((r) => r.statusCode === 200)!.json();
+  const links = deps.db.prepare('SELECT id FROM iou_links WHERE payback_transaction_id = ?').pluck();
+  const original = links.all(winner.id);
+  assert.equal(original.length, 1);
   assert.deepEqual((await put(winner.id, amountCents)).json(), winner);
+  assert.deepEqual(links.all(winner.id), original);
   assert.equal((await get('/v1/people/p1')).person.balanceCents, 0);
   assert.equal((await get('/v1/people/p1')).spentOnThemCents, amountCents);
 });
