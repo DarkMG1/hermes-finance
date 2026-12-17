@@ -5,9 +5,11 @@ import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
+    @Environment(AppLock.self) private var lock
     @Environment(\.webAuthenticationSession) private var webAuth
     @AppStorage("appearance") private var appearance = Appearance.system
     @State private var requireFaceID = AppLock.requireFaceID
+    @State private var testModeError: String?
     @State private var banks: LoadState<[Bank]> = .loading
     @State private var linker = BankLinker()
     @State private var syncWrites = WriteGuard()
@@ -129,9 +131,7 @@ struct SettingsView: View {
                                     AppLock.requireFaceID = false
                                     requireFaceID = AppLock.requireFaceID
                                 case .failed: break
-                                case .facesChanged:
-                                    UserDefaults.standard.set(true, forKey: "faceIDChanged")
-                                    model.disconnect()
+                                case .facesChanged: lock.onFacesChanged()
                                 }
                             }
                         }
@@ -146,6 +146,26 @@ struct SettingsView: View {
                      : AppLock.hasBiometricHardware
                      ? "Face ID is unavailable right now. Hermes stays locked until it works again."
                      : "Set up Face ID in iOS Settings to lock Hermes.")
+            }
+            if AppLock.hasBiometricHardware {
+                Section {
+                    Button("Unlock for 15 minutes") {
+                        Task {
+                            testModeError = nil
+                            switch await lock.startTestMode() {
+                            case .confirmed: break
+                            case .failed(let message): testModeError = message
+                            case .facesChanged: lock.onFacesChanged()
+                            }
+                        }
+                    }
+                    .disabled(lock.testModeOn || !AppLock.canUseFaceID)
+                    InlineError(message: testModeError)
+                } header: {
+                    Text("Device test mode")
+                } footer: {
+                    Text("Face ID prompts inside Hermes pass for 15 minutes. Turning off Face ID still asks.")
+                }
             }
             Section("Appearance") {
                 Picker("Appearance", selection: $appearance) {
@@ -188,7 +208,7 @@ struct SettingsView: View {
         .task { await loadAiUsage() }
         .task { await checkProfile() }
         .refreshable { await loadBanks(); await loadAiUsage(); await checkProfile() }
-        .sheet(isPresented: $openingProfile) { ProfileGate() }
+        .sheet(isPresented: $openingProfile) { ProfileGate().modifier(TestModeBanner()) }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.commaSeparatedText]) { result in
             model.queueCSV(result)
         }

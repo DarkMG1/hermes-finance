@@ -7,7 +7,10 @@ public enum LockPolicy {
     public static let grace: TimeInterval = 30
 
     /// `awayFor` is the time in the background on a monotonic clock; nil means the app has just launched.
-    public static func shouldLock(enabled: Bool, awayFor: TimeInterval?, profileOpen: Bool = false, hasToken: Bool = true) -> Bool {
+    /// Device test mode already checked the owner for the whole window.
+    public static func shouldLock(enabled: Bool, awayFor: TimeInterval?, profileOpen: Bool = false,
+                                  hasToken: Bool = true, testMode: Bool = false) -> Bool {
+        if testMode { return false }
         if profileOpen || !hasToken { return true }
         guard enabled else { return false }
         guard let awayFor else { return true }

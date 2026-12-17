@@ -5,6 +5,7 @@ struct HoldingView: View {
     /// Starts as the tapped row; each load replaces it with the server's latest.
     @State private var holding: Holding
     @Environment(AppModel.self) private var model
+    @Environment(AppLock.self) private var lock
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.selectedTab) private var selectedTab
     @AppStorage("hideBalances") private var hideBalances = true
@@ -54,6 +55,7 @@ struct HoldingView: View {
             }
         }
         .environment(\.balancesRevealed, revealed)
+        .onChange(of: lock.testModeUntil) { revealed = false }
         .onChange(of: scenePhase) { _, phase in if phase == .background { revealed = false } }
         .onChange(of: selectedTab) { revealed = false }
         .task { await loadHolding() }

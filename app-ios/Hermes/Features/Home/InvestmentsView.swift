@@ -55,6 +55,7 @@ struct InvestmentsView: View {
             }
         }
         .environment(\.balancesRevealed, revealed)
+        .onChange(of: lock.testModeUntil) { revealed = false }
         .onChange(of: scenePhase) { _, phase in if phase == .background { revealed = false } }
         // tabs keep this screen alive: switching away counts as leaving
         .onChange(of: selectedTab) { revealed = false }

@@ -73,6 +73,7 @@ struct DocumentViewer: View {
                 }
             }
         }
+        .modifier(TestModeBanner())
         .interactiveDismissDisabled(reading || deleting)
         .task(id: [index, retry]) { await loadPage() }
         // the review saves each draft as an update of the record it matched
