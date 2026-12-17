@@ -53,6 +53,14 @@ private func itemJSON() throws -> Data {
     #expect(changed.name == nil && changed.frequency == "monthly")
 }
 
+@Test func changingOnlyFrequencyLeavesPaddedBankNameAlone() throws {
+    var json = try #require(JSONSerialization.jsonObject(with: itemJSON()) as? [String: Any])
+    json["name"] = " Synthetic Quill \u{00a0}"
+    let item = try JSONDecoder().decode(RecurringItem.self, from: JSONSerialization.data(withJSONObject: json))
+    let patch = PatchRecurringBody(item: item, name: item.name, frequency: "annually")
+    #expect(patch.name == nil && patch.frequency == "annually")
+}
+
 @Test func endedDecodesAndIsSent() async throws {
     var json = try #require(JSONSerialization.jsonObject(with: try itemJSON()) as? [String: Any])
     json["ended"] = nil
@@ -105,6 +113,19 @@ private func itemJSON() throws -> Data {
     #expect(!write.guardState.unresolved)
     #expect(transport.requests[0].body == transport.requests[1].body)
     #expect(transport.requests[0].headers["Idempotency-Key"] == transport.requests[1].headers["Idempotency-Key"])
+}
+
+@Test func unconfirmedCancellationRetriesOriginalDirectionAndKey() {
+    var cancellation = PendingWrite<Bool>()
+    let key = cancellation.guardState.key
+    _ = cancellation.prepare(true)
+    cancellation.guardState.didFail(ClientError.transport("timeout"))
+    #expect(cancellation.guardState.unresolved)
+    let retry = cancellation.prepare(false)
+    #expect(retry && cancellation.guardState.key == key)
+    cancellation.guardState.didSucceed()
+    let undo = cancellation.prepare(false)
+    #expect(!cancellation.guardState.unresolved && !undo)
 }
 
 @Test func onlyChargesWithAnOwnerPortionCanBeMarkedRecurring() throws {

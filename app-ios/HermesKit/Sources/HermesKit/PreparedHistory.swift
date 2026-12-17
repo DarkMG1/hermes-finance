@@ -14,13 +14,13 @@ public struct PreparedHistory: Sendable {
     public init(points: [NetWorthPoint], timeZone: TimeZone = .current) {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
-        self.points = points.compactMap { point in
+        self.points = points.compactMap { point -> Point? in
             let parts = point.date.split(separator: "-").compactMap { Int($0) }
             guard parts.count == 3,
                   let day = calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2], hour: 12)) else { return nil }
             return Point(day: day, value: point)
-        }
-        floor = Double(points.map(\.netWorthCents).min() ?? 0) / 100
+        }.sorted { $0.day < $1.day }
+        floor = Double(self.points.lazy.map(\.value.netWorthCents).min() ?? 0) / 100
     }
 
     /// Binary search also handles missing days and daylight-saving changes; ties select the earlier day.

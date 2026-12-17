@@ -2,6 +2,19 @@ import Foundation
 import Testing
 @testable import HermesKit
 
+@Test func chartScrubsUnorderedDaysAndUsesOnlyPlottedValues() throws {
+    let zone = try #require(TimeZone(secondsFromGMT: 14 * 3600))
+    let history = PreparedHistory(points: [
+        NetWorthPoint(date: "2024-03-01", netWorthCents: 0),
+        NetWorthPoint(date: "", netWorthCents: -999),
+        NetWorthPoint(date: "2024-02-29", netWorthCents: -123)
+    ], timeZone: zone)
+    let noon = try Date("2024-02-28T22:00:00Z", strategy: .iso8601)
+    #expect(history.points.map(\.id) == ["2024-02-29", "2024-03-01"])
+    #expect(history.point(at: noon)?.value.netWorthCents == -123)
+    #expect(history.floor == -1.23)
+}
+
 @Test func chartSelectsNearestPreparedDayAcrossGapsAndDaylightSaving() throws {
     let zone = try #require(TimeZone(identifier: "America/New_York"))
     let history = PreparedHistory(points: [

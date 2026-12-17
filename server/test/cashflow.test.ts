@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Reimbursements } from '@hermes/shared';
+import { MAX_AMOUNT_CENTS, Reimbursements } from '@hermes/shared';
 import { buildApp } from '../src/app.ts';
 import { addDays, periodRange } from '../src/days.ts';
 import { makeTestDeps, AUTH, seedAccount, seedCategory, seedTxn, seedSplit, seedPerson } from './helpers.ts';
@@ -127,6 +127,29 @@ test('paging one row at a time walks the same rows in the same order', async () 
   // t3 and t4 share a date and created_at; t4 was inserted later, so it comes first; its difference follows its lines
   assert.deepEqual(full.slice(0, 6), ['t1/null/false', 't2/null/false', 't4/t4-a/false', 't4/t4-b/false', 't4/null/true', 't3/t3-a/false'],
     'newest first; lines in entry order');
+});
+
+test('a category named Uncategorized and the empty bucket have distinct drill-downs', async () => {
+  const { deps: { db }, app } = setup();
+  seedCategory(db, { id: 'q', name: 'Uncategorized' });
+  seedTxn(db, { id: 'q1', accountId: 'a1', date: '2024-02-29', amountCents: -73, categoryId: 'q' });
+  seedTxn(db, { id: 'q2', accountId: 'a1', date: '2024-02-29', amountCents: -81 });
+  const period = 'period=month&date=2024-02';
+  const s = (await app.inject({ method: 'GET', url: `/v1/spending?${period}`, headers: AUTH })).json();
+  assert.deepEqual(s.categories, [{ categoryId: null, name: 'Uncategorized', spentCents: 81 }, { categoryId: 'q', name: 'Uncategorized', spentCents: 73 }]);
+  assert.equal(sum(await allRows(app, `${period}&categoryId=uncategorized`, 1)), 81);
+  assert.equal(sum(await allRows(app, `${period}&categoryId=q`, 1)), 73);
+});
+
+test('max charge and refund net to zero but both page within December', async () => {
+  const { deps: { db }, app } = setup();
+  for (const [date, amountCents] of [['2025-11-30', -1], ['2025-12-01', -MAX_AMOUNT_CENTS], ['2025-12-31', MAX_AMOUNT_CENTS], ['2026-01-01', -1]] as const) {
+    seedTxn(db, { id: date, accountId: 'a1', date, amountCents, categoryId: 'c-food' });
+  }
+  const period = 'period=month&date=2025-12';
+  const s = (await app.inject({ method: 'GET', url: `/v1/spending?${period}`, headers: AUTH })).json();
+  assert.deepEqual([s.outCents, s.totalCents, s.categories], [0, 0, []]);
+  assert.deepEqual((await allRows(app, period, 1)).map((r) => r.amountCents), [-MAX_AMOUNT_CENTS, MAX_AMOUNT_CENTS]);
 });
 
 test('a month with income and no spending still reports In', async () => {

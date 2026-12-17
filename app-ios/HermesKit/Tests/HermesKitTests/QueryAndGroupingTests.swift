@@ -91,3 +91,19 @@ import Testing
     let food = ExpensesQuery(period: SpendingPeriod(kind: .year, year: 2026, month: 3), kind: .in, categoryId: ExpensesQuery.uncategorized, cursor: "abc")
     #expect(food.items.map { "\($0.name)=\($0.value ?? "")" } == ["period=year", "date=2026", "kind=in", "categoryId=uncategorized", "cursor=abc", "limit=50"])
 }
+
+@Test func expensePagesKeepDistinctLinesWhenAnEditRepeatsARow() {
+    func line(_ id: String, _ date: String) -> ExpenseRow {
+        ExpenseRow(transactionId: "t", lineId: id, date: date, name: "Synthetic Quill", categoryId: nil, categoryName: "Uncategorized",
+                   amountCents: 23, isSplit: true, isSplitDifference: false, pending: nil, hasReceipt: nil)
+    }
+    let first = line("a", "2026-03-09")
+    let second = line("b", "2026-03-01")
+    #expect([first].appendingPage([line("a", "2026-03-01"), second]) == [first, second])
+}
+
+@Test func aCategoryNamedUncategorizedKeepsItsOwnListId() throws {
+    let json = Data(#"[{"categoryId":null,"name":"Uncategorized","spentCents":81},{"categoryId":"q","name":"Uncategorized","spentCents":73}]"#.utf8)
+    let categories = try JSONDecoder().decode([SpendingCategory].self, from: json)
+    #expect(categories.map(\.listId) == [ExpensesQuery.uncategorized, "q"])
+}

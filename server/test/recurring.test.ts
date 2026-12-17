@@ -27,6 +27,14 @@ test('refresh replaces an item’s streams in positive cents with lowercase enum
   assert.deepEqual((deps.db.prepare('SELECT stream_id FROM recurring_streams').all() as { stream_id: string }[]).map((r) => r.stream_id), ['s3']);
 });
 
+test('half-cent Plaid amounts round to the nearest cent, half away from zero', async () => {
+  const { deps, plaid } = makeTestDeps();
+  seedItem(deps, { id: 'item-1', plaidItemId: 'p1', institutionName: 'Synthetic Bank', accessToken: 'tok' });
+  plaid.recurring = [stream('s1', { averageAmount: 16.025, lastAmount: -16.025 })];
+  await refreshRecurring(deps, 'item-1', 'tok');
+  assert.deepEqual(deps.db.prepare('SELECT average_cents, last_cents FROM recurring_streams').get(), { average_cents: 1603, last_cents: -1603 });
+});
+
 test('normalizeName and addInterval', () => {
   assert.equal(normalizeName('SYNTHETIC.COM #1234 555-012*X'), 'synthetic com x');
   assert.equal(addInterval('2026-01-31', 'monthly'), '2026-02-28');
@@ -37,6 +45,16 @@ test('normalizeName and addInterval', () => {
   assert.equal(addInterval('2026-03-15', 'unknown'), null);
   assert.equal(addDays('0099-12-31', 1), '0100-01-01');
   assert.equal(addInterval('0099-12-31', 'weekly'), '0100-01-07');
+});
+
+test('manual median uses only the last six charges and rolls from leap day', () => {
+  const { deps: { db } } = makeTestDeps();
+  for (const [i, cents] of [1, 110, 100, 111, 120, 90, 321].entries()) {
+    seedTxn(db, { id: String(i), accountId: 'manual', date: `2024-02-${23 + i}`, amountCents: -cents, payee: 'Synthetic Moss' });
+  }
+  db.prepare("INSERT INTO recurring_manual (id, name, match_text, frequency, created_at) VALUES ('m', 'Synthetic Moss', 'synthetic moss', 'annually', 'x')").run();
+  const item = getRecurring(db, '2025-02-28', false).upcoming[0]!;
+  assert.deepEqual([item.nextDate, item.amountCents, item.priceUpCents, item.variable, item.monthlyCents], ['2025-02-28', 111, 210, true, 9]);
 });
 
 test('a source corrected to an inflow stops being a bill or a fallback History charge', () => {
@@ -228,6 +246,10 @@ test('fully person-tagged splits never drive bill prices, source fallback or the
   seedSplit(db, { id: 'c', transactionId: 'src', amountCents: -1400, categoryId: null, personId: 'p1' });
   assert.equal(getRecurring(db, '2026-03-15', false).items.length, 0);
   assert.deepEqual(getPayeeHistory(db, { recurringId: 'man', limit: 200 }, '2026-03-15').rows, []);
+  for (const amount of [-1500, -1300]) {
+    db.prepare("UPDATE transactions SET amount_cents = ? WHERE id = 'src'").run(amount);
+    assert.deepEqual(getPayeeHistory(db, { recurringId: 'man', limit: 200 }, '2026-03-15').rows, []);
+  }
 });
 
 test('recurring arithmetic clamps the date ceiling for stored charges and every interval', () => {

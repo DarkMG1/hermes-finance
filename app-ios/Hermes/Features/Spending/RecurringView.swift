@@ -18,6 +18,7 @@ enum RecurringFrequency {
 
 struct RecurringView: View {
     @Environment(AppModel.self) private var model
+    @State private var loadGeneration = OpenGeneration()
     @State private var list: RecurringList?
     @State private var error: String?
     @State private var showHidden = false
@@ -85,15 +86,17 @@ struct RecurringView: View {
     }
 
     private func load() async {
-        guard let client = model.client else { return }
+        guard let client = model.client, !Task.isCancelled else { return }
         let requested = showHidden
+        let gen = loadGeneration.next()
+        var current: Bool { !Task.isCancelled && requested == showHidden && loadGeneration.accepts(gen, presented: false) }
         do {
             let loaded = try await client.recurring(includeHidden: requested)
-            guard !Task.isCancelled, requested == showHidden else { return }
+            guard current else { return }
             list = loaded
             error = nil
         } catch {
-            guard !Task.isCancelled, requested == showHidden else { return }
+            guard current else { return }
             self.error = errorMessage(error)
         }
     }

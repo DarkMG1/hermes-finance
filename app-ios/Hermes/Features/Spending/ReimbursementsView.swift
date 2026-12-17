@@ -8,7 +8,7 @@ struct ReimbursementsView: View {
     @State private var generation = 0
     @State private var error: String?
     @State private var opened: LedgerTransaction?
-    @State private var openGeneration = 0
+    @State private var openGeneration = OpenGeneration()
     @State private var showsEarlier = false
     /// Rows still tagged Reimbursement that could move to IOUs; false on servers before 2.1.0.
     @State private var canCleanUp = false
@@ -41,6 +41,7 @@ struct ReimbursementsView: View {
         }
         .task { await load() }
         .refreshable { await load() }
+        .onDisappear { _ = openGeneration.next() }
         .sheet(item: $opened) { transaction in TransactionDetailSheet(transaction: transaction) { await load() } }
     }
 
@@ -98,17 +99,17 @@ struct ReimbursementsView: View {
     /// Rows carry ids only, so the transaction is read fresh; a slow read must not open over a sheet a later tap already opened.
     private func open(_ id: String) async {
         guard let reader = model.reader else { return }
-        openGeneration += 1
-        let gen = openGeneration
+        let gen = openGeneration.next()
+        var current: Bool { !Task.isCancelled && openGeneration.accepts(gen, presented: opened != nil) }
         do {
             let transaction = try await reader.read("/v1/transactions/\(id)", as: LedgerTransaction.self).value
-            guard gen == openGeneration, opened == nil else { return }
+            guard current else { return }
             opened = transaction
             error = nil
         } catch ClientError.api(status: 404, _) {
-            await load()
+            if current { await load() }
         } catch {
-            self.error = errorMessage(error)
+            if current { self.error = errorMessage(error) }
         }
     }
 }
