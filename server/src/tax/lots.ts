@@ -18,6 +18,13 @@ export const TOLERANCE = 1e-4;
 const SHARE_SCALE = 1e9;
 const units = (quantity: number) => Math.round(quantity * SHARE_SCALE);
 const difference = (a: number, b: number) => (units(a) - units(b)) / SHARE_SCALE;
+function proportionalCents(cents: number, part: number, total: number) {
+  const product = BigInt(cents) * BigInt(part);
+  const divisor = BigInt(total);
+  // BigInt division truncates, and half-cent ties round toward positive infinity even for fees.
+  const offset = product < 0n ? (1n - divisor) / 2n : divisor / 2n;
+  return Number((product + offset) / divisor);
+}
 /** Split ratios a report's rounded added shares are snapped to: n/m with n, m ≤ 20. */
 const RATIOS = Array.from({ length: 400 }, (_, i) => (Math.floor(i / 20) + 1) / ((i % 20) + 1));
 /** Plaid's tax-advantaged investment subtypes: sales there aren't taxable, but their buys still wash a taxable loss. */
@@ -55,7 +62,7 @@ function take(lot: { quantity: number; costCents: number }, q: number, original 
     return all;
   }
   const sold = units(original.quantity) - units(lot.quantity) + units(q);
-  const costCents = Math.round(original.costCents * sold / units(original.quantity)) - (original.costCents - lot.costCents);
+  const costCents = proportionalCents(original.costCents, sold, units(original.quantity)) - (original.costCents - lot.costCents);
   lot.quantity = difference(lot.quantity, q);
   lot.costCents -= costCents;
   return { quantity: q, costCents };
@@ -147,17 +154,27 @@ export function load(db: Db, asOf: string) {
     const r = slot(e);
     if (r && fits.has(e.id) && Math.abs(left.get(r.id)!) < TOLERANCE) matched.set(r.id, e);
   }
-  for (const [id, e] of matched) {
-    const key = pair(e.accountId, e.securityId);
+  const matchedEntries = new Map<string, string>();
+  for (const [key, receipts] of Map.groupBy(matched, ([, e]) => pair(e.accountId, e.securityId))) {
     const offset = before.get(key) ?? 0;
-    const quantity = e.quantity + left.get(id)!;
-    // A rounded receipt and its entered lots must still add up to the actual holding.
-    const adjust = Math.abs(offset) < TOLERANCE && quantity + offset >= DUST;
-    e.quantity = units(quantity + (adjust ? offset : 0)) / SHARE_SCALE;
-    if (adjust) before.set(key, 0);
-    left.set(id, 0);
+    const reconcile = Math.abs(offset) < TOLERANCE;
+    const [, target] = receipts.find(([id]) => left.get(id)) ?? receipts[0]!;
+    // Receipt rounding can cancel across lots, so fill only the net gap before replaying sales.
+    let needed = receipts.reduce((sum, [id]) => sum + units(left.get(id)!), units(offset));
+    for (const [id, e] of receipts) {
+      const gap = units(left.get(id)!);
+      const change = gap * needed > 0 ? Math.sign(gap) * Math.min(Math.abs(gap), Math.abs(needed)) : 0;
+      e.quantity = (units(e.quantity) + (reconcile ? change : gap)) / SHARE_SCALE;
+      needed -= change;
+      left.set(id, 0);
+    }
+    if (reconcile && units(target.quantity) + needed >= units(DUST)) {
+      target.quantity = (units(target.quantity) + needed) / SHARE_SCALE;
+      matchedEntries.set(key, target.id);
+      before.set(key, 0);
+    }
   }
-  return { tickerOf, rows, holdings, entered, before, fits, mismatched, superseded, received: [...received.values()].map((r) => ({ ...r, left: left.get(r.id)! })) };
+  return { tickerOf, rows, holdings, entered, before, fits, mismatched, superseded, matchedEntries, received: [...received.values()].map((r) => ({ ...r, left: left.get(r.id)! })) };
 }
 
 /** Shares held before the history (or of one received row) that no entered lot covers yet: the most a new entered lot may hold. */
@@ -187,7 +204,7 @@ export function buildLots(db: Db, asOf: string): {
   const accounts = db.prepare("SELECT id, subtype, lot_method AS lotMethod FROM accounts WHERE type = 'investment'")
     .all() as { id: string; subtype: string | null; lotMethod: LotMethod | null }[];
   const sheltered = new Map(accounts.map((a) => [a.id, SHELTERED.has((a.subtype ?? '').toLowerCase())]));
-  const { tickerOf, rows, holdings, entered, before, fits, mismatched, received } = load(db, asOf);
+  const { tickerOf, rows, holdings, entered, before, fits, mismatched, received, matchedEntries } = load(db, asOf);
   const keyOf = (id: string) => holdingKey({ securityId: id, ticker: tickerOf(id), type: null, isCash: 0 });
   const holdingOf = new Map(holdings.map((h) => [pair(h.accountId, h.securityId), h]));
 
@@ -221,7 +238,14 @@ export function buildLots(db: Db, asOf: string): {
         // added shares rounded to 4 decimals: the nearest simple ratio within that rounding is the split's
         const snapped = RATIOS.reduce((b, x) => (Math.abs(x * total - after) < Math.abs(b * total - after) ? x : b));
         const ratio = Math.abs(snapped * total - after) <= 5e-5 + DUST ? snapped : after / total;
-        if (total >= DUST && after >= 0) for (const l of held) l.quantity *= ratio;
+        if (total >= DUST && after >= 0) {
+          for (const l of held) l.quantity *= ratio;
+          // The holding already includes the reported split shares, so snapping must not multiply a receipt correction.
+          const entry = matchedEntries.get(pair(r.accountId, r.securityId));
+          const target = entry && held.find((l) => l.base === entry);
+          const residual = difference(after, total * ratio);
+          if (target && residual && target.quantity + residual >= DUST) target.quantity = units(target.quantity + residual) / SHARE_SCALE;
+        }
         continue;
       }
       const pool = lots.filter((l) => l.accountId === r.accountId && l.securityId === r.securityId && l.quantity >= DUST && l.since <= r.date)
@@ -245,7 +269,7 @@ export function buildLots(db: Db, asOf: string): {
       let cumulative = 0, allocated = 0;
       parts.forEach((p, i) => {
         cumulative += units(p.quantity);
-        const total = i === parts.length - 1 ? -r.amountCents : Math.round(-r.amountCents * cumulative / sold);
+        const total = i === parts.length - 1 ? -r.amountCents : proportionalCents(-r.amountCents, cumulative, sold);
         const proceedsCents = total - allocated;
         allocated = total;
         const known = p.lot !== null && p.lot.status !== 'unverified';
@@ -311,15 +335,28 @@ export function buildLots(db: Db, asOf: string): {
   const fifo = replay();
   let selected = fifo;
   let candidates = accounts.filter((a) => inferred[a.id] && matches(fifo.lots, a.id) === false);
+  const rejected: string[] = [];
   for (const { id } of candidates) methods[id] = 'hifo';
   // Reverting a failed trial can change another account's wash-adjusted basis.
   while (candidates.length) {
     selected = replay();
     const failed = candidates.filter((a) => !matches(selected.lots, a.id));
     if (!failed.length) break;
-    for (const { id } of failed) methods[id] = 'fifo';
+    for (const { id } of failed) {
+      methods[id] = 'fifo';
+      rejected.push(id);
+    }
     candidates = candidates.filter((a) => methods[a.id] === 'hifo');
     if (!candidates.length) selected = fifo;
+  }
+  // Two HIFO trials can wash into each other even when one alone matches both accounts.
+  if (rejected.length > 1) for (const id of rejected) {
+    if (matches(selected.lots, id) !== false) continue;
+    methods[id] = 'hifo';
+    const trial = replay();
+    if (matches(trial.lots, id) && accounts.every((a) =>
+      !inferred[a.id] || !matches(selected.lots, a.id) || matches(trial.lots, a.id))) selected = trial;
+    else methods[id] = 'fifo';
   }
   const { lots, sales, washUsed, preSold, receivedSold } = selected;
   const basis = Object.fromEntries(accounts.map((a) => [a.id, matches(lots, a.id)]));
@@ -413,7 +450,7 @@ export function planSales(db: Db, built: ReturnType<typeof buildLots>, sell: { a
       const lot = left.find((l) => l.id === t.id)!;
       const got = take(lot, t.takeQuantity, lot.original);
       const next = soldUnits + units(got.quantity);
-      const proceedsCents = Math.round(price * next / SHARE_SCALE) - Math.round(price * soldUnits / SHARE_SCALE);
+      const proceedsCents = proportionalCents(price, next, SHARE_SCALE) - proportionalCents(price, soldUnits, SHARE_SCALE);
       soldUnits = next;
       parts.push({ lot: lot.original, ...got, proceedsCents, taxable });
     }
