@@ -272,19 +272,36 @@ test('splitting a proposed sale cannot spend replacement shares on a rounding lo
 });
 
 test('a proposed sale rounds the disallowed loss across all parts of a losing lot', async () => {
-  for (const [quantity, cost, price, expected] of [[1, 15002, 10001, 2501], [2 / 3, 10003, 15000, 2]] as const) {
+  for (const [quantity, cost, price, replacement, expected] of [
+    [1, 15002, 10001, 0.5, 2501],
+    [2 / 3, 10003, 15000, 1 / 3, 2],
+    [2 / 3, 10002, 15000, 0.5, 2],
+  ] as const) {
     const { deps, db } = await setup();
     seedAccount(db, { id: 'brk', type: 'investment', subtype: 'brokerage' });
     security(db, 'sx', 'SYNQ');
     buy(db, 'brk', 'sx', '2025-06-01', quantity, cost);
-    buy(db, 'brk', 'sx', '2026-03-01', quantity / 2, 5000);
-    holding(db, 'brk', 'sx', quantity * 1.5, price, cost + 5000);
+    buy(db, 'brk', 'sx', '2026-03-01', replacement, 5000);
+    holding(db, 'brk', 'sx', quantity + replacement, price, cost + 5000);
     const half = { accountId: 'brk', securityId: 'sx', quantity: quantity / 2 };
     const { sales } = whatIf(deps, 2026, TODAY, { sell: [half, half] });
     assert.equal(sales.length, 2);
     assert.equal(sales.reduce((n, s) => n + s.washDisallowedCents, 0), expected);
     assert.ok(sales.every((s) => s.washDisallowedCents <= s.costCents - s.proceedsCents));
   }
+});
+
+test('a proposed sale in two parts rounds a half-cent wash loss up', async () => {
+  const { deps, db } = await setup();
+  seedAccount(db, { id: 'brk', type: 'investment', subtype: 'brokerage' });
+  security(db, 'sx', 'SYNQ');
+  buy(db, 'brk', 'sx', '2025-06-01', 0.8, 9204);
+  buy(db, 'brk', 'sx', '2026-03-01', 0.3, 3000);
+  holding(db, 'brk', 'sx', 1.1, 10000, 12204);
+  const sell = [0.3, 0.5].map((quantity) => ({ accountId: 'brk', securityId: 'sx', quantity }));
+  const { sales } = whatIf(deps, 2026, TODAY, { sell });
+  // 3/8 of the 1,204-cent loss is 451.5 cents.
+  assert.equal(sales.reduce((n, s) => n + s.washDisallowedCents, 0), 452);
 });
 
 test('selling half a fractional lot at its purchase price rounds cost and proceeds to the same cent', async () => {
