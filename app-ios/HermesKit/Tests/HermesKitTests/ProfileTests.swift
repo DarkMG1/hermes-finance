@@ -21,15 +21,16 @@ import Testing
 }
 
 @Test func effectiveRateRoundsOnceFromFederalCents() throws {
-    func rate(tax: Int) throws -> String? {
+    func rate(tax: Int, apiRate: Double = 0.1355) throws -> String? {
         let json = """
-        {"year":2025,"forms":[],"effectiveRate":0.1355,"returns":[
+        {"year":2025,"forms":[],"effectiveRate":\(apiRate),"returns":[
             {"id":"state","jurisdiction":"XA","totalTaxCents":800,"totalIncomeCents":20000},
             {"id":"fed","jurisdiction":"federal","totalTaxCents":\(tax),"totalIncomeCents":20000}
         ]}
         """
         return try JSONDecoder().decode(TaxYears.Year.self, from: Data(json.utf8)).effectiveRateText
     }
+    #expect(try rate(tax: 2690, apiRate: 0.1345) == (0.135).formatted(.percent.precision(.fractionLength(1))))
     // 13.545% and 13.55% have the same API rate but display as different tenths.
     #expect(try rate(tax: 2709) == (0.135).formatted(.percent.precision(.fractionLength(1))))
     #expect(try rate(tax: 2710) == (0.136).formatted(.percent.precision(.fractionLength(1))))

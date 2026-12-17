@@ -420,7 +420,7 @@ public struct TaxYears: Codable, Sendable, Equatable {
         public var effectiveRateText: String? {
             guard let federal = returns.first(where: { $0.jurisdiction == "federal" }),
                   let tax = federal.totalTaxCents, let income = federal.totalIncomeCents, income > 0 else { return nil }
-            return (Decimal(tax) / Decimal(income)).formatted(.percent.precision(.fractionLength(1)))
+            return (Decimal(tax) / Decimal(income)).formatted(.percent.precision(.fractionLength(1)).rounded(rule: .toNearestOrAwayFromZero))
         }
     }
     public let years: [Year]
