@@ -8,7 +8,7 @@ import { computeFederal } from './federal.ts';
 import { federalFigures, openYears, stateFigures } from './figures.ts';
 import { getScenario, getTaxInputs } from './inputs.ts';
 import { buildLots, planSales, SHELTERED } from './lots.ts';
-import { futurePaychecks, stubLines } from './paychecks.ts';
+import { futurePaychecks, stubLines, type Paycheck } from './paychecks.ts';
 import { hasLeft } from './schedule.ts';
 import { computeState, type Residency, type StateInput } from './state.ts';
 import type { ReturnResult, TaxNote, TaxProjection, WhatIf } from './types.ts';
@@ -26,6 +26,26 @@ export const liability = (returns: ReturnResult[]) => sum(returns.filter((r) => 
 
 type Options = { advice?: boolean; harvest?: boolean };
 const METHOD = { fifo: 'FIFO', hifo: 'highest cost first', specific: 'specific lots' } as const;
+
+function capEstimates(checks: Paycheck[], through: string, missing: number) {
+  const covered = checks.filter((p) => p.date <= through && p.grossCents);
+  const estimated = sum(covered, (p) => p.grossCents);
+  if (estimated <= missing) return checks;
+  let total = 0, allocated = 0;
+  for (const p of covered) {
+    total += p.grossCents;
+    const gross = Math.round(total * missing / estimated) - allocated;
+    allocated += gross;
+    const scale = (cents: number) => Math.round(cents * gross / p.grossCents);
+    p.federalCents = scale(p.federalCents);
+    for (const l of p.states) {
+      l.withheldCents = scale(l.withheldCents);
+      if (l.wagesCents !== null) l.wagesCents = scale(l.wagesCents);
+    }
+    p.grossCents = gross;
+  }
+  return checks.filter((p) => p.grossCents || !covered.includes(p));
+}
 
 /** Advice is computed only for the plain projection (no change), and never inside its own what-ifs; `harvest: false` skips the sale what-ifs. */
 function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, opts?: Options) {
@@ -98,6 +118,16 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
   const stubs = payStubs(db, { from: start, to: end }).stubs;
   const assigned = stubs.filter((s) => s.jobId !== null);
   if (stubs.length > assigned.length) ask(`${plural(stubs.length - assigned.length, 'pay stub')} not assigned to a job: not counted`);
+  const ytd = jobs.map((j) => {
+    const last = j.stubs.filter((s) => inYear(s) && s.ytdGrossCents !== null)
+      .sort((a, b) => b.payDate.localeCompare(a.payDate) || b.ytdGrossCents! - a.ytdGrossCents!)[0];
+    if (!last) return null;
+    const mine = j.stubs.filter((s) => s.payDate >= start && s.payDate <= last.payDate);
+    const missing = last.ytdGrossCents! - sum(mine, (s) => s.grossCents);
+    // rounding or a small correction is not a doubled stub: it takes over half the smallest stub that paid anything
+    if (-missing > Math.min(...mine.map((s) => s.grossCents).filter(Boolean)) / 2) ask(`${j.employer}: its pay stubs add up to more than the latest stub's year-to-date; one may be saved twice`);
+    return { last, date: mine.at(-1)!.payDate, missing: Math.max(0, missing) };
+  });
   const paychecks = (deferralShare: number) => jobs.map((j) => futurePaychecks(j, j.stubs, year, today, {
     figures: fed.figures, scenario: j === scenarioJob ? scenario : null, stateOn, deferralShare,
     stateTax: (code, annual) => {
@@ -106,22 +136,24 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
         residency: [{ code, from: start, to: end }] }, m.model).taxCents;
     },
     stateSupplementalRate: (code) => modelOf(code)?.model.supplementalRate ?? null,
-  }));
+  })).map((checks, i) => {
+    const total = ytd[i];
+    return total ? capEstimates(checks, total.last.payDate, total.missing) : checks;
+  });
+  const beforeChecks = notes.length;
   const checks = paychecks(0);
+  const fallbackNotes = notes.splice(beforeChecks);
   const earlier = jobs.flatMap((j, i) => {
-    const last = j.stubs.find((s) => inYear(s) && s.ytdGrossCents !== null);
-    if (last?.ytdGrossCents == null) return [];
-    const mine = j.stubs.filter((s) => s.payDate >= start && s.payDate <= last.payDate);
-    const missing = last.ytdGrossCents - sum(mine, (s) => s.grossCents);
-    // rounding or a small correction is not a doubled stub: it takes over half the smallest stub that paid anything
-    if (-missing > Math.min(...mine.map((s) => s.grossCents).filter(Boolean)) / 2) ask(`${j.employer}: its pay stubs add up to more than the latest stub's year-to-date; one may be saved twice`);
+    if (!ytd[i]) return [];
+    const { last, date, missing } = ytd[i];
     const gap = missing - sum(checks[i]!.filter((p) => p.date <= last.payDate), (p) => p.grossCents);
     if (gap <= 0) return [];
-    return [{ date: mine.at(-1)!.payDate, grossCents: gap, federalCents: 0,
+    return [{ date, grossCents: gap, federalCents: 0,
       states: stubLines(last).map((l) => ({ state: l.state, withheldCents: 0, wagesCents: l.wagesCents === null || !last.grossCents ? null : Math.round(l.wagesCents * gap / last.grossCents) })),
       assumption: `${j.employer}: ${usd(gap)} earlier pay not in Hermes (from the stub's year-to-date); its withholding isn't counted` }];
   });
   for (const e of earlier) note(e.assumption);
+  notes.push(...fallbackNotes);
   let projected = checks.flat();
   const gross = sum(assigned, (s) => s.grossCents) + sum(earlier, (e) => e.grossCents) + sum(projected, (p) => p.grossCents);
   const k401 = Math.min(gross, blank((scenario ?? inputs).k401Cents, `No 401(k) contributions entered for ${year}`));
@@ -282,12 +314,18 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
     modelOf(code)?.model ?? null);
   // credit for another state's tax: its tax on the income both states tax, as a share of what it taxes
   const first = new Map(codes.map((c) => [c, state(c, 0)]));
+  const shared = new Map<string, number>();
   const states = codes.map((code) => {
     const other = sum(codes.filter((c) => c !== code), (c) => {
       const doubled = sum(items.filter((i) => i.sourceState === c && resident(code, i.date)),
         (i) => i.wagesCents + i.investmentCents);
-      const taxed = line(first.get(c)!, 'stateIncome');
-      return doubled > 0 && taxed > 0 ? Math.round(first.get(c)!.taxCents * Math.min(doubled, taxed) / taxed) : 0;
+      const source = first.get(c)!;
+      const taxed = line(source, 'stateIncome');
+      if (doubled <= 0 || taxed <= 0) return 0;
+      const previous = shared.get(c) ?? 0;
+      const total = Math.min(previous + doubled, taxed);
+      shared.set(c, total);
+      return Math.round(source.taxCents * total / taxed) - Math.round(source.taxCents * previous / taxed);
     });
     return other ? state(code, other) : first.get(code)!;
   });

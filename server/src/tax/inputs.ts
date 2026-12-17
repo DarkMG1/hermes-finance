@@ -28,7 +28,20 @@ function matched(db: Db): string[] {
     JOIN accounts b ON b.id = o.account_id AND b.subtype = 'roth'
     WHERE t.type = 'transfer' AND t.amount_cents < 0 AND abs(julianday(o.date) - julianday(t.date)) <= 7
     ORDER BY gap, t.date, t.id, entry`).all() as { id: string; entry: string }[];
-  return [...oneToOne(pairs, (x) => x.id, (x) => x.entry).keys()];
+  const byEntry = oneToOne(pairs, (x) => x.entry, (x) => x.id);
+  const covered = new Set(byEntry.values());
+  const transfers = Map.groupBy(pairs.filter((x) => !x.entry.startsWith('hand:')), (x) => x.id);
+  // Move a nearest match only when doing so covers another incoming transfer.
+  const cover = (id: string, seen: Set<string>): boolean => transfers.get(id)!.some(({ entry }) => {
+    if (seen.has(entry)) return false;
+    seen.add(entry);
+    const other = byEntry.get(entry);
+    if (other !== undefined && !cover(other, seen)) return false;
+    byEntry.set(entry, id);
+    return true;
+  });
+  for (const id of transfers.keys()) if (!covered.has(id)) cover(id, new Set());
+  return [...byEntry.values()];
 }
 
 /** Pairs taken in order, each side used once: left id → right id. */
