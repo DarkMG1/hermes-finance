@@ -5,7 +5,10 @@ import UIKit
 /// With `locked` it also offers Unlock.
 @MainActor @Observable
 final class PrivacyCover {
-    private(set) var isVisible = false
+    private(set) var isVisible = false {
+        didSet { banner?.window.isHidden = isVisible }
+    }
+    private var banner: (window: UIWindow, restore: () -> Void)?
     private var window: UIWindow?
     private weak var previousKey: UIWindow?
     /// Bumped by every show and hide, so a fade that finishes after a newer show or hide can't touch the window.
@@ -14,10 +17,34 @@ final class PrivacyCover {
     /// The field that had the keyboard when the cover went up; it gets it back when the cover comes down unlocked.
     private weak var editing: UIResponder?
 
-    func show(locked: Bool, message: String?, signOut: (() -> Void)? = nil, unlock: @escaping () -> Void) {
+    private var scene: UIWindowScene? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        guard let scene = scenes.first(where: { [.foregroundActive, .foregroundInactive].contains($0.activationState) }) ?? scenes.first
-        else { return }
+        return scenes.first(where: { [.foregroundActive, .foregroundInactive].contains($0.activationState) }) ?? scenes.first
+    }
+
+    func showBanner(until deadline: ContinuousClock.Instant, end: @escaping () -> Void) {
+        guard let scene, let app = scene.windows.first(where: { $0.windowLevel == .normal && !$0.isHidden }) else { return }
+        let window = BannerWindow(windowScene: scene)
+        let host = UIHostingController(rootView: TestModeBanner(deadline: deadline, end: end))
+        let height = host.sizeThatFits(in: app.bounds.size).height
+        window.windowLevel = .normal + 1
+        window.frame.size.height = app.safeAreaInsets.top + height
+        window.rootViewController = host
+        banner = (window, { [frame = app.frame] in app.frame = frame })
+        // Reserve room for navigation controls on sheets too, which ignore the root view's safe area.
+        app.frame = app.frame.inset(by: UIEdgeInsets(top: height, left: 0, bottom: 0, right: 0))
+        window.isHidden = isVisible
+    }
+
+    func hideBanner() {
+        guard let banner else { return }
+        banner.window.isHidden = true
+        banner.restore()
+        self.banner = nil
+    }
+
+    func show(locked: Bool, message: String?, signOut: (() -> Void)? = nil, unlock: @escaping () -> Void) {
+        guard let scene else { return }
         if let stale = self.window, stale.windowScene !== scene {
             restoreVoiceOver()
             stale.isHidden = true
@@ -77,6 +104,38 @@ final class PrivacyCover {
     private func restoreVoiceOver() {
         hiddenFromVoiceOver.forEach { $0.accessibilityElementsHidden = false }
         hiddenFromVoiceOver = []
+    }
+}
+
+private final class BannerWindow: UIWindow {
+    override var canBecomeKey: Bool { false }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        point.y >= safeAreaInsets.top && super.point(inside: point, with: event)
+    }
+}
+
+private struct TestModeBanner: View {
+    let deadline: ContinuousClock.Instant
+    let end: () -> Void
+    @AppStorage("appearance") private var appearance = Appearance.system
+
+    var body: some View {
+        HStack(spacing: Space.m) {
+            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                let remaining = max(.zero, deadline - ContinuousClock.now)
+                let time = remaining.formatted(.time(pattern: .minuteSecond(padMinuteToLength: 2, roundFractionalSeconds: .up)))
+                Text("Test mode · \(time) left").textStyle(.subhead).monospacedDigit()
+            }
+            Spacer()
+            Button(action: end) {
+                Text("End now").textStyle(.headline, color: Palette.accent)
+                    .frame(minHeight: Space.xxl + Space.m).contentShape(.rect)
+            }
+        }
+        .padding(.horizontal, Space.l)
+        .background(Palette.surface)
+        .preferredColorScheme(appearance.colorScheme)
     }
 }
 

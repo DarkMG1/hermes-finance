@@ -44,7 +44,6 @@ struct HermesApp: App {
             Group {
                 if model.reader == nil { ConnectView() } else { MainTabs() }
             }
-            .modifier(TestModeBanner())
             .environment(model)
             .environment(lock)
             .environment(model.receiptQueue)
@@ -62,7 +61,7 @@ struct HermesApp: App {
                 await model.refreshReferenceData(coalescing: true)
             }
             .onChange(of: model.reader != nil) { _, connected in
-                if connected { lock.didConnect(enabled: AppLock.requireFaceID) } else { lock.endTestMode() }
+                if connected { lock.didConnect(enabled: AppLock.requireFaceID) } else { lock.didDisconnect() }
             }
             .onChange(of: scenePhase, initial: true) { _, phase in
                 // balances hide whenever Hermes leaves the screen; showing them again needs Face ID
@@ -139,29 +138,6 @@ struct HermesApp: App {
     }
 }
 
-struct TestModeBanner: ViewModifier {
-    @Environment(AppLock.self) private var lock
-
-    func body(content: Content) -> some View {
-        content.safeAreaInset(edge: .top, spacing: .zero) {
-            if let deadline = lock.testModeUntil {
-                HStack(spacing: Space.m) {
-                    TimelineView(.periodic(from: .now, by: 1)) { _ in
-                        let remaining = max(.zero, deadline - ContinuousClock.now)
-                        let time = remaining.formatted(.time(pattern: .minuteSecond(padMinuteToLength: 2, roundFractionalSeconds: .up)))
-                        Text("Test mode · \(time) left").textStyle(.subhead).monospacedDigit()
-                    }
-                    Spacer()
-                    Button("End now", action: lock.endTestMode).textStyle(.headline, color: Palette.accent)
-                }
-                .padding(.horizontal, Space.l)
-                .padding(.vertical, Space.s)
-                .background(Palette.surface)
-            }
-        }
-    }
-}
-
 struct MainTabs: View {
     @Environment(AppModel.self) private var model
     @Environment(AppLock.self) private var lock
@@ -195,7 +171,7 @@ struct MainTabs: View {
                 model.importNote = "Close what's open in Hermes, then send the PDF again."
             }
         }
-        .sheet(isPresented: $openingPDF) { ProfileGate().modifier(TestModeBanner()) }
+        .sheet(isPresented: $openingPDF) { ProfileGate() }
     }
 }
 

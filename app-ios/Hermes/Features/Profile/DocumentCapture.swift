@@ -255,7 +255,6 @@ struct ProfileCaptureFlow: View {
                                  }, onByHand: { byHand = true })
             }
         }
-        .modifier(TestModeBanner())
         .onAppear { drafting.wrappedValue = true }
         .onDisappear { drafting.wrappedValue = false }
     }

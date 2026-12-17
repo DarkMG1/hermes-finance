@@ -9,6 +9,7 @@ struct SettingsView: View {
     @Environment(\.webAuthenticationSession) private var webAuth
     @AppStorage("appearance") private var appearance = Appearance.system
     @State private var requireFaceID = AppLock.requireFaceID
+    @State private var startingTestMode = false
     @State private var testModeError: String?
     @State private var banks: LoadState<[Bank]> = .loading
     @State private var linker = BankLinker()
@@ -150,7 +151,10 @@ struct SettingsView: View {
             if AppLock.hasBiometricHardware {
                 Section {
                     Button("Unlock for 15 minutes") {
+                        guard !startingTestMode else { return }
+                        startingTestMode = true
                         Task {
+                            defer { startingTestMode = false }
                             testModeError = nil
                             switch await lock.startTestMode() {
                             case .confirmed: break
@@ -159,7 +163,7 @@ struct SettingsView: View {
                             }
                         }
                     }
-                    .disabled(lock.testModeOn || !AppLock.canUseFaceID)
+                    .disabled(startingTestMode || lock.testModeOn || !AppLock.canUseFaceID)
                     InlineError(message: testModeError)
                 } header: {
                     Text("Device test mode")
@@ -208,7 +212,7 @@ struct SettingsView: View {
         .task { await loadAiUsage() }
         .task { await checkProfile() }
         .refreshable { await loadBanks(); await loadAiUsage(); await checkProfile() }
-        .sheet(isPresented: $openingProfile) { ProfileGate().modifier(TestModeBanner()) }
+        .sheet(isPresented: $openingProfile) { ProfileGate() }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.commaSeparatedText]) { result in
             model.queueCSV(result)
         }
