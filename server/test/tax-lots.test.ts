@@ -102,6 +102,16 @@ test('inference adds each holding\'s miss, so misses in opposite directions do n
   assert.deepEqual(r.lots.filter((l) => l.accountId === 'brk').map((l) => [l.securityId, l.quantity, l.costCents]), [['sx', 8, 80000], ['sy', 10, 116000]]);
 });
 
+test('lot rounding tolerance cannot create shares when none are left', async () => {
+  const { db, send } = setup();
+  const lot = { accountId: 'brk', securityId: 'sx', acquiredOn: '2024-02-29', quantity: 0.000001, costCents: 1 };
+  holding(db, 'brk', 'sx', lot.quantity, 1);
+  assert.equal((await send('POST', '/v1/tax/lots', lot)).statusCode, 201);
+  assert.equal((await send('POST', '/v1/tax/lots', lot)).json().field, 'quantity');
+  assert.equal((await send('POST', '/v1/tax/lots', { ...lot, receivedId: 'missing' })).json().field, 'quantity');
+  assert.equal(db.prepare('SELECT count(*) FROM lot_entries').pluck().get(), 1);
+});
+
 test('an owner-set method wins over inference', async () => {
   const { db, get, send } = setup();
   twoLotsOneSale(db, 80000);

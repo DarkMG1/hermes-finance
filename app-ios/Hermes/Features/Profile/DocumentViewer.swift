@@ -101,8 +101,7 @@ struct DocumentViewer: View {
         error = nil
         defer { reading = false }
         do {
-            let read = try await client.rereadDocument(id: document.id)
-            if read.reads.isEmpty { error = "Couldn't read this." } else { reread = read }
+            reread = try await client.rereadDocument(id: document.id)
         } catch {
             show(error, RedactionPreview.readProblem(error))
         }

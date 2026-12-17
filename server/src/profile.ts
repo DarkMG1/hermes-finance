@@ -70,14 +70,17 @@ export function stubMatches(db: Db, stub: PayStub, today: string): PayStubMatche
   const rows = candidates(db, stub);
   const l = lookups(db, rows, memberships(db, today));
   const suggestions = rows.filter((r) => r.amount_cents === stub.netCents).map((r) => [r.id]);
-  rows.forEach((a, i) => rows.slice(i + 1).forEach((b) => { if (a.amount_cents + b.amount_cents === stub.netCents) suggestions.push([a.id, b.id]); }));
+  const byAmount = Map.groupBy(rows.keys(), (i) => rows[i]!.amount_cents);
+  rows.forEach((a, i) => {
+    for (const j of byAmount.get(stub.netCents - a.amount_cents) ?? []) if (j > i) suggestions.push([a.id, rows[j]!.id]);
+  });
   return { deposits: rows.map((r) => rowToTransaction(r, l)), suggestions };
 }
 
 /** Distinct candidate deposits that add up to the stub's net exactly. */
 export function linkable(db: Db, stub: PayStub, ids: string[]): boolean {
-  const amounts = new Map(candidates(db, stub).map((r) => [r.id, r.amount_cents]));
-  return new Set(ids).size === ids.length && ids.every((id) => amounts.has(id)) && ids.reduce((n, id) => n + amounts.get(id)!, 0) === stub.netCents;
+  const selected = candidates(db, stub).filter((r) => ids.includes(r.id));
+  return selected.length === ids.length && selected.reduce((n, r) => n + r.amount_cents, 0) === stub.netCents;
 }
 
 const NO_SPLIT = {
@@ -89,9 +92,7 @@ const NO_SPLIT = {
 };
 export type NoSplit = keyof typeof NO_SPLIT;
 
-/** The two lines splitting the stub's one deposit would write (pay in the deposit's category, the reimbursement as a payback from the job's
- *  reimburser), or the first reason there is no such split. A stub that states no reimbursement uses its other pay. Reads only.
- *  transactionIds: the deposit to try instead of the linked one; people: `listPeople(db, true)` when the caller already has it. */
+// Only stubs saved before reimbursement tracking fall back to other pay.
 export function reimbursementSplit(db: Db, stub: PayStub, transactionIds?: string[], people?: Person[]): ReimbursementSplit | NoSplit {
   const cents = stub.reimbursementCents ?? stub.otherPayCents;
   if (!cents) return 'none';
@@ -121,8 +122,7 @@ export function reimbursementSplit(db: Db, stub: PayStub, transactionIds?: strin
     balanceAfterCents: (people ?? listPeople(db, true)).find((p) => p.id === person.id)!.balanceCents - cents };
 }
 
-/** Splits the stub's deposit as `reimbursementSplit` says, through the split write a hand-made split uses; 409 when there is nothing to split
- *  (so a second call never splits twice: the deposit is already split). stated: only a reimbursement the stub states, never its other pay. */
+// Link-time splits require a stated reimbursement.
 export function splitReimbursement(db: Db, stub: PayStub, nowIso: string, stated = false): void {
   const s = stated && !stub.reimbursementCents ? 'none' : reimbursementSplit(db, stub);
   if (typeof s === 'string') throw new ApiError(409, 'NO_REIMBURSEMENT_SPLIT', NO_SPLIT[s]);
@@ -137,7 +137,8 @@ export function taxYears(db: Db): TaxYears {
   const forms = db.prepare(`${FORM} ORDER BY year DESC, payer, id`).all() as TaxForm[];
   return { years: [...new Set([...returns, ...forms].map((x) => x.year))].sort((a, b) => b - a).map((year) => {
     const fed = returns.find((r) => r.year === year && r.jurisdiction === 'federal');
-    const rate = fed && fed.totalTaxCents !== null && (fed.totalIncomeCents ?? 0) > 0 ? Math.round((fed.totalTaxCents / fed.totalIncomeCents!) * 10000) / 10000 : null;
+    const income = fed?.totalIncomeCents ?? 0;
+    const rate = fed?.totalTaxCents != null && income > 0 ? Math.round(fed.totalTaxCents * 10000 / income) / 10000 : null;
     return { year, returns: returns.filter((r) => r.year === year), forms: forms.filter((f) => f.year === year), effectiveRate: rate };
   }) };
 }
@@ -146,23 +147,16 @@ const SUMS = { grossCents: 'gross_cents', federalCents: 'federal_cents', stateCe
   medicareCents: 'medicare_cents', retirementCents: 'retirement_cents', otherDeductionsCents: 'other_deductions_cents', otherPayCents: 'other_pay_cents',
   netCents: 'net_cents' } as const satisfies Partial<Record<keyof PayStub, string>>;
 
-/** Stubs in the range (newest first) with year-to-date totals: for each job and calendar year among them, every stub of that job
- *  that year from Jan 1 through the latest returned pay date, whatever `from` is. */
 export function payStubs(db: Db, q: { from?: string; to?: string; jobId?: string }) {
-  const stubs = stubRows(db.prepare(`${STUB} WHERE (@from IS NULL OR pay_date >= @from) AND (@to IS NULL OR pay_date <= @to) AND (@jobId IS NULL OR job_id = @jobId)
-    ORDER BY pay_date DESC, created_at DESC, id`).all({ from: q.from ?? null, to: q.to ?? null, jobId: q.jobId ?? null }));
-  const latest = new Map<string, { jobId: string | null; year: number; through: string }>();
-  for (const s of stubs) {
-    const key = `${s.jobId}|${s.payDate.slice(0, 4)}`;
-    if (!latest.has(key)) latest.set(key, { jobId: s.jobId, year: Number(s.payDate.slice(0, 4)), through: s.payDate });
-  }
+  const params = { from: q.from ?? null, to: q.to ?? null, jobId: q.jobId ?? null };
+  const filter = '(@to IS NULL OR pay_date <= @to) AND (@jobId IS NULL OR job_id = @jobId)';
+  const stubs = stubRows(db.prepare(`${STUB} WHERE ${filter} AND (@from IS NULL OR pay_date >= @from) ORDER BY pay_date DESC, created_at DESC, id`).all(params));
+  // Filter on the group's last payday so earlier checks still count toward YTD.
   const sums = Object.entries(SUMS).map(([k, c]) => `SUM(${c}) AS ${k}`).join(', ');
-  const sum = db.prepare(`SELECT ${sums} FROM pay_stubs WHERE job_id IS @jobId AND pay_date >= @start AND pay_date <= @through`);
-  const ytd = [...latest.values()].map((g) => {
-    const totals = sum.get({ jobId: g.jobId, start: `${g.year}-01-01`, through: g.through }) as Record<keyof typeof SUMS, number>;
-    return { jobId: g.jobId, year: g.year, ...totals };
-  }).sort((a, b) => a.year - b.year || (a.jobId ?? '').localeCompare(b.jobId ?? ''));
-  return { stubs, ytd };
+  const ytd = db.prepare(`SELECT job_id AS jobId, CAST(substr(pay_date, 1, 4) AS INTEGER) AS year, ${sums}
+    FROM pay_stubs WHERE ${filter} GROUP BY year, job_id HAVING @from IS NULL OR MAX(pay_date) >= @from`).all(params) as
+    ({ jobId: string | null; year: number } & Record<keyof typeof SUMS, number>)[];
+  return { stubs, ytd: ytd.sort((a, b) => a.year - b.year || (a.jobId ?? '').localeCompare(b.jobId ?? '')) };
 }
 
 export function getProfile(db: Db): Profile {
@@ -203,25 +197,21 @@ export function getJob(db: Db, id: string, today: string): JobDetail | null {
     ...(proposedPaySchedule && { proposedPaySchedule }), ...(proposedPayDays && { proposedPayDays }), ...(final && stubs[0]!.payDate > final.payDate && { stubAfterFinal: true }) };
 }
 
-/** Vest events dated after `after`: the cliff vests everything accrued through it, then one event every vestEveryMonths counted from the
- *  cliff, the last at vestMonths. Each event vests what has accrued so far rounded down (whole shares, cents); the last takes the remainder;
- *  an event that vests nothing is left out. Month ends clamp (Jan 31 + 1 month = Feb 28). */
 export function vestEvents(g: Pick<EquityGrant, 'id' | 'shares' | 'valueCents' | 'grantDate' | 'cliffMonths' | 'vestMonths' | 'vestEveryMonths'>, after: string, limit: number): VestEvent[] {
-  const months = new Set<number>();
-  if (g.cliffMonths > 0) months.add(g.cliffMonths);
-  for (let m = g.cliffMonths + g.vestEveryMonths; m < g.vestMonths; m += g.vestEveryMonths) months.add(m);
-  months.add(g.vestMonths);
-  const sorted = [...months].sort((a, b) => a - b);
+  const months = [];
+  for (let m = g.cliffMonths || g.vestEveryMonths; m < g.vestMonths; m += g.vestEveryMonths) months.push(m);
+  months.push(g.vestMonths);
+  // Round cumulative vesting down and give the last event the remainder.
   const share = (total: number | null, m: number, given: number) =>
     total === null ? null : m === g.vestMonths ? total - given : Math.floor((total * m) / g.vestMonths) - given;
   const events: VestEvent[] = [];
   let shares = 0;
   let cents = 0;
-  sorted.forEach((m) => {
+  for (const m of months) {
     const e = { date: addInterval(g.grantDate, 'monthly', m)!, shares: share(g.shares, m, shares), valueCents: share(g.valueCents, m, cents), grantId: g.id };
     shares += e.shares ?? 0;
     cents += e.valueCents ?? 0;
     if (e.date > after && ((e.shares ?? 0) > 0 || (e.valueCents ?? 0) > 0)) events.push(e);
-  });
+  }
   return events.slice(0, limit);
 }

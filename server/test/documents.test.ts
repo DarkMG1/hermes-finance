@@ -221,6 +221,12 @@ test('unlinked documents older than 24 hours are purged on each read, each list 
   assert.ok(exists(kept));
 });
 
+test('a repeated document recordId is a bad filter', async () => {
+  const { get } = setup();
+  const r = await get('/v1/documents?recordType=w4&recordId=quill&recordId=wren');
+  assert.deepEqual([r.statusCode, r.json().field], [400, 'recordId']);
+});
+
 test('the list is newest first and filters by record; DELETE drops the pages and keeps the record', async () => {
   const { deps, get, send, read, job } = setup();
   const jobId = await job();

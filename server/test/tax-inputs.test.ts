@@ -42,6 +42,17 @@ test('scenario moveTo must be a 2-letter code and moveDate within the year', asy
   assert.deepEqual([cleared.json().moveDate, cleared.json().bonusCents], [null, null]);
 });
 
+test('a Roth deposit cannot move into a year the list cannot read', async () => {
+  const { send, get } = setup();
+  const url = '/v1/tax/roth-contributions';
+  const deposit = { date: '2000-01-01', amountCents: 1, taxYear: 2000 };
+  const { id } = (await send('POST', url, deposit)).json();
+  assert.equal((await get(url + '?taxYear=1999')).statusCode, 400);
+  assert.equal((await send('PUT', url + '/' + id, { taxYear: 1999 })).json().field, 'taxYear');
+  assert.equal((await send('POST', url, { ...deposit, taxYear: 1999 })).json().field, 'taxYear');
+  assert.equal((await get(url + '?taxYear=2000')).json().contributions[0].id, id);
+});
+
 test('roth contribution taxYear may be the deposit year or the year before only when dated by that year\'s filing deadline', async () => {
   const { get, send } = setup();
   const post = (date: string, taxYear: number) => send('POST', '/v1/tax/roth-contributions', { date, amountCents: 100000, taxYear });

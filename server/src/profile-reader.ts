@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { payDaysFit, ProfileDrafts, ProfileUncertain, type ProfileKind, type ProfileReadResult, type StubState } from '@hermes/shared';
+import { payDaysFit, ProfileDrafts, ProfileUncertain, type ProfileKind, type ProfileReadResult } from '@hermes/shared';
 import type { Deps } from './deps.ts';
 import { ApiError } from './errors.ts';
 import { ReaderError } from './receipt-reader.ts';
@@ -9,10 +9,7 @@ import { jsonSchema } from './chat/tools.ts';
 export type ProfileReadOutput = ProfileReadResult & { model: string };
 export interface ProfileReader { read(kind: ProfileKind, pages: Buffer[]): Promise<ProfileReadOutput> }
 
-// The app's Redaction rules, so what the photo boxes the text blanks: the app redacts the photo first, this catches what Claude still read.
-// SSN/ITIN or EIN shaped, bounded by digits only (a label glued on, "SSN000-00-0000", still counts); separators: hyphen, en or em dash,
-// dot, or a run of spaces; an SSN has both or neither, so a ZIP+4 (00000-0000) is kept; nine digits each split by spaces (a form's
-// one-digit-per-cell box); a `$` before or `.digit` after makes it an amount.
+// Mirror the phone's Redaction rules on text the reader still picked up.
 const SEP = '(?:[-\u2013\u2014.]| +)';
 const IDENTIFIER = new RegExp(`(?<![\\d$])(?:\\d{3}(?:${SEP}\\d{2}${SEP}|\\d{2})\\d{4}|\\d{2}${SEP}\\d{7}|\\d(?: +\\d){8})(?!\\d|\\.\\d)`);
 // with an identifier's label: any run of 5+ digits, spaces and dashes (not a date), like the app's digits under such a label
@@ -32,27 +29,26 @@ export const scrubIdentifiers = <T>(v: T): T => (typeof v === 'string' ? (sensit
 
 const active = new WeakSet<Deps['db']>();
 
-/** One read at a time per server; nothing is stored. */
 export async function readProfile(deps: Deps, kind: ProfileKind, pages: Buffer[]): Promise<ProfileReadResult> {
   if (!deps.profileReader) throw new ApiError(503, 'READER_NOT_CONFIGURED', 'document reading is not set up');
   if (active.has(deps.db)) throw new ApiError(409, 'READ_IN_PROGRESS', 'another document is being read');
   active.add(deps.db);
   try {
     const r = await deps.profileReader.read(kind, pages);
-    const clean = (x: { draft: object; uncertain: string[] }) => ({ draft: scrubIdentifiers(x.draft), uncertain: x.uncertain.filter((k) => Object.hasOwn(x.draft, k)) });
-    // pay days that don't fit the schedule read could not be saved
+    const clean = <T extends object>(draft: T, uncertain: string[]) => ({ draft: scrubIdentifiers(draft), uncertain: uncertain.filter((k) => Object.hasOwn(draft, k)) });
     if (r.kind === 'offer' && !payDaysFit(r.draft.paySchedule, r.draft.payDays)) r.draft.payDays = null;
-    if (r.kind !== 'pay_stub') return { kind: r.kind, ...clean(r) } as ProfileReadResult;
+    if (r.kind !== 'pay_stub') return { kind: r.kind, ...clean(r.draft, r.uncertain) } as ProfileReadResult;
     // the same test as the duplicate refusal, without the job: the review skips what's already saved
     const saved = deps.db.prepare('SELECT 1 FROM pay_stubs WHERE pay_date = ? AND gross_cents = ? AND net_cents = ?');
-    const stubs = r.stubs.map((s) => {
-      // never 'regular': a re-read then can't downgrade a kind the owner set
-      // a reimbursement above the other pay read could not be saved: blank, and flagged for the owner
-      const over = (s.draft.reimbursementCents ?? 0) > (s.draft.otherPayCents ?? 0);
-      const draft = { ...s.draft, kind: s.draft.kind === 'regular' ? null : s.draft.kind, ...(over && { reimbursementCents: null }) };
-      return { ...clean({ draft, uncertain: over ? [...new Set([...s.uncertain, 'reimbursementCents'])] : s.uncertain }), saved: !!saved.get(draft.payDate, draft.grossCents, draft.netCents) };
+    const stubs = r.stubs.map(({ draft, uncertain }) => {
+      const over = (draft.reimbursementCents ?? 0) > (draft.otherPayCents ?? 0);
+      const stub = clean(draft, over ? [...new Set([...uncertain, 'reimbursementCents'])] : uncertain);
+      // A re-read must preserve the owner's stub kind.
+      if (stub.draft.kind === 'regular') stub.draft.kind = null;
+      if (over) stub.draft.reimbursementCents = null;
+      return { ...stub, saved: !!saved.get(draft.payDate, draft.grossCents, draft.netCents) };
     });
-    return { kind: r.kind, draft: stubs[0]!.draft, uncertain: stubs[0]!.uncertain, stubs } as ProfileReadResult;
+    return { kind: r.kind, draft: stubs[0]!.draft, uncertain: stubs[0]!.uncertain, stubs };
   } catch (e) {
     const code = e instanceof ReaderError ? e.code : 'UNKNOWN';
     if (Object.hasOwn(AI_SPENT, code)) throw new ApiError(402, code, AI_SPENT[code]!);
@@ -121,19 +117,24 @@ Never return SSNs, ITINs, EINs or account numbers. List field names you are unsu
         throw e instanceof ClaudeError ? new ReaderError(e.code === 'INVALID_OUTPUT' ? 'BAD_REPLY' : e.code) : e;
       }
       const content = reply.content;
-      const call = Array.isArray(content) ? content.find((c) => c.type === 'tool_use' && c.name === name) : undefined;
+      const call = Array.isArray(content) ? content.find((c) => c?.type === 'tool_use' && c.name === name) : undefined;
       const parsed = schema.safeParse(call?.input);
       if (!parsed.success) throw new ReaderError('INVALID_OUTPUT');
       if (kind === 'pay_stub') {
-        const stubs = (parsed.data as { stubs: ({ uncertain: string[]; states: StubState[] | null } & Record<string, unknown>)[] }).stubs.map(({ uncertain, ...draft }) =>
-          // the lines decide the single fields, so the stub balances on what was read per state
-          ({ draft: draft.states?.length ? { ...draft, stateCents: draft.states.reduce((n, l) => n + l.withheldCents, 0), state: draft.states[0]!.state } : draft, uncertain, saved: false }));
+        type Stub = z.infer<typeof ProfileDrafts.pay_stub> & { uncertain: string[] };
+        const stubs = (parsed.data as { stubs: Stub[] }).stubs.map(({ uncertain, ...draft }) => {
+          if (draft.states?.length) {
+            draft.state = draft.states[0]!.state;
+            draft.stateCents = ProfileDrafts.pay_stub.shape.stateCents.parse(draft.states.reduce((n, l) => n + l.withheldCents, 0));
+          }
+          return { draft, uncertain, saved: false };
+        });
         if (!stubs.length) throw new ReaderError('INVALID_OUTPUT');
-        return { kind, draft: stubs[0]!.draft, uncertain: stubs[0]!.uncertain, stubs, model } as ProfileReadOutput;
+        return { kind, draft: stubs[0]!.draft, uncertain: stubs[0]!.uncertain, stubs, model };
       }
       const { uncertain, ...draft } = parsed.data as { uncertain: string[] } & Record<string, unknown>;
-      // a letter that doesn't state one of these comes back as 0 despite the instruction; 0 would read as an offer of nothing
-      if (kind === 'offer') for (const k of ['baseCents', 'monthlyCents', 'hourlyCents', 'bonusTargetPct', 'signingBonusCents', 'relocationCents']) if ((draft as Record<string, unknown>)[k] === 0) (draft as Record<string, unknown>)[k] = null;
+      // The reader sometimes gives zero for pay the letter omits.
+      if (kind === 'offer') for (const k of ['baseCents', 'monthlyCents', 'hourlyCents', 'bonusTargetPct', 'signingBonusCents', 'relocationCents']) if (draft[k] === 0) draft[k] = null;
       return { kind, draft, uncertain, model } as ProfileReadOutput;
     },
   };

@@ -479,43 +479,29 @@ public struct ProfileReadResult: Decodable, Sendable, Equatable {
     private enum Keys: String, CodingKey { case kind, draft, uncertain, stubs, saved, documentId, recordId }
     private enum DraftKeys: String, CodingKey { case employer, grants }
 
-    private init(kind: ProfileKind, draft: ProfileDraft, uncertain: [String], saved: Bool, documentId: String?, recordId: String?) {
-        self.kind = kind
-        self.draft = draft
-        self.uncertain = uncertain
-        self.saved = saved
-        self.documentId = documentId
-        self.recordId = recordId
-        documents = []
-    }
-
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
-        kind = try c.decode(ProfileKind.self, forKey: .kind)
-        (draft, uncertain) = try Self.read(c, kind)
-        saved = try c.decodeIfPresent(Bool.self, forKey: .saved) ?? false
-        documentId = try c.decodeIfPresent(String.self, forKey: .documentId)
-        recordId = try c.decodeIfPresent(String.self, forKey: .recordId)
+        let kind = try c.decode(ProfileKind.self, forKey: .kind)
+        let documentId = try c.decodeIfPresent(String.self, forKey: .documentId)
+        var all: [ProfileReadResult] = []
         if kind == .payStub, var stubs = try? c.nestedUnkeyedContainer(forKey: .stubs) {
-            var all: [ProfileReadResult] = []
             while !stubs.isAtEnd {
                 let one = try stubs.nestedContainer(keyedBy: Keys.self)
-                let (draft, uncertain) = try Self.read(one, kind)
-                let saved = try one.decodeIfPresent(Bool.self, forKey: .saved) ?? false
-                all.append(ProfileReadResult(kind: kind, draft: draft, uncertain: uncertain, saved: saved, documentId: documentId,
-                                             recordId: try one.decodeIfPresent(String.self, forKey: .recordId)))
+                all.append(try ProfileReadResult(one, kind: kind, documentId: documentId))
             }
-            documents = all
-        } else {
-            documents = []
         }
+        try self.init(c, kind: kind, documentId: documentId, documents: all)
     }
 
-    /// The draft and uncertain fields in `c`.
-    private static func read(_ c: KeyedDecodingContainer<Keys>, _ kind: ProfileKind) throws -> (ProfileDraft, [String]) {
-        let uncertain = try c.decodeIfPresent([String].self, forKey: .uncertain) ?? []
+    private init(_ c: KeyedDecodingContainer<Keys>, kind: ProfileKind, documentId: String?, documents: [ProfileReadResult] = []) throws {
+        self.kind = kind
+        self.documentId = documentId
+        self.documents = documents
+        saved = try c.decodeIfPresent(Bool.self, forKey: .saved) ?? false
+        recordId = try c.decodeIfPresent(String.self, forKey: .recordId)
+        uncertain = try c.decodeIfPresent([String].self, forKey: .uncertain) ?? []
         let extra = try c.nestedContainer(keyedBy: DraftKeys.self, forKey: .draft)
-        let draft: ProfileDraft = switch kind {
+        draft = switch kind {
         case .taxReturn: .taxReturn(try c.decode(TaxReturnBody.self, forKey: .draft))
         case .taxForm: .taxForm(try c.decode(TaxFormBody.self, forKey: .draft))
         case .payStub: .payStub(try c.decode(PayStubBody.self, forKey: .draft), employer: try extra.decodeIfPresent(String.self, forKey: .employer))
@@ -523,7 +509,6 @@ public struct ProfileReadResult: Decodable, Sendable, Equatable {
         case .w4: .w4(try c.decode(W4Body.self, forKey: .draft), employer: try extra.decodeIfPresent(String.self, forKey: .employer))
         case .stateW4: .stateW4(try c.decode(StateW4Body.self, forKey: .draft), employer: try extra.decodeIfPresent(String.self, forKey: .employer))
         }
-        return (draft, uncertain)
     }
 
     /// Every document to review: the stubs when there are several, else this one.
@@ -563,9 +548,13 @@ public func savingDocument<T>(_ documentId: String?, key: String, isolation: iso
     }
 }
 
-/// `body` as JSON with the read's kept document, which the server links to the saved record.
+private func object<B: Encodable>(_ body: B) throws -> [String: JSONValue] {
+    if let fields = body as? [String: JSONValue] { return fields }
+    return try JSONDecoder().decode([String: JSONValue].self, from: JSONEncoder().encode(body))
+}
+
 func keeping<B: Encodable>(_ body: B, _ documentId: String?) throws -> [String: JSONValue] {
-    var out = try JSONDecoder().decode([String: JSONValue].self, from: JSONEncoder().encode(body))
+    var out = try object(body)
     out["documentId"] = documentId.map(JSONValue.string)
     return out
 }
@@ -573,7 +562,6 @@ func keeping<B: Encodable>(_ body: B, _ documentId: String?) throws -> [String: 
 /// An edit as JSON: fields the owner cleared go out as null; `keepUnchanged: false` leaves out what still matches `original`.
 /// With no `original` and `keepUnchanged`, every empty field goes out as null, so a merge on the server keeps nothing the body left blank.
 func edit<B: Encodable>(_ body: B, from original: B?, keepUnchanged: Bool) throws -> [String: JSONValue] {
-    func object(_ b: B) throws -> [String: JSONValue] { try JSONDecoder().decode([String: JSONValue].self, from: JSONEncoder().encode(b)) }
     let new = try object(body), old = try original.map(object) ?? [:]
     var out = keepUnchanged ? new : new.filter { old[$0.key] != $0.value }
     for key in old.keys where new[key] == nil { out[key] = .null }

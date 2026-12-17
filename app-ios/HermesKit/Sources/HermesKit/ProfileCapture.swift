@@ -10,6 +10,7 @@ public enum PageBudget {
 
     /// Every page at the largest long side, then best quality, whose total fits; nil when even the smallest doesn't or a page won't encode.
     public static func fit(pages: Int, encode: (_ page: Int, _ longSide: Double, _ quality: Double) -> Data?) -> [Data]? {
+        guard (1...maxPages).contains(pages) else { return nil }
         for side in [2000.0, 1600, 1200] {
             for quality in [0.7, 0.55, 0.4] {
                 var out: [Data] = []
@@ -20,7 +21,8 @@ public enum PageBudget {
                     if total > maxBytes { break }
                     out.append(data)
                 }
-                if out.count == pages { return out }
+                // JSON escapes base64 slashes and the longest envelope (tax_return) adds 30 bytes.
+                if out.count == pages, let bytes = try? JSONEncoder().encode(out).count, bytes + 30 <= 8 * 1024 * 1024 { return out }
             }
         }
         return nil
@@ -31,7 +33,7 @@ public enum PageBudget {
 public enum FieldText {
     public static func cents(_ cents: Int?) -> String {
         guard let cents else { return "" }
-        return (cents < 0 ? "-" : "") + Money.format(Int(cents.magnitude)).dropFirst()
+        return (cents < 0 ? "-" : "") + Money.format(cents).dropFirst(cents < 0 ? 2 : 1)
     }
 
     public static func cents(_ text: String, signed: Bool) -> Int? {
