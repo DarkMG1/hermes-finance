@@ -73,6 +73,15 @@ test('link expiration uses the earlier instant across offsets and month ends', a
   assert.equal(done.statusCode, 410);
 });
 
+test('an unparseable link expiration falls back to the session TTL', async () => {
+  const { deps, plaid } = makeTestDeps();
+  const create = plaid.createLinkToken.bind(plaid);
+  plaid.createLinkToken = async (opts) => ({ ...await create(opts), expiration: 'soon' });
+  const res = await buildApp(deps).inject({ method: 'POST', url: '/v1/plaid/link-sessions', headers: w('bad-exp'), payload: { mode: 'create' } });
+  assert.equal(res.statusCode, 201);
+  assert.ok(Date.parse(res.json().expiresAt) > deps.now().getTime());
+});
+
 test('create session returns the hosted link url', async () => {
   const { deps } = makeTestDeps();
   const res = await buildApp(deps).inject({ method: 'POST', url: '/v1/plaid/link-sessions', headers: w('l-1'), payload: { mode: 'create' } });

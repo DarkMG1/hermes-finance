@@ -68,7 +68,7 @@ export function bankRoutes(app: FastifyInstance, deps: Deps): void {
       }
       const link = await deps.plaid.createLinkToken(opts);
       const id = randomUUID();
-      const expiresAt = new Date(Math.min(Date.parse(link.expiration), deps.now().getTime() + SESSION_TTL_MS)).toISOString();
+      const expiresAt = new Date(Math.min(Date.parse(link.expiration) || Infinity, deps.now().getTime() + SESSION_TTL_MS)).toISOString();
       db.prepare('INSERT INTO link_sessions (id, link_token, mode, item_id, expires_at) VALUES (?, ?, ?, ?, ?)')
         .run(id, link.linkToken, body.mode, body.mode === 'update' ? body.itemId : null, expiresAt);
       return { status: 201, body: { sessionId: id, url: link.hostedLinkUrl, expiresAt } };

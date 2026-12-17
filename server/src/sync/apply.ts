@@ -47,7 +47,7 @@ export function applyPages(db: Db, pages: SyncPage[], opts: { itemId: string; cu
   // Check for a competing receipt before moving either the items or their receipt.
   const moveItems = db.prepare('UPDATE receipt_items SET transaction_id = ? WHERE transaction_id = ? AND NOT EXISTS (SELECT 1 FROM receipts WHERE transaction_id = ?)');
   const moveReceipt = db.prepare('UPDATE receipts SET transaction_id = ? WHERE transaction_id = ? AND NOT EXISTS (SELECT 1 FROM receipts WHERE transaction_id = ?)');
-  const moveInboxLink = db.prepare('UPDATE inbox_receipts SET linked_transaction_id = ? WHERE linked_transaction_id = ? AND NOT EXISTS (SELECT 1 FROM inbox_receipts WHERE linked_transaction_id = ?)');
+  const moveInboxLink = db.prepare('UPDATE inbox_receipts SET linked_transaction_id = ? WHERE linked_transaction_id = ?');
   // a stub's deposit link follows to the posted row unless another stub already holds it; the pending side's link goes either way
   const moveStub = db.prepare('UPDATE pay_stub_deposits SET transaction_id = ? WHERE transaction_id = ? AND NOT EXISTS (SELECT 1 FROM pay_stub_deposits WHERE transaction_id = ?)');
   const dropStub = db.prepare('DELETE FROM pay_stub_deposits WHERE transaction_id = ?');
@@ -132,8 +132,8 @@ export function applyPages(db: Db, pages: SyncPage[], opts: { itemId: string; cu
     if (from) {
       if (carry || classify) { moveSplit.run(id, from.id); for (const m of moveLinks) m.run(id, from.id); }
       moveItems.run(id, from.id, id);
-      moveReceipt.run(id, from.id, id);
-      moveInboxLink.run(id, from.id, id);
+      // the inbox entry stays with its photo: a receipt left on the retired row goes back to the inbox
+      if (moveReceipt.run(id, from.id, id).changes) moveInboxLink.run(id, from.id);
     }
     // The posted row may learn its pending id in a later modification.
     if (pending) { moveStub.run(id, pending.id, id); dropStub.run(pending.id); }

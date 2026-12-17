@@ -15,6 +15,7 @@ test('zellePayee reads the first name in each bank format', () => {
   assert.equal(zellePayee('  Zelle payment to FERN  MOSS 1  '), 'Zelle - Fern');
   assert.equal(zellePayee('Zelle payment from WREN, QUILL 123'), 'Zelle - Wren');
   assert.equal(zellePayee('Zelle payment to WREN,QUILL 1'), 'Zelle - Wren');
+  assert.equal(zellePayee('Zelle  payment  to  QUILL WREN 123'), 'Zelle - Quill');
 });
 
 test('equivalent Unicode spellings and padded bank text get the same payee', () => {

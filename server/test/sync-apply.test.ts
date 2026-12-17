@@ -4,6 +4,7 @@ import { applyPages, upsertAccounts } from '../src/sync/apply.ts';
 import { txn } from './fake-plaid.ts';
 import { AUTH, makeTestDeps, seedAccount, seedCategory, seedItem, seedSplit, seedPerson, seedTxn } from './helpers.ts';
 import { buildApp } from '../src/app.ts';
+import { matchInbox } from '../src/inbox.ts';
 import type { SyncPage } from '../src/plaid/port.ts';
 
 const NOW = '2026-03-15T12:00:00.000Z';
@@ -134,6 +135,18 @@ for (const sameSync of [true, false]) {
     assert.equal(row('post')?.notes, null);
   });
 }
+
+test('a late learn leaves the inbox link with its photo when the posted row has its own receipt, so the inbox gets it back', () => {
+  const { deps, apply, row } = setup();
+  apply([page({ added: [txn({ transactionId: 'pend', pending: true }), txn({ transactionId: 'post' })], removed: [{ transactionId: 'pend' }] })]);
+  const [pendId, postId] = [row('pend')!.id, row('post')!.id];
+  deps.db.prepare("INSERT INTO receipts (transaction_id, jpeg, bytes, created_at) VALUES (?, x'AAAA', 2, 'x'), (?, x'BBBB', 2, 'x')").run(pendId, postId);
+  deps.db.prepare("INSERT INTO inbox_receipts (id, jpeg, bytes, captured_at, linked_transaction_id, linked_at) VALUES ('i-a', NULL, 2, 'x', ?, 'x')").run(pendId);
+  apply([page({ modified: [txn({ transactionId: 'post', pendingTransactionId: 'pend' })] })]);
+  assert.equal(deps.db.prepare("SELECT linked_transaction_id FROM inbox_receipts WHERE id = 'i-a'").pluck().get(), pendId);
+  matchInbox(deps);
+  assert.deepEqual(deps.db.prepare("SELECT linked_transaction_id AS t, hex(jpeg) AS j FROM inbox_receipts WHERE id = 'i-a'").get(), { t: null, j: 'AAAA' });
+});
 
 test('a posted row that learns its pending row late keeps its own edits', () => {
   const { deps, apply, row } = setup();

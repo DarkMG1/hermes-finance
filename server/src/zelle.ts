@@ -1,6 +1,6 @@
 import type { Db } from './db.ts';
 
-const ZELLE = /^zelle (?:payment|transfer) (?:to|from) (.+)$/i;
+const ZELLE = /^zelle\s+(?:payment|transfer)\s+(?:to|from)\s+(.+)$/i;
 
 /** "Zelle - First" from bank text like "Zelle payment to FIRST LAST 123…"; null when the text names nobody. */
 export function zellePayee(text: string): string | null {
