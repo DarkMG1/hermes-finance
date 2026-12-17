@@ -2,6 +2,7 @@ import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { request } from 'node:http';
 import { setImmediate as tick } from 'node:timers/promises';
+import { ChatDetail } from '@hermes/shared';
 import { buildApp } from '../src/app.ts';
 import { addUserMessage, createChat, getChat, startAssistant } from '../src/chat/store.ts';
 import { FakeClaude, end, start, text, tool, type Ev } from './fake-claude.ts';
@@ -92,6 +93,15 @@ test('send streams events in order', async () => {
   assert.deepEqual([ev[3]!.messageId, ev[3]!.status], [chat.messages[1]!.id, 'done']);
   assert.deepEqual(chat.messages.map((m) => [m.role, m.status, m.text]), [['user', 'done', 'How much did I spend?'], ['assistant', 'done', 'You spent $12.34.']]);
   assert.equal(chat.title, 'How much did I spend?');
+});
+
+test('chat detail identifies repeated questions by clientId through the shared contract', async () => {
+  const s = setup([answerRound('Synthetic Moss'), answerRound('Synthetic Fern')]);
+  const id = await s.create();
+  await s.send(id, 'a');
+  await s.send(id, 'b');
+  const res = await s.app.inject({ method: 'GET', url: `/v1/chats/${id}`, headers: AUTH });
+  assert.deepEqual(ChatDetail.parse(res.json()).messages.map((m) => m.clientId), ['a', undefined, 'b', undefined]);
 });
 
 test('same clientId after done replays without calling Claude', async () => {
@@ -381,14 +391,23 @@ test('a delayed Stop for a local or reopened answer leaves the next answer runni
 test('Stop accepts the active client id and the saved answer id', async () => {
   const s = setup([answerRound('Synthetic Moss'), answerRound('Synthetic Fern')]);
   const id = await s.create();
-  s.fake.hold = { event: 1, until: new Promise(() => {}) };
   for (const i of [1, 2]) {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    s.fake.hold = { event: 1, until: promise };
     const pending = s.send(id, String(i));
-    await until(() => s.fake.requests.length === i);
-    const target = i === 1 ? 'clientId=1' : `messageId=${getChat(s.db, id)!.messages.at(-1)!.id}`;
-    await s.app.inject({ method: 'POST', url: `/v1/chats/${id}/stop?${target}`, headers: AUTH });
-    await pending;
-    assert.equal(getChat(s.db, id)!.messages.at(-1)!.status, 'stopped');
+    try {
+      await until(() => s.fake.requests.length === i);
+      const answer = () => getChat(s.db, id)!.messages.at(-1)!;
+      const key = i === 1 ? 'clientId' : 'messageId';
+      const stop = (value: string) => s.app.inject({ method: 'POST', url: `/v1/chats/${id}/stop?${key}=${value}`, headers: AUTH });
+      assert.equal((await stop('other')).statusCode, 204);
+      assert.equal(answer().status, 'streaming');
+      assert.equal((await stop(i === 1 ? String(i) : answer().id)).statusCode, 204);
+      assert.equal(answer().status, 'stopped');
+    } finally {
+      resolve();
+      await pending;
+    }
   }
 });
 

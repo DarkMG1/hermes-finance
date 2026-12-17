@@ -10,6 +10,7 @@
       "status": "done",
       "errorCode": null,
       "createdAt": "2026-03-15T12:00:00.000Z",
+      "clientId": "fixture-profile",
       "text": "How do I file?",
       "tools": []
     },

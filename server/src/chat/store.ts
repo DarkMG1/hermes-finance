@@ -7,7 +7,7 @@ import { PROFILE_TOOLS, SILENT_FAILS, toolLabel } from './labels.ts';
 type Block = Record<string, unknown>;
 export type ApiMessage = { role: 'user' | 'assistant'; content: string | Block[] };
 type Row = { id: string; seq: number; role: 'user' | 'assistant'; content_json: string; status: ChatMessage['status']; error_code: string | null; created_at: string;
-  profile_locked: number };
+  profile_locked: number; client_id: string | null };
 
 export const prefix = (text: string, length: number) => text.slice(0, length).replace(/[\uD800-\uDBFF]$/, '');
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
@@ -24,7 +24,7 @@ export const LOCKED_TITLE = 'Locked chat';
 const summary = (hideProfile: boolean) => `SELECT id, CASE WHEN ${hideProfile ? 1 : 0} AND profile_title = 1 THEN '${LOCKED_TITLE}' ELSE title END AS title,
   created_at AS createdAt, updated_at AS updatedAt FROM chat_conversations`;
 const rows = (db: Db, chatId: string) =>
-  db.prepare('SELECT id, seq, role, content_json, status, error_code, created_at, profile_locked FROM chat_messages WHERE conversation_id = ? ORDER BY seq').all(chatId) as Row[];
+  db.prepare('SELECT id, seq, role, client_id, content_json, status, error_code, created_at, profile_locked FROM chat_messages WHERE conversation_id = ? ORDER BY seq').all(chatId) as Row[];
 const blocks = (m: ApiMessage): Block[] => (Array.isArray(m.content) ? m.content : []);
 const byRole = (turn: ApiMessage[], role: ApiMessage['role']) => turn.filter((m) => m.role === role).flatMap(blocks);
 export const answerText = (turn: ApiMessage[]): string =>
@@ -66,7 +66,7 @@ export function getChat(db: Db, id: string, hideProfile = false): ChatDetail | n
   const from = hideProfile ? db.prepare('SELECT profile_seq FROM chat_conversations WHERE id = ?').pluck().get(id) as number | null : null;
   const messages = rows(db, id).map((r): ChatMessage => {
     const base = { id: r.id, role: r.role, status: r.status, errorCode: r.error_code, createdAt: r.created_at };
-    if (r.role === 'user') return { ...base, text: JSON.parse(r.content_json) as string, tools: [] };
+    if (r.role === 'user') return { ...base, clientId: r.client_id ?? undefined, text: JSON.parse(r.content_json) as string, tools: [] };
     if (from !== null && r.seq >= from) return { ...base, text: '', tools: [], profileLocked: true };
     const turn = JSON.parse(r.content_json) as ApiMessage[];
     const all = byRole(turn, 'assistant');

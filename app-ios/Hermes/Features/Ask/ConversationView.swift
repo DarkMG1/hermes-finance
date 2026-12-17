@@ -325,15 +325,10 @@ struct ConversationView: View {
     /// Leaving the screen doesn't stop an answer; only this does. It also stops one left running by an earlier visit.
     private func stop() {
         guard let target = thread?.stopTarget(local: stream != nil) else { return }
-        let sent = reads.sendGeneration
         thread?.stop()
-        Task { [stream] in
+        reads.stop(stream: stream, request: {
             if let chatId { try? await model.client?.stopChat(id: chatId, target: target) }
-            stream?.cancel()
-            await stream?.value
-            guard sent == reads.sendGeneration else { return }
-            await load(resync: true)
-        }
+        }, reload: { await load(resync: true) })
     }
 
     private func loadUsage() async { backupActive = (try? await model.client?.aiUsage())?.backupActive ?? backupActive }

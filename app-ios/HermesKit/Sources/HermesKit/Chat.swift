@@ -113,6 +113,7 @@ public struct ChatChart: Equatable, Sendable {
 
 public struct ChatMessage: Codable, Sendable, Identifiable, Equatable {
     public var id: String
+    public var clientId: String?
     public var role: String
     public var text: String
     public var tools: [ChatToolUse]
@@ -149,6 +150,19 @@ public final class ChatReads {
     public func sent() {
         sendGeneration += 1
         generation += 1
+    }
+
+    @discardableResult
+    public func stop(stream: Task<Void, Never>?, request: @escaping @MainActor () async -> Void,
+                     reload: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        let sent = sendGeneration
+        return Task {
+            await request()
+            stream?.cancel()
+            await stream?.value
+            guard sent == sendGeneration else { return }
+            await reload()
+        }
     }
 
     public func load<Value>(sending: Bool = false, unlocked: () -> Bool, fetch: @MainActor (Bool) async throws -> Value) async throws -> Value? {
@@ -234,8 +248,14 @@ public struct ChatThread: Sendable, Equatable {
     public var holdsLockedProfile: Bool { messages.contains { $0.profileLocked == true } }
 
     public func canResync(from detail: ChatDetail) -> Bool {
-        if detail.messages.count > messages.count { return true }
-        return detail.messages.last { $0.role == "user" }?.text == messages.last { $0.role == "user" }?.text
+        guard let local = messages.last(where: { $0.role == "user" }) else { return true }
+        guard let saved = detail.messages.last(where: { $0.role == "user" }) else { return false }
+        if saved.clientId != nil {
+            let id = local.clientId ?? local.id
+            return detail.messages.contains { $0.role == "user" && $0.clientId == id }
+        }
+        // Older servers omit clientId, so an earlier identical question must not erase Retry.
+        return saved.id == local.id || (saved.text == local.text && detail.messages.count >= messages.count)
     }
 
     public func stopTarget(local: Bool) -> ChatStop? {
@@ -378,7 +398,8 @@ public enum TypingPace {
         let first = contentStart(c, start)
         if first == c.count && !complete { return start }
         if first < c.count, c[first] == "|" { return tableRow(c, start: start, end: end, complete: complete) }
-        return span(c, n, start: start, held: held, wait: end == nil && !complete)
+        if c[first...].starts(with: "```") { return n }
+        return span(c, n, start: start, held: held, complete: complete)
     }
 
     private static func contentStart(_ c: [Character], _ start: Int) -> Int {
@@ -398,35 +419,58 @@ public enum TypingPace {
         return complete ? c.count : start
     }
 
+    private static func startsBlock(_ c: [Character], _ start: Int) -> Bool {
+        let first = contentStart(c, start)
+        guard first < c.count else { return false }
+        if c[first].isNewline || c[first] == "|" || c[first...].starts(with: "```") { return true }
+        var i = first
+        while i < c.count, i - first < 9, c[i].isNumber { i += 1 }
+        guard i + 1 < c.count, c[i + 1].isWhitespace else { return false }
+        return i == first ? "-+*".contains(c[i]) : ".)".contains(c[i])
+    }
+
     private static func paragraphStart(_ c: [Character], _ start: Int) -> Int {
         var i = start
-        while i > 0 {
+        while i > 0 && !startsBlock(c, i) {
             let previous = lineStart(c, i - 1)
             let first = contentStart(c, previous)
-            if c[first].isNewline || c[first] == "|" { break }
+            if c[first].isNewline || c[first] == "|" || c[first...].starts(with: "```") { break }
             i = previous
         }
         return i
     }
 
-    private static func span(_ c: [Character], _ n: Int, start: Int, held: Bool, wait: Bool) -> Int {
-        var code: Int?, open: [(at: Int, run: Int)] = [], i = paragraphStart(c, start)
-        var holdAt: Int?
+    private typealias Opener = (at: Int, run: Int)
+
+    private static func matchingOpener(_ open: [Opener], _ run: Int) -> Int? {
+        var remaining = run
+        for j in open.indices.reversed() {
+            remaining -= open[j].run
+            if remaining == 0 || open[j].run == run { return j }
+        }
+        return nil
+    }
+
+    private static func span(_ c: [Character], _ n: Int, start: Int, held: Bool, complete: Bool) -> Int {
+        var code: Int?, open: [Opener] = [], i = paragraphStart(c, start)
+        var result = n
+        func close(_ at: Int, _ end: Int) {
+            guard at < n, n < end else { return }
+            result = held ? min(result, at) : end
+        }
         while i < c.count && (i < n || code != nil || !open.isEmpty) {
-            if held, i == n { holdAt = open.first?.at ?? code }
-            if c[i].isNewline {
-                let first = contentStart(c, i + 1)
-                if first == c.count || c[first].isNewline || c[first] == "|" { break }
-            }
+            if c[i].isNewline, startsBlock(c, i + 1) { break }
             if c[i] == "`" {
+                if let code { close(code, i + 1) }
                 code = code == nil ? i : nil
                 i += 1
             } else if code == nil, c[i] == "*" {
                 let run = c[i...].prefix { $0 == "*" }.count
                 let left = i > 0 ? c[i - 1] : " "
                 let right = i + run < c.count ? c[i + run] : " "
-                if open.last?.run == run, flanking(left, right) {
-                    open.removeLast()
+                if flanking(left, right), let j = matchingOpener(open, run) {
+                    close(open[j].at, i + run)
+                    open.removeSubrange(j...)
                 } else if flanking(right, left) {
                     open.append((i, run))
                 }
@@ -435,8 +479,12 @@ public enum TypingPace {
                 i += 1
             }
         }
-        if wait, let at = open.first?.at ?? code, at >= start { return min(n, at) }
-        return open.isEmpty && code == nil ? holdAt ?? max(n, i) : n
+        if !complete, i == c.count {
+            // A lone star on an earlier line can be multiplication or a footnote.
+            let last = lineStart(c, i)
+            if let at = open.first(where: { $0.at >= last || $0.run > 1 })?.at ?? code { return min(result, at) }
+        }
+        return result
     }
 
     private static func flanking(_ inside: Character, _ outside: Character) -> Bool {
