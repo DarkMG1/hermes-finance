@@ -1,24 +1,15 @@
+import type { Lot as SharedLot, Sale, TaxLots, UnresolvedShares as Unresolved } from '@hermes/shared';
 import { holdingKey } from '../backfill.ts';
 import type { Db } from '../db.ts';
 import { addDays } from '../days.ts';
+import { days } from './schedule.ts';
 
-export type LotMethod = 'fifo' | 'hifo' | 'specific';
-export type Lot = {
-  id: string; accountId: string; securityId: string; ticker: string | null; acquiredOn: string | null; quantity: number; costCents: number;
-  status: 'known' | 'entered' | 'unverified';
-};
-export type Sale = {
-  accountId: string; securityId: string; date: string; quantity: number; proceedsCents: number; costCents: number; acquiredOn: string | null;
-  term: 'short' | 'long' | 'unknown'; washDisallowedCents: number; taxable: boolean;
-  /** what-if sales only: the first day a short-term sale of these shares would be long-term */
-  longTermOn?: string;
-};
+export type { Sale, Unresolved };
+export type LotMethod = TaxLots['methods'][string];
+export type Lot = Omit<SharedLot, 'entryId'>;
 /** A lot as the calculator sees it: `boughtOn` is the raw buy (or entered) date, before any wash-sale tacking (null: unverified); `base` the
  *  buy or entered lot it was split from; `replaced` marks shares already used as some loss's wash-sale replacement. */
-export type HeldLot = Lot & { boughtOn: string | null; base: string; replaced: boolean; entryId?: string };
-/** All pre-history shares no entered lot covers, per position where past sales (not transfers) took some, a fully sold one too: entering their lots resolves those sales.
- *  Likewise a received row's shares, by receivedId, once a sale took some. */
-export type Unresolved = { accountId: string; securityId: string; ticker: string | null; quantity: number; receivedId?: string; receivedOn?: string };
+export type HeldLot = SharedLot & { boughtOn: string | null; base: string; replaced: boolean };
 
 /** Fewer shares than this are float leftovers of fractional lots, not a holding. */
 export const DUST = 1e-6;
@@ -43,7 +34,6 @@ export const termOf = (acquiredOn: string | null, sold: string): Sale['term'] =>
 /** The first day termOf calls a sale long-term (Feb 29 has no anniversary: Mar 1). */
 export const longTermOn = (acquiredOn: string) =>
   acquiredOn.slice(5) === '02-29' ? `${Number(acquiredOn.slice(0, 4)) + 1}-03-01` : addDays(`${Number(acquiredOn.slice(0, 4)) + 1}${acquiredOn.slice(4)}`, 1);
-const days = (from: string, to: string) => Math.round((Date.parse(to) - Date.parse(from)) / 86_400_000);
 
 /** Unverified lots go first in every method: their date and cost are unknown, so any sale may be touching them. */
 const byMethod = <T extends Lot>(match: 'fifo' | 'hifo', order: (l: T) => string) => (a: T, b: T) =>
@@ -83,8 +73,8 @@ export function load(db: Db, asOf: string) {
     FROM investment_transactions t JOIN accounts a ON a.id = t.account_id
     WHERE a.type = 'investment' AND t.security_id IS NOT NULL AND t.date <= ?
       AND ((t.type = 'buy' AND t.quantity > 0) OR (t.type = 'sell' AND t.quantity < 0) OR (t.type = 'transfer' AND (t.quantity < 0 OR t.source IS NOT NULL)) OR t.type = 'split')
-    ORDER BY t.date, t.type, t.id`).all(asOf) as Row[])
-    .filter((r) => !isCash(r.securityId) && !(r.subtype ?? '').toLowerCase().includes('split')).sort((x, y) => x.date.localeCompare(y.date) || Number(y.type === 'split') - Number(x.type === 'split'));
+    ORDER BY t.date, t.type = 'split' DESC, t.type, t.id`).all(asOf) as Row[])
+    .filter((r) => !isCash(r.securityId) && !(r.subtype ?? '').toLowerCase().includes('split'));
   const holdings = (db.prepare(`SELECT h.account_id AS accountId, h.security_id AS securityId, h.quantity, h.cost_basis_cents AS basisCents
     FROM holdings h JOIN accounts a ON a.id = h.account_id WHERE a.type = 'investment'`).all() as { accountId: string; securityId: string; quantity: number; basisCents: number | null }[])
     .filter((h) => !isCash(h.securityId));
@@ -99,7 +89,7 @@ export function load(db: Db, asOf: string) {
     const r = e.receivedId ? received.get(e.receivedId) : undefined;
     return r?.accountId === e.accountId && r.securityId === e.securityId ? r : undefined;
   };
-  const claimed = new Set(all.flatMap((e) => (linked(e) ? [linked(e)!.id] : [])));
+  const claimed = new Set(all.map((e) => linked(e)?.id));
   const implied = new Map<string, Row>();
   for (const r of received.values()) {
     const e = !claimed.has(r.id) && all.find((x) => !x.receivedId && !implied.has(x.id) && x.accountId === r.accountId && x.securityId === r.securityId
@@ -118,9 +108,11 @@ export function load(db: Db, asOf: string) {
     const left = new Map([...start, ...[...received].map(([id, r]) => [id, r.quantity] as const)]);
     const fits = new Set<string>();
     for (const e of list) {
-      const k = slot(e)?.id ?? pair(e.accountId, e.securityId);
-      if (e.quantity - (left.get(k) ?? 0) < (slot(e) ? TOLERANCE : DUST)) fits.add(e.id);
-      left.set(k, (left.get(k) ?? 0) - e.quantity);
+      const r = slot(e);
+      const k = r?.id ?? pair(e.accountId, e.securityId);
+      const rest = (left.get(k) ?? 0) - e.quantity;
+      if (rest > -(r ? TOLERANCE : DUST)) fits.add(e.id);
+      left.set(k, rest);
     }
     return { fits, left };
   };
@@ -143,7 +135,10 @@ export function load(db: Db, asOf: string) {
   const entered = all.filter((e) => !superseded.includes(e)).map((e) => ({ ...e, since: slot(e)?.date ?? e.acquiredOn }));
   const { fits, left } = fill(full, entered);
   const before = new Map([...left].filter(([k]) => k.includes('\u0000')));
-  return { tickerOf, rows, holdings, entered, before, fits, mismatched, superseded, received: [...received.values()].map((r) => ({ ...r, left: left.get(r.id)! })) };
+  return { tickerOf, rows, holdings, entered, before, fits, mismatched, superseded, received: [...received.values()].map((r) => {
+    const rest = left.get(r.id)!;
+    return { ...r, left: rest < TOLERANCE && rest < r.quantity ? 0 : rest };
+  }) };
 }
 
 /** Shares held before the history (or of one received row) that no entered lot covers yet: the most a new entered lot may hold. */
@@ -164,7 +159,7 @@ export function preHistoryRemainder(db: Db, accountId: string, securityId: strin
 export function buildLots(db: Db, asOf: string): {
   lots: HeldLot[]; sales: Sale[]; methods: Record<string, LotMethod>;
   /** inferred: no owner-set method; basisMatched: the inferred method reproduces the broker's basis (false: FIFO by default) */
-  inferred: Record<string, boolean>; basisMatched: Record<string, boolean>; unresolved: Unresolved[];
+  inferred: Record<string, boolean>; basisMatched: Record<string, boolean>; basisUnavailable: Record<string, boolean>; unresolved: Unresolved[];
   /** positions whose history adds up to more shares than held: their lots are unverified */
   mismatched: { accountId: string; securityId: string; ticker: string | null }[];
   /** stored buys (raw date) and the shares of each buy or entered lot ever used as a wash-sale replacement */
@@ -230,7 +225,7 @@ export function buildLots(db: Db, asOf: string): {
       const sold = parts.reduce((a, p) => a + p.quantity, 0);
       let proceedsLeft = -r.amountCents;
       parts.forEach((p, i) => {
-        const proceedsCents = i === parts.length - 1 ? proceedsLeft : Math.round(-r.amountCents * p.quantity / sold);
+        const proceedsCents = i === parts.length - 1 ? proceedsLeft : Math.min(proceedsLeft, Math.round(-r.amountCents * p.quantity / sold));
         proceedsLeft -= proceedsCents;
         const known = p.lot !== null && p.lot.status !== 'unverified';
         // an unknown cost counts no gain; the sale's term says so
@@ -281,21 +276,24 @@ export function buildLots(db: Db, asOf: string): {
 
   /** Remaining cost of lots in holdings the broker reports a basis for and that hold no unverified shares, against that basis. */
   const matches = (lots: Work[], accountId: string) => {
-    let diff = 0;
+    let diff: number | null = null;
     for (const h of holdings.filter((x) => x.accountId === accountId && x.basisCents !== null)) {
       const own = lots.filter((l) => l.accountId === accountId && l.securityId === h.securityId);
-      if (own.some((l) => l.status === 'unverified')) continue;
-      diff += Math.abs(own.reduce((a, l) => a + l.costCents, 0) - h.basisCents!);
+      if (!own.length || mismatched.has(pair(accountId, h.securityId)) || own.some((l) => l.status === 'unverified')) continue;
+      diff = (diff ?? 0) + Math.abs(own.reduce((a, l) => a + l.costCents, 0) - h.basisCents!);
     }
-    return diff <= 100;
+    return diff === null ? null : diff <= 100;
   };
   const fifo = run(() => 'fifo');
   const hifo = run(() => 'hifo');
+  const fifoMatch = Object.fromEntries(accounts.map((a) => [a.id, matches(fifo.lots, a.id)]));
   const methods = Object.fromEntries(accounts.map((a) =>
-    [a.id, a.lotMethod ?? (!matches(fifo.lots, a.id) && matches(hifo.lots, a.id) ? 'hifo' : 'fifo')])) as Record<string, LotMethod>;
+    [a.id, a.lotMethod ?? (fifoMatch[a.id] === false && matches(hifo.lots, a.id) ? 'hifo' : 'fifo')])) as Record<string, LotMethod>;
   const inferred = Object.fromEntries(accounts.map((a) => [a.id, a.lotMethod === null]));
-  const basisMatched = Object.fromEntries(accounts.map((a) => [a.id, a.lotMethod === null && matches(methods[a.id] === 'hifo' ? hifo.lots : fifo.lots, a.id)]));
-  const { lots, sales, washUsed, preSold, receivedSold } = run((id) => methods[id]!);
+  const basisMatched = Object.fromEntries(accounts.map((a) => [a.id, a.lotMethod === null && (fifoMatch[a.id] === true || methods[a.id] === 'hifo')]));
+  const basisUnavailable = Object.fromEntries(accounts.map((a) => [a.id, fifoMatch[a.id] === null]));
+  const selected = new Set(Object.values(methods).map(matchOf));
+  const { lots, sales, washUsed, preSold, receivedSold } = selected.size > 1 ? run((id) => methods[id]!) : selected.has('hifo') ? hifo : fifo;
   const split = (p: string) => p.split('\u0000') as [string, string];
   const entryIds = new Set(entered.map((e) => e.id));
   // a removed bank's sales happened and still count; its positions no longer update, so none is held or offered for sale
@@ -309,7 +307,7 @@ export function buildLots(db: Db, asOf: string): {
         // the owner's lot_entries row it came from (also when unverified or wash-split): the id DELETE /v1/tax/lots/:id takes
         ...(entryIds.has(base) ? { entryId: base } : {}),
       })),
-    sales, methods, inferred, basisMatched,
+    sales, methods, inferred, basisMatched, basisUnavailable,
     // the whole pre-history quantity no entered lot covers, not just the sold part: entering the true lots resolves the sales
     unresolved: [...preSold].map((p) => {
       const [accountId, securityId] = split(p);
@@ -324,11 +322,11 @@ export function buildLots(db: Db, asOf: string): {
 }
 
 /** What the API and Ask show of the lots: no calculator bookkeeping. */
-export function lotsView(b: ReturnType<typeof buildLots>) {
+export function lotsView(b: ReturnType<typeof buildLots>): TaxLots {
   return {
     lots: b.lots.map(({ id, accountId, securityId, ticker, acquiredOn, quantity, costCents, status, entryId }) =>
       ({ id, accountId, securityId, ticker, acquiredOn, quantity, costCents, status, ...(entryId ? { entryId } : {}) })),
-    sales: b.sales, methods: b.methods, inferred: b.inferred, basisMatched: b.basisMatched, unresolved: b.unresolved,
+    sales: b.sales, methods: b.methods, inferred: b.inferred, basisMatched: b.basisMatched, basisUnavailable: b.basisUnavailable, unresolved: b.unresolved,
   };
 }
 
@@ -369,6 +367,7 @@ export const isSheltered = (db: Db, accountId: string) =>
 export function planSales(db: Db, built: ReturnType<typeof buildLots>, sell: { accountId: string; securityId: string; quantity: number; lotIds?: string[] }[], date: string):
   { sales: Sale[]; blocked: string | null; washedBySold: boolean } {
   const left = built.lots.map((l) => ({ ...l }));
+  const sold = new Map<string, number>();
   const parts: { lot: HeldLot; quantity: number; costCents: number; proceedsCents: number; taxable: boolean }[] = [];
   for (const s of sell) {
     const price = db.prepare('SELECT price_cents FROM holdings WHERE account_id = ? AND security_id = ?').pluck().get(s.accountId, s.securityId) as number | undefined;
@@ -376,12 +375,17 @@ export function planSales(db: Db, built: ReturnType<typeof buildLots>, sell: { a
     const { taken, blocked } = planSale(left, built.methods[s.accountId] ?? 'fifo', s.accountId, s.securityId, s.quantity, s.lotIds);
     if (blocked) return { sales: [], blocked, washedBySold: false };
     const taxable = !isSheltered(db, s.accountId);
+    const key = pair(s.accountId, s.securityId);
+    let quantity = sold.get(key) ?? 0;
     for (const t of taken) {
       const lot = left.find((l) => l.id === t.id)!;
       const original = { ...lot };
       const got = take(lot, t.takeQuantity);
-      parts.push({ lot: original, ...got, proceedsCents: Math.round(price * got.quantity), taxable });
+      const proceedsCents = Math.round(price * (quantity + got.quantity)) - Math.round(price * quantity);
+      quantity += got.quantity;
+      parts.push({ lot: original, ...got, proceedsCents, taxable });
     }
+    sold.set(key, quantity);
   }
 
   const keyOf = (securityId: string, ticker: string | null) => holdingKey({ securityId, ticker, type: null, isCash: 0 });

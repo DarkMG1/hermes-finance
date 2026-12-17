@@ -213,6 +213,19 @@ test('what-if sale shows short/long split and delta', async () => {
   assert.match(ret(extra.after, 'federal').lines.find((l) => l.key === 'withheld')!.assumption ?? '', /Includes \$300\.00 extra withholding \(what-if\)/);
 });
 
+test('a proposed sale rounds proceeds once across fractional lots', async () => {
+  const { deps, db } = await setup();
+  seedAccount(db, { id: 'brk', type: 'investment', subtype: 'brokerage' });
+  security(db, 'sx', 'SYNA');
+  for (const day of ['2024-02-29', '2025-03-15']) buy(db, 'brk', 'sx', day, 0.5, 40);
+  holding(db, 'brk', 'sx', 1, 101, 80);
+  const part = { accountId: 'brk', securityId: 'sx', quantity: 0.5 };
+  for (const sell of [[{ ...part, quantity: 1 }], [part, part]]) {
+    const { sales } = whatIf(deps, 2026, TODAY, { sell });
+    assert.deepEqual(sales.map((s) => [s.term, s.proceedsCents]), [['long', 51], ['short', 50]]);
+  }
+});
+
 test('what-if over an unverified lot is blocked', async () => {
   const { deps, db } = await setup();
   seedAccount(db, { id: 'brk', type: 'investment', subtype: 'brokerage' });
@@ -526,6 +539,20 @@ test('a move year: income before the move stays with the old state; a partial-ov
   assert.equal(line(xb, 'stateIncome'), $(26_000));
   const credit = line(xa, 'otherStateCredit')!;
   assert.ok(credit > 0 && credit < ret(p, 'XB').taxCents, `${credit}`);
+});
+
+test('a loss after a move cannot raise the credit above the other state tax', async () => {
+  const { deps, db, send } = await setup();
+  const jobId = await stubbed(send, { employer: 'Synthetic Moss', status: 'past' }, []);
+  await send('POST', '/v1/pay-stubs', { jobId, payDate: '2026-01-09', grossCents: 1820000, netCents: 1820000, state: 'XB' });
+  await send('PUT', '/v1/tax/scenario/2026', { moveDate: '2026-02-01', moveTo: 'XB' });
+  seedAccount(db, { id: 'brk', type: 'investment', subtype: 'brokerage' });
+  security(db, 'sx', 'SYNA');
+  buy(db, 'brk', 'sx', '2025-01-09', 17, 315000);
+  sellRow(db, 'brk', 'sx', '2026-02-10', 17, 115000);
+  const p = project(deps, 2026, TODAY);
+  assert.equal(ret(p, 'XB').taxCents, 22400);
+  assert.equal(line(ret(p, 'XA'), 'otherStateCredit'), 22400);
 });
 
 test('semi-monthly pay steps on its two days of the month, on the Friday before a weekend', async () => {
@@ -847,6 +874,61 @@ test('a job with no regular stub is paid from its start date at the pay on the j
   // a new job whose only stub is its signing bonus: the bonus is neither the usual pay nor where the schedule counts from
   const bonusOnly = upcoming(db, await stubbed(send, { startDate: '2026-03-02', baseCents: $(52_000) }, [['2026-03-06', 5_000, undefined, 'bonus']]));
   assert.deepEqual([bonusOnly[0], bonusOnly[1], bonusOnly.every(([, g]) => g === $(2_000))], [['2026-03-16', $(2_000)], ['2026-03-30', $(2_000)], true]);
+});
+
+test('a skipped weekend payday still pays a job ending before the next period', async () => {
+  const { db, send } = await setup();
+  const id = await stubbed(send, { employer: 'Synthetic Quill', startDate: '2026-01-30', endDate: '2026-01-31',
+    paySchedule: 'monthly', payDays: [1], monthlyCents: 280000 }, []);
+  assert.deepEqual(upcoming(db, id), [['2026-02-27', 20000]]);
+});
+
+test('an ended job without a start date cannot project negative pay', async () => {
+  const { db, send } = await setup();
+  const id = await stubbed(send, { employer: 'Synthetic Quill', startDate: null, endDate: '2026-03-10',
+    paySchedule: 'monthly', payDays: [1], monthlyCents: 310000 }, []);
+  assert.deepEqual(upcoming(db, id), []);
+});
+
+test('a final payday excludes same-day vests with or without a value', async () => {
+  const { db, send } = await setup();
+  const id = await stubbed(send, { employer: 'Synthetic Wren' }, [['2026-05-22', 1240], ['2026-06-01', 730, undefined, 'final']]);
+  for (const grant of [{ valueCents: 12345 }, { shares: 3 }]) {
+    await send('POST', `/v1/jobs/${id}/grants`, { kind: 'rsu', grantDate: '2025-06-01', cliffMonths: 12, vestMonths: 12, vestEveryMonths: 12, ...grant });
+  }
+  assert.deepEqual(upcoming(db, id), []);
+});
+
+test('a final stub YTD counts missing regular checks only once', async () => {
+  const { deps, db, send } = await setup();
+  const jobId = await stubbed(send, { employer: 'Synthetic Moss', status: 'past', endDate: '2026-02-20', paySchedule: 'biweekly' },
+    [['2026-01-23', 1230, '2026-01-18']]);
+  await send('POST', '/v1/pay-stubs', { jobId, payDate: '2026-02-27', grossCents: 50000, netCents: 50000, state: 'XA', kind: 'final', ytdGrossCents: 542000 });
+  assert.deepEqual(upcoming(db, jobId), [['2026-02-06', 123000], ['2026-02-20', 123000]]);
+  const p = project(deps, 2026, TODAY);
+  assert.equal(line(ret(p, 'federal'), 'wages'), 542000);
+  assert.equal(line(ret(p, 'XA'), 'stateIncome'), 542000);
+});
+
+test('a partial what-if keeps stored pay and move fields without saving changes', async () => {
+  const { deps, send } = await setup();
+  await stubbed(send, { employer: 'Synthetic Quill · Δ', status: 'accepted', startDate: '2027-01-01',
+    monthlyCents: 237000, paySchedule: 'monthly', payDays: [1] }, []);
+  await send('PUT', '/v1/tax/scenario/2027', { moveTo: 'XB', moveDate: '2027-04-01', bonusCents: 17200 });
+  const { before, after } = whatIf(deps, 2027, TODAY, { scenario: { k401Cents: 3300 } });
+  assert.equal(line(ret(after, 'federal'), 'wages'), 2857900);
+  assert.deepEqual(after.returns.map((r) => r.jurisdiction), ['federal', 'XA', 'XB']);
+  assert.deepEqual(after.assumptions, after.notes.map((n) => n.text));
+  assert.deepEqual(whatIf(deps, 2027, TODAY, {}).before, before);
+});
+
+test('a later stub without YTD keeps earlier pay from the last printed total', async () => {
+  const { deps, send } = await setup();
+  const jobId = await stubbed(send, { employer: 'Synthetic Fern', status: 'past' }, []);
+  const pay = { jobId, state: 'XA', grossCents: 131000, netCents: 131000 };
+  await send('POST', '/v1/pay-stubs', { ...pay, payDate: '2026-02-06', ytdGrossCents: 393000 });
+  await send('POST', '/v1/pay-stubs', { ...pay, payDate: '2026-02-20' });
+  assert.equal(line(ret(project(deps, 2026, TODAY), 'federal'), 'wages'), 524000);
 });
 
 test('a changed schedule applies from the latest regular stub; saved stubs are untouched', async () => {

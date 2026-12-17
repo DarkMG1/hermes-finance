@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { MAX_AMOUNT_CENTS } from '@hermes/shared';
 import { buildApp } from '../src/app.ts';
 import { AUTH, makeTestDeps, seedAccount } from './helpers.ts';
 
@@ -25,6 +26,20 @@ test('inputs replace whole and replay one key', async () => {
   assert.equal(db.prepare('SELECT COUNT(*) FROM tax_inputs').pluck().get(), 1);
   assert.equal((await send('PUT', '/v1/tax/inputs/2026', { tuitionCents: -1 })).statusCode, 400);
   assert.equal((await send('PUT', '/v1/tax/inputs/2026', { bogus: 1 })).statusCode, 400);
+});
+
+test('concurrent input retries cannot overwrite a later replacement', async () => {
+  const { get, send } = setup();
+  const url = '/v1/tax/inputs/2026';
+  const put = (tuitionCents: number) => send('PUT', url, { tuitionCents }, 'same');
+  const [a, b] = await Promise.all([put(MAX_AMOUNT_CENTS), put(MAX_AMOUNT_CENTS)]);
+  assert.equal(a.json().tuitionCents, MAX_AMOUNT_CENTS);
+  assert.deepEqual(a.json(), b.json());
+  assert.equal((await put(0)).statusCode, 409);
+  assert.equal((await put(MAX_AMOUNT_CENTS + 1)).statusCode, 400);
+  await send('PUT', url, { tuitionCents: 0 });
+  assert.deepEqual((await put(MAX_AMOUNT_CENTS)).json(), a.json());
+  assert.equal((await get(url)).json().tuitionCents, 0);
 });
 
 test('scenario moveTo must be a 2-letter code and moveDate within the year', async () => {
@@ -161,6 +176,48 @@ test('roth contributions: a year out of range is 400; a dismissed suggestion is 
   assert.equal((await send('DELETE', `/v1/tax/roth-contributions/${c.id}`)).statusCode, 200);
   assert.equal((await send('PUT', `/v1/tax/roth-contributions/${c.id}`, { taxYear: 2025 })).statusCode, 404);
   assert.equal((await send('DELETE', `/v1/tax/roth-contributions/${c.id}`)).statusCode, 404);
+});
+
+test('a dismissed Roth source stays dismissed after removal and correction', async () => {
+  const { db, get, send } = setup();
+  seedAccount(db, { id: 'a', type: 'investment', subtype: 'roth' });
+  const add = db.prepare(`INSERT INTO investment_transactions (id, account_id, date, type, subtype, quantity, amount_cents, updated_at)
+    VALUES ('quill', 'a', ?, 'cash', 'deposit', 0, ?, 'x')`);
+  const list = async () => (await get('/v1/tax/roth-contributions?taxYear=2026')).json().contributions;
+  add.run('2026-01-06', -105);
+  const [r] = await list();
+  assert.equal((await send('DELETE', `/v1/tax/roth-contributions/${r.id}`)).statusCode, 200);
+  db.prepare("DELETE FROM investment_transactions WHERE id = 'quill'").run();
+  assert.deepEqual(await list(), []);
+  add.run('2026-02-07', -107);
+  assert.deepEqual(await list(), []);
+});
+
+test('only Roth imports can match a manual Roth contribution', async () => {
+  const { db, get, send } = setup();
+  const url = '/v1/tax/roth-contributions';
+  const hand = await send('POST', url, { date: '2026-02-02', amountCents: 19100, taxYear: 2026 });
+  const add = db.prepare(`INSERT INTO investment_transactions (id, account_id, date, type, subtype, quantity, amount_cents, updated_at, source)
+    VALUES (?, ?, ?, 'cash', 'contribution', 0, -19100, 'x', 'broker')`);
+  for (const subtype of ['roth', 'brokerage']) {
+    seedAccount(db, { id: subtype, type: 'investment', subtype });
+    add.run(subtype, subtype, subtype === 'roth' ? '2026-02-03' : '2026-02-02');
+  }
+  assert.deepEqual((await get(`${url}?taxYear=2026`)).json().contributions, [hand.json()]);
+});
+
+test('one Roth transfer out cancels only one matching transfer in', async () => {
+  const { db, get } = setup();
+  for (const id of ['a', 'b']) seedAccount(db, { id, type: 'investment', subtype: 'roth' });
+  const add = db.prepare(`INSERT INTO investment_transactions (id, account_id, date, type, subtype, quantity, amount_cents, updated_at)
+    VALUES (?, ?, ?, 'transfer', 'transfer', 0, ?, 'x')`);
+  add.run('in1', 'a', '2026-01-08', -18700);
+  add.run('in2', 'a', '2026-01-02', -18700);
+  add.run('out', 'b', '2026-01-02', 18700);
+  const list = async () => (await get('/v1/tax/roth-contributions?taxYear=2026')).json().contributions;
+  assert.deepEqual((await list()).map((r: { transactionId: string }) => r.transactionId), ['in1']);
+  add.run('out2', 'b', '2026-01-09', 18700);
+  assert.deepEqual(await list(), []);
 });
 
 test('scenario moveDate edges: the first and last day of the year; year bounds', async () => {

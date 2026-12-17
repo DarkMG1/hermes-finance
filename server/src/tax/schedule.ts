@@ -43,9 +43,8 @@ function twoDays(payDates: string[]): number[] | null {
 export function scheduleFromPeriod(periodStart: string | null, periodEnd: string | null): PaySchedule | null {
   if (!periodStart || !periodEnd) return null;
   const n = days(periodStart, periodEnd) + 1;
-  if ((periodStart.endsWith('-01') && periodEnd.endsWith('-15')) || (periodStart.endsWith('-16') && monthEnd(periodEnd))) return 'semimonthly';
   if (n === 7) return 'weekly';
-  if (n === 14) return 'biweekly';
+  if (n === 14) return periodStart.endsWith('-16') && monthEnd(periodEnd) ? 'semimonthly' : 'biweekly';
   if (n >= 13 && n <= 16 && (/-(01|16)$/.test(periodStart) || periodEnd.endsWith('-15') || monthEnd(periodEnd))) return 'semimonthly';
   return n >= 28 && n <= 31 ? 'monthly' : null;
 }
@@ -113,11 +112,12 @@ export function* payPeriods(schedule: PaySchedule, payDays: number[] | null, reg
       for (let k = best + 1; k <= best + n + 1; k++) if (Math.abs(days(nom(k), day)) <= Math.abs(days(nom(best), day))) best = k;
       return best;
     };
-    at = last ? near(last.payDate) : monthOf(start) * n - 1 + ds.filter((_, i) => nom(monthOf(start) * n + i) <= start).length;
+    const first = monthOf(anchor) * n;
+    at = last ? near(anchor) : first - 1 + ds.filter((_, i) => nom(first + i) <= start).length;
+    const slots = Map.groupBy(printed, (s) => near(s.payDate) % n);
     end = (k) => {
-      const slot = printed.filter((s) => (near(s.payDate) - k) % n === 0);
-      const s = slot.at(-1);
-      if (!s) {
+      const slot = slots.get(k % n);
+      if (!slot) {
         if (!ref) return nom(k);
         const e = ref.periodEnd!;
         // a printed calendar half (to the 15th or the last day): the pay day with none printed pays the other half
@@ -127,6 +127,7 @@ export function* payPeriods(schedule: PaySchedule, payDays: number[] | null, reg
         }
         return addDays(nom(k), -days(e, nom(near(ref.payDate))));
       }
+      const s = slot.at(-1)!;
       const d = slot.every((x) => monthEnd(x.periodEnd!)) ? 31 : Math.max(...slot.map((x) => Number(x.periodEnd!.slice(8))));
       return dayIn(Math.floor(k / n) - (Math.floor(near(s.payDate) / n) - monthOf(s.periodEnd!)), d);
     };
