@@ -421,6 +421,22 @@ test('a rounded receipt reconciles to the full holding after a two-for-one split
   assert.deepEqual(buildLots(db, AS_OF).sales.map((s) => s.quantity), [2.00018]);
 });
 
+test('a rounded reverse split leaves a later receipt intact and the full position sellable', async () => {
+  const { db, send } = setup();
+  buy(db, 'brk', 'sx', '2025-01-02', 2, 20000);
+  holding(db, 'brk', 'sx', 1.666667, 30000);
+  db.prepare(`INSERT INTO investment_transactions (id, account_id, security_id, date, type, subtype, quantity, amount_cents, updated_at, source)
+    VALUES ('split', 'brk', 'sx', '2025-06-02', 'split', NULL, -1.3333, 0, 'x', 'broker'),
+           ('rec', 'brk', 'sx', '2025-07-01', 'transfer', 'receive', 1, 0, 'x', 'broker')`).run();
+  const entry = { accountId: 'brk', securityId: 'sx', acquiredOn: '2024-12-05', quantity: 1, costCents: 10000, receivedId: 'rec' };
+  const receipt = await send('POST', '/v1/tax/lots', entry);
+  assert.equal(receipt.statusCode, 201);
+  const { lots } = buildLots(db, AS_OF);
+  assert.equal(planSale(lots, 'fifo', 'brk', 'sx', 1.666667).blocked, null);
+  assert.equal(planSale(lots, 'specific', 'brk', 'sx', 1, [receipt.json().id]).blocked, null);
+  assert.deepEqual(lots.map((l) => [l.status, l.quantity, l.costCents]), [['entered', 1, 10000], ['known', 0.666667, 20000]]);
+});
+
 test('a received remainder of exactly 0.0001 shares still accepts a final lot', async () => {
   const { db, send } = setup();
   holding(db, 'brk', 'sx', 1.0001, 12101);

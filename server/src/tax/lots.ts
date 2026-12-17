@@ -149,12 +149,13 @@ export function load(db: Db, asOf: string) {
   const entered = all.filter((e) => !superseded.includes(e)).map((e) => ({ ...e, since: slot(e)?.date ?? e.acquiredOn }));
   const { fits, left } = fill(full, entered);
   const before = new Map([...left].filter(([k]) => k.includes('\u0000')));
-  const matched = new Map<string, Entry>();
+  const matched = new Map<string, (typeof entered)[number]>();
   for (const e of entered) {
     const r = slot(e);
     if (r && fits.has(e.id) && Math.abs(left.get(r.id)!) < TOLERANCE) matched.set(r.id, e);
   }
-  const matchedEntries = new Map<string, string>();
+  const splits = Map.groupBy(rows.filter((r) => r.type === 'split'), (r) => pair(r.accountId, r.securityId));
+  const matchedEntries = new Map<string, { id: string; split?: Row; adjustment: number }>();
   for (const [key, receipts] of Map.groupBy(matched, ([, e]) => pair(e.accountId, e.securityId))) {
     const offset = before.get(key) ?? 0;
     const reconcile = Math.abs(offset) < TOLERANCE;
@@ -169,8 +170,10 @@ export function load(db: Db, asOf: string) {
       left.set(id, 0);
     }
     if (reconcile && units(target.quantity) + needed >= units(DUST)) {
-      target.quantity = (units(target.quantity) + needed) / SHARE_SCALE;
-      matchedEntries.set(key, target.id);
+      // A split on or before the receipt date can only adjust shares already held.
+      const split = splits.get(key)?.findLast((r) => r.date <= target.since);
+      if (!split) target.quantity = (units(target.quantity) + needed) / SHARE_SCALE;
+      matchedEntries.set(key, { id: target.id, split, adjustment: needed / SHARE_SCALE });
       before.set(key, 0);
     }
   }
@@ -242,8 +245,10 @@ export function buildLots(db: Db, asOf: string): {
           for (const l of held) l.quantity *= ratio;
           // The holding already includes the reported split shares, so snapping must not multiply a receipt correction.
           const entry = matchedEntries.get(pair(r.accountId, r.securityId));
-          const target = entry && held.find((l) => l.base === entry);
-          const residual = difference(after, total * ratio);
+          const target = entry?.split && r.date <= entry.split.date
+            ? held.reduce((a, b) => a.quantity >= b.quantity ? a : b)
+            : entry && held.find((l) => l.base === entry.id);
+          const residual = difference(after + (entry?.split === r ? entry.adjustment : 0), total * ratio);
           if (target && residual && target.quantity + residual >= DUST) target.quantity = units(target.quantity + residual) / SHARE_SCALE;
         }
         continue;
@@ -437,7 +442,7 @@ export function planSales(db: Db, built: ReturnType<typeof buildLots>, sell: { a
   { sales: Sale[]; blocked: string | null; washedBySold: boolean } {
   const left = built.lots.map((l) => ({ ...l, original: l }));
   const sold = new Map<string, number>();
-  const parts: { lot: HeldLot; quantity: number; costCents: number; proceedsCents: number; taxable: boolean }[] = [];
+  const parts: { lot: HeldLot; quantity: number; costCents: number; proceedsCents: number; taxable: boolean; washDisallowedCents: number }[] = [];
   for (const s of sell) {
     const price = db.prepare('SELECT price_cents FROM holdings WHERE account_id = ? AND security_id = ?').pluck().get(s.accountId, s.securityId) as number | undefined;
     if (price === undefined || !left.some((l) => l.accountId === s.accountId && l.securityId === s.securityId)) return { sales: [], blocked: 'No current holding to sell', washedBySold: false };
@@ -452,7 +457,7 @@ export function planSales(db: Db, built: ReturnType<typeof buildLots>, sell: { a
       const next = soldUnits + units(got.quantity);
       const proceedsCents = proportionalCents(price, next, SHARE_SCALE) - proportionalCents(price, soldUnits, SHARE_SCALE);
       soldUnits = next;
-      parts.push({ lot: lot.original, ...got, proceedsCents, taxable });
+      parts.push({ lot: lot.original, ...got, proceedsCents, taxable, washDisallowedCents: 0 });
     }
     sold.set(key, soldUnits);
   }
@@ -482,22 +487,37 @@ export function planSales(db: Db, built: ReturnType<typeof buildLots>, sell: { a
   const pool = [...free].sort(([, a], [, b]) => a.on.localeCompare(b.on));
 
   let washedBySold = false;
-  const sales = parts.map((p): Sale => {
+  // A rounded part can show a loss even when the lot sold at a gain.
+  for (const [lot, group] of Map.groupBy(parts, (p) => p.lot)) {
+    const loss = group.reduce((sum, p) => sum + p.costCents - p.proceedsCents, 0);
+    if (!group[0]!.taxable || loss <= 0) continue;
+    let quantity = group[0]!.quantity;
+    if (group.length > 1) {
+      const total = group.reduce((sum, p) => sum + units(p.quantity), 0);
+      // Rounding a whole lot of 2/3 shares to billionths would make 1/3 less than half.
+      quantity = total === units(lot.quantity) ? lot.quantity : total / SHARE_SCALE;
+    }
     let washed = 0;
-    if (p.taxable && p.costCents > p.proceedsCents) {
-      for (const [base, f] of pool) {
-        if (f.key !== keyOf(p.lot.securityId, p.lot.ticker) || base === p.lot.base) continue;
-        for (const part of ['held', 'sold'] as const) {
-          const used = Math.min(f[part], p.quantity - washed);
-          f[part] -= used;
-          washed += used;
-          if (part === 'sold' && used >= DUST) washedBySold = true;
-        }
+    for (const [base, f] of pool) {
+      if (f.key !== keyOf(lot.securityId, lot.ticker) || base === lot.base) continue;
+      for (const part of ['held', 'sold'] as const) {
+        const used = Math.min(f[part], quantity - washed);
+        f[part] -= used;
+        washed += used;
+        if (part === 'sold' && used >= DUST) washedBySold = true;
       }
     }
+    if (washed < DUST) continue;
+    let disallowed = Math.round(loss * Math.min(1, washed / quantity));
+    for (const p of group) {
+      p.washDisallowedCents = Math.min(disallowed, Math.max(0, p.costCents - p.proceedsCents));
+      disallowed -= p.washDisallowedCents;
+    }
+  }
+  const sales = parts.map((p): Sale => {
     const term = termOf(p.lot.acquiredOn, date);
     return { accountId: p.lot.accountId, securityId: p.lot.securityId, date, quantity: p.quantity, proceedsCents: p.proceedsCents, costCents: p.costCents,
-      acquiredOn: p.lot.acquiredOn, term, washDisallowedCents: washed >= DUST ? Math.round((p.costCents - p.proceedsCents) * Math.min(1, washed / p.quantity)) : 0,
+      acquiredOn: p.lot.acquiredOn, term, washDisallowedCents: p.washDisallowedCents,
       taxable: p.taxable, ...(term === 'short' && { longTermOn: longTermOn(p.lot.acquiredOn!) }) };
   });
   return { sales, blocked: null, washedBySold };
