@@ -1,6 +1,16 @@
 import Testing
 @testable import HermesKit
 
+@Test func typingClosesCombinedEmphasisInSeparateRuns() {
+    for span in ["***Note:** estimates only.*", "***Note:* estimates only.**", "***Save $10*12 months***"] {
+        for target in [3, 13] {
+            #expect(TypingPace.settle(Array(span + "\nNext "), target, complete: false) == span.count)
+        }
+    }
+    #expect(TypingPace.settle(Array("***Note:** estimates only. "), 3, complete: false) == 0)
+    #expect(TypingPace.settle(Array("***Note:** estimates\nonly "), 3, complete: false) == 0)
+}
+
 @Test func typingRevealsCardMasksWithoutWaitingForAParagraphBreak() {
     let card = "Visa ****1234"
     #expect(TypingPace.settle(Array(card + " was charged "), 7, complete: false) == card.count)

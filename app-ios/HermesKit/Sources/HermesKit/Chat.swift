@@ -240,6 +240,8 @@ public struct SSEParser: Sendable {
 /// The conversation the screen shows while an answer streams. Tools live on the message, so they survive its id change on done.
 public struct ChatThread: Sendable, Equatable {
     public var messages: [ChatMessage]
+    private var replacedFailureId: String?
+
     public init(_ detail: ChatDetail) { messages = detail.messages }
     public init() { messages = [] }
 
@@ -255,6 +257,7 @@ public struct ChatThread: Sendable, Equatable {
             return detail.messages.contains { $0.role == "user" && $0.clientId == id }
         }
         // Older servers omit clientId, so an earlier identical question must not erase Retry.
+        if detail.messages.last?.id == replacedFailureId { return false }
         return saved.id == local.id || (saved.text == local.text && detail.messages.count >= messages.count)
     }
 
@@ -274,8 +277,12 @@ public struct ChatThread: Sendable, Equatable {
     public mutating func send(text: String, clientId: String, now: String) {
         guard !isStreaming else { return }
         if messages.last?.status == "failed" {
-            messages.removeLast()
+            let failed = messages.removeLast()
+            // Repeated offline retries still replace the same saved failure.
+            replacedFailureId = replacedFailureId ?? failed.id
             if messages.last?.role == "user" { messages.removeLast() }
+        } else {
+            replacedFailureId = nil
         }
         messages.append(ChatMessage(id: clientId, role: "user", text: text, tools: [], status: "done", errorCode: nil, createdAt: now))
         messages.append(ChatMessage(id: clientId + "-answer", role: "assistant", text: "", tools: [], status: "streaming", errorCode: nil, createdAt: now))
@@ -499,10 +506,14 @@ public enum TypingPace {
                 let run = c[i...].prefix { $0 == "*" }.count
                 let left = i > 0 ? c[i - 1] : " "
                 let right = i + run < c.count ? c[i + run] : " "
-                if flanking(left, right), let j = matchingOpener(open, run) {
+                let closes = flanking(left, right), opens = flanking(right, left)
+                if closes, !opens, open.last?.run == 3, run < 3 {
+                    // Bold and italic can start together but end at different words.
+                    open[open.count - 1].run -= run
+                } else if closes, let j = matchingOpener(open, run) {
                     close(open[j].at, i + run)
                     open.removeSubrange(j...)
-                } else if flanking(right, left) {
+                } else if opens {
                     open.append((i, run))
                 }
                 i += run
@@ -513,7 +524,7 @@ public enum TypingPace {
         if !complete, i == c.count {
             // A lone star on an earlier line can be multiplication or a footnote.
             let last = lineStart(c, i)
-            let pending = open.first { ($0.at >= last || $0.run > 1) && !isCardMask(c, $0) }
+            let pending = open.first { ($0.at >= last || c[$0.at...].starts(with: "**")) && !isCardMask(c, $0) }
             if let at = pending?.at ?? code { return min(result, at) }
         }
         return result
