@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { answer, MAX_ANSWER_MICROS, MAX_PAUSES, MAX_ROUNDS, type ChatEvent } from '../src/chat/agent.ts';
-import { addUserMessage, createChat, dropFailedTail, getChat, LOCKED_NOTE, replay, saveAssistant, startAssistant } from '../src/chat/store.ts';
+import { addUserMessage, createChat, dropFailedTail, getChat, LOCKED_NOTE, renameChat, replay, saveAssistant, startAssistant } from '../src/chat/store.ts';
 import { PROFILE_TOOLS } from '../src/chat/labels.ts';
 import { runTool } from '../src/chat/tools.ts';
 import { toolLabel } from '../src/chat/labels.ts';
@@ -368,6 +368,43 @@ test('title and title prompt cut before a split Unicode character', async () => 
   await settle();
   assert.equal(getChat(s.db, s.chatId)!.title, 'y'.repeat(59));
   assert.ok((s.fake.messageRequests[0]!.body.messages as { content: string }[])[0]!.content.isWellFormed());
+});
+
+test('question and generated titles fit whole graphemes into 60 UTF-16 units', async () => {
+  const base = 'x'.repeat(58);
+  const s = setup([[start(), ...text(0, 'Synthetic Quill'), ...end('end_turn')]], base + '🇺🇸');
+  assert.equal(getChat(s.db, s.chatId)!.title, base);
+  s.fake.reply = titled(base + 'x' + 'e\u0301');
+  await s.run();
+  await settle();
+  assert.equal(getChat(s.db, s.chatId)!.title, base + 'x');
+  const fits = setup([], base + '💵x');
+  assert.equal(getChat(fits.db, fits.chatId)!.title, base + '💵');
+});
+
+test('replacing a failed first question clears a legacy title split at a surrogate', () => {
+  const question = 'x'.repeat(59) + '💵';
+  const { db, chatId, assistantId } = setup([], question);
+  renameChat(db, chatId, question.slice(0, 60));
+  assert.equal(getChat(db, chatId)!.title, 'x'.repeat(59) + '�');
+  saveAssistant(db, assistantId, [], 'failed', 'HTTP_500');
+  dropFailedTail(db, chatId);
+  addUserMessage(db, chatId, 'c2', 'Synthetic Wren', NOW);
+  assert.equal(getChat(db, chatId)!.title, 'Synthetic Wren');
+});
+
+test('the next answer can name a stopped chat with a legacy title but never a similar rename', async () => {
+  const base = 'x'.repeat(59);
+  for (const suffix of ['�', 'y']) {
+    const s = setup([[start(), ...text(0, 'Synthetic Moss'), ...end('end_turn')]], base + '💵');
+    renameChat(s.db, s.chatId, base + suffix);
+    saveAssistant(s.db, s.assistantId, [], 'stopped', null);
+    addUserMessage(s.db, s.chatId, 'c2', 'Synthetic Wren', NOW);
+    s.fake.reply = titled('Synthetic Fern');
+    await answer(s.deps, s.chatId, startAssistant(s.db, s.chatId, NOW), () => {}, new AbortController().signal);
+    await settle();
+    assert.equal(getChat(s.db, s.chatId)!.title, suffix === '�' ? 'Synthetic Fern' : base + suffix);
+  }
 });
 
 test('old stopped searches with separate partial text replay as one assistant message', () => {

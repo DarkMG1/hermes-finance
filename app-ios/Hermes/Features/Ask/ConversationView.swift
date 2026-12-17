@@ -12,6 +12,7 @@ struct ConversationView: View {
     /// the list's title, so an opened chat doesn't read "New chat" until it loads
     @State var title = ""
     @State private var thread: ChatThread?
+    @State private var reads = ChatReads()
     @State private var loadError: String?
     @State var draft = ""
     /// a question handed over while this chat is open: added below what's typed
@@ -192,13 +193,11 @@ struct ConversationView: View {
             return
         }
         guard let client = model.client else { return }
-        let unlocked = profileUnlocked.wrappedValue, sent = sentAt
         do {
-            let detail = try await client.chat(id: chatId, profileUnlocked: unlocked)
-            guard unlocked == profileUnlocked.wrappedValue, sent == sentAt else { return }
-            let lastQuestion = { (messages: [ChatMessage]) in messages.last { $0.role == "user" }?.text }
-            guard stream == nil, !resync || detail.messages.count > thread?.messages.count ?? 0
-                    || lastQuestion(detail.messages) == lastQuestion(thread?.messages ?? []) else { return }
+            let detail = try await reads.load(sending: stream != nil, unlocked: { profileUnlocked.wrappedValue }, fetch: {
+                try await client.chat(id: chatId, profileUnlocked: $0)
+            })
+            guard let detail, !resync || thread?.canResync(from: detail) != false else { return }
             let first = thread == nil
             thread = ChatThread(detail)
             title = detail.title
@@ -206,7 +205,6 @@ struct ConversationView: View {
             // the initial bottom anchor applied to the empty screen before the chat came in: open on the newest answer
             if first { Task { position.scrollTo(edge: .bottom) } }
         } catch {
-            guard !Task.isCancelled else { return }
             loadError = errorMessage(error)
         }
     }
@@ -267,6 +265,7 @@ struct ConversationView: View {
         // a stopped first answer leaves the chat to be named after the next done one
         let firstAnswer = !(thread?.messages.contains { $0.role == "assistant" && $0.status == "done" } ?? false)
         thread?.send(text: text, clientId: clientId, now: Date().ISO8601Format())
+        reads.sent()
         sentAt = .now
         typed = reduceMotion || voiceOver ? nil : 0
         pinned = true
@@ -313,28 +312,27 @@ struct ConversationView: View {
     private func refreshTitle(client: APIClient, firstAnswer: Bool) {
         guard firstAnswer, thread?.messages.last?.status == "done", let chatId,
               let question = thread?.messages.first(where: { $0.role == "user" })?.text else { return }
-        let auto = ChatSummary.titlePrefix(question)
         Task {
             for wait in [3, 5] {
                 try? await Task.sleep(for: .seconds(wait))
-                let unlocked = profileUnlocked.wrappedValue
-                guard let detail = try? await client.chat(id: chatId, profileUnlocked: unlocked),
-                      unlocked == profileUnlocked.wrappedValue else { continue }
-                title = detail.title
-                if detail.title != auto { return }
+                guard let result = await client.chatTitle(id: chatId, question: question, unlocked: { profileUnlocked.wrappedValue }) else { continue }
+                title = result.title
+                if !result.automatic { return }
             }
         }
     }
 
     /// Leaving the screen doesn't stop an answer; only this does. It also stops one left running by an earlier visit.
     private func stop() {
+        guard let target = thread?.stopTarget(local: stream != nil) else { return }
+        let sent = reads.sendGeneration
         thread?.stop()
         Task { [stream] in
-            if let chatId { try? await model.client?.stopChat(id: chatId) }
+            if let chatId { try? await model.client?.stopChat(id: chatId, target: target) }
             stream?.cancel()
             await stream?.value
-            // the server's copy: the saved stopped answer, or one still running if the stop didn't get through
-            await load()
+            guard sent == reads.sendGeneration else { return }
+            await load(resync: true)
         }
     }
 

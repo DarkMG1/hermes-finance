@@ -40,9 +40,11 @@ public struct ChatSummary: Codable, Sendable, Identifiable, Hashable {
     public let updatedAt: String
 
     public static func titlePrefix(_ text: String) -> String {
-        var units = text.trimmingCharacters(in: .whitespacesAndNewlines).utf16.prefix(60)
-        if let last = units.last, UTF16.isLeadSurrogate(last) { units = units.dropLast() }
-        return String(decoding: units, as: UTF16.self)
+        var units = 0
+        return String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix {
+            units += $0.utf16.count
+            return units <= 60
+        })
     }
 }
 
@@ -137,6 +139,33 @@ public struct ChatDetail: Codable, Sendable {
     public let messages: [ChatMessage]
 }
 
+@MainActor
+public final class ChatReads {
+    private var generation = 0
+    public private(set) var sendGeneration = 0
+
+    public init() {}
+
+    public func sent() {
+        sendGeneration += 1
+        generation += 1
+    }
+
+    public func load<Value>(sending: Bool = false, unlocked: () -> Bool, fetch: @MainActor (Bool) async throws -> Value) async throws -> Value? {
+        guard !sending, !Task.isCancelled else { return nil }
+        generation += 1
+        let request = generation, open = unlocked()
+        let result: Result<Value, Error>
+        do { result = .success(try await fetch(open)) } catch { result = .failure(error) }
+        guard request == generation, open == unlocked(), !Task.isCancelled else { return nil }
+        return try result.get()
+    }
+}
+
+public enum ChatStop: Sendable {
+    case clientId(String), messageId(String)
+}
+
 public struct AiUsage: Codable, Sendable, Equatable {
     public let month: String
     public let costCents: Int
@@ -204,6 +233,17 @@ public struct ChatThread: Sendable, Equatable {
 
     public var holdsLockedProfile: Bool { messages.contains { $0.profileLocked == true } }
 
+    public func canResync(from detail: ChatDetail) -> Bool {
+        if detail.messages.count > messages.count { return true }
+        return detail.messages.last { $0.role == "user" }?.text == messages.last { $0.role == "user" }?.text
+    }
+
+    public func stopTarget(local: Bool) -> ChatStop? {
+        guard isStreaming, let answer = messages.last else { return nil }
+        if local, let question = messages.dropLast().last { return .clientId(question.id) }
+        return .messageId(answer.id)
+    }
+
     /// Send turns into Stop where it stands, so a second tap meant for Send would stop the answer it just sent.
     /// Stop counts once 1.5 s have passed or the answer has started; with no `sentAt` (an answer from an earlier visit) it always counts.
     public func acceptsStop(sentAt: Date?, now: Date) -> Bool {
@@ -257,6 +297,14 @@ extension APIClient {
         try decode(try await getData("/v1/chats/\(id)", query: profileUnlocked ? [URLQueryItem(name: "profileUnlocked", value: "1")] : []))
     }
 
+    @MainActor
+    public func chatTitle(id: String, question: String, unlocked: () -> Bool) async -> (title: String, automatic: Bool)? {
+        let open = unlocked()
+        guard let detail = try? await chat(id: id, profileUnlocked: open), open == unlocked() else { return nil }
+        let legacy = String(decoding: question.trimmingCharacters(in: .whitespacesAndNewlines).utf16.prefix(60), as: UTF16.self)
+        return (detail.title, detail.title == ChatSummary.titlePrefix(question) || detail.title == legacy)
+    }
+
     /// The owner's title (1 to 60 characters once trimmed); the automatic title never replaces it.
     public func renameChat(id: String, title: String) async throws {
         try await send("PATCH", "/v1/chats/\(id)", body: JSONEncoder().encode(["title": ChatSummary.titlePrefix(title)]), idempotencyKey: nil, timeout: 20)
@@ -267,8 +315,13 @@ extension APIClient {
     }
 
     /// Returns once the server has saved the running answer as stopped, or at once when nothing is running.
-    public func stopChat(id: String) async throws {
-        try await send("POST", "/v1/chats/\(id)/stop", body: nil, idempotencyKey: nil, timeout: 30)
+    public func stopChat(id: String, target: ChatStop? = nil) async throws {
+        let query: [URLQueryItem] = switch target {
+        case .clientId(let id): [URLQueryItem(name: "clientId", value: id)]
+        case .messageId(let id): [URLQueryItem(name: "messageId", value: id)]
+        case nil: []
+        }
+        try await send("POST", "/v1/chats/\(id)/stop", query: query, body: nil, idempotencyKey: nil, timeout: 30)
     }
 
     public func aiUsage() async throws -> AiUsage { try decode(try await getData("/v1/ai/usage")) }
@@ -322,34 +375,59 @@ public enum TypingPace {
             if n - start < longestWord { return start }
         }
         let start = lineStart(c, n - 1), end = c[start...].firstIndex(where: \.isNewline)
-        if c[start] == "|" { return tableRow(c, start: start, end: end, complete: complete) }
-        if let end, n > end { return n }
-        return span(c, n, start: start, end: held ? n : end ?? c.count, wait: end == nil && !complete)
+        let first = contentStart(c, start)
+        if first == c.count && !complete { return start }
+        if first < c.count, c[first] == "|" { return tableRow(c, start: start, end: end, complete: complete) }
+        return span(c, n, start: start, held: held, wait: end == nil && !complete)
+    }
+
+    private static func contentStart(_ c: [Character], _ start: Int) -> Int {
+        var i = start
+        while i < min(c.count, start + 3), c[i] == " " { i += 1 }
+        return i
     }
 
     private static func tableRow(_ c: [Character], start: Int, end: Int?, complete: Bool) -> Int {
         guard let end else { return complete ? c.count : start }
         let separator = end + 1
-        if start > 0, c[lineStart(c, start - 1)] == "|" { return separator }
-        guard separator < c.count else { return complete ? separator : start }
-        guard c[separator] == "|" else { return separator }
+        if start > 0, c[contentStart(c, lineStart(c, start - 1))] == "|" { return separator }
+        let first = contentStart(c, separator)
+        guard first < c.count else { return complete ? separator : start }
+        guard c[first] == "|" else { return separator }
         if let close = c[separator...].firstIndex(where: \.isNewline) { return close + 1 }
         return complete ? c.count : start
     }
 
-    /// An opener on the line still arriving: show through its closer, or wait for one.
-    private static func span(_ c: [Character], _ n: Int, start: Int, end: Int, wait: Bool) -> Int {
-        var code: Int?, open: [(at: Int, run: Int)] = [], i = start
-        while i < n {
+    private static func paragraphStart(_ c: [Character], _ start: Int) -> Int {
+        var i = start
+        while i > 0 {
+            let previous = lineStart(c, i - 1)
+            let first = contentStart(c, previous)
+            if c[first].isNewline || c[first] == "|" { break }
+            i = previous
+        }
+        return i
+    }
+
+    private static func span(_ c: [Character], _ n: Int, start: Int, held: Bool, wait: Bool) -> Int {
+        var code: Int?, open: [(at: Int, run: Int)] = [], i = paragraphStart(c, start)
+        var holdAt: Int?
+        while i < c.count && (i < n || code != nil || !open.isEmpty) {
+            if held, i == n { holdAt = open.first?.at ?? code }
+            if c[i].isNewline {
+                let first = contentStart(c, i + 1)
+                if first == c.count || c[first].isNewline || c[first] == "|" { break }
+            }
             if c[i] == "`" {
                 code = code == nil ? i : nil
                 i += 1
             } else if code == nil, c[i] == "*" {
                 let run = c[i...].prefix { $0 == "*" }.count
-                if i + run > n { return i + run }
-                if open.last?.run == run {
+                let left = i > 0 ? c[i - 1] : " "
+                let right = i + run < c.count ? c[i + run] : " "
+                if open.last?.run == run, flanking(left, right) {
                     open.removeLast()
-                } else if i + run < c.count, !c[i + run].isWhitespace {
+                } else if flanking(right, left) {
                     open.append((i, run))
                 }
                 i += run
@@ -357,9 +435,12 @@ public enum TypingPace {
                 i += 1
             }
         }
-        if let code { return c[n..<end].firstIndex(of: "`").map { $0 + 1 } ?? (wait ? open.first?.at ?? code : n) }
-        guard let first = open.first, let last = open.last else { return n }
-        return c[n..<end].firstRange(of: repeatElement("*", count: last.run))?.upperBound ?? (wait ? first.at : n)
+        if wait, let at = open.first?.at ?? code, at >= start { return min(n, at) }
+        return open.isEmpty && code == nil ? holdAt ?? max(n, i) : n
+    }
+
+    private static func flanking(_ inside: Character, _ outside: Character) -> Bool {
+        !inside.isWhitespace && (!(inside.isPunctuation || inside.isSymbol) || outside.isWhitespace || outside.isPunctuation || outside.isSymbol)
     }
 
     private static func lineStart(_ c: [Character], _ i: Int) -> Int {

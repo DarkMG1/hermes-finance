@@ -76,6 +76,85 @@ private func streaming() -> ChatThread {
     #expect(t.messages[1].text == "part" && t.messages[1].status == "stopped" && !t.isStreaming)
 }
 
+@Test func stopTargetsOnlyTheLocalQuestionOrReopenedAnswer() async throws {
+    let transport = FakeTransport(Array(repeating: .success(HTTPResponse(status: 204, body: Data())), count: 2))
+    let client = APIClient(baseURL: testBase, token: "t", transport: transport)
+    var t = streaming()
+    let local = try #require(t.stopTarget(local: true))
+    t.stop()
+    t.send(text: "Synthetic Wren", clientId: "u2", now: "n")
+    t.messages[3].id = "a2"
+    let reopened = try #require(t.stopTarget(local: false))
+    try await client.stopChat(id: "c", target: local)
+    try await client.stopChat(id: "c", target: reopened)
+    #expect(transport.requests.map { $0.url.query } == ["clientId=u1", "messageId=a2"])
+}
+
+@Test func stoppedAndUnsentQuestionsSurviveAnEmptyResync() {
+    let empty = ChatDetail(id: "c", title: "", messages: [])
+    var t = streaming()
+    t.stop()
+    #expect(!t.canResync(from: empty))
+    let saved = ChatDetail(id: "c", title: "Synthetic Moss", messages: t.messages)
+    #expect(t.canResync(from: saved))
+    t.send(text: "Synthetic Quill", clientId: "u2", now: "n")
+    t.fail(code: "NETWORK")
+    #expect(!t.canResync(from: saved))
+    let secondOnly = ChatDetail(id: "c", title: "Synthetic Quill", messages: Array(t.messages.suffix(2)))
+    #expect(t.canResync(from: secondOnly))
+}
+
+@MainActor @Test func refreshDuringSendCannotEraseRetry() async throws {
+    let reads = ChatReads()
+    let result = try await reads.load(sending: true, unlocked: { true }, fetch: { _ in "Synthetic Quill" })
+    #expect(result == nil)
+}
+
+@MainActor @Test func aNewSendInvalidatesBothAReadAndAStopReload() async throws {
+    let reads = ChatReads()
+    let stopped = reads.sendGeneration
+    let old = try await reads.load(unlocked: { true }, fetch: { _ in
+        reads.sent()
+        return "Synthetic Wren"
+    })
+    #expect(old == nil)
+    #expect(reads.sendGeneration != stopped)
+    let failed: String? = try await reads.load(unlocked: { true }, fetch: { _ in
+        reads.sent()
+        throw ClientError.transport("offline")
+    })
+    #expect(failed == nil)
+}
+
+@MainActor @Test func relockingDiscardsAnUnlockedTitleAndLoadFailures() async throws {
+    let reads = ChatReads()
+    var unlocked = true
+    let title = try await reads.load(unlocked: { unlocked }, fetch: { open in
+        #expect(open)
+        unlocked = false
+        return "Synthetic Fern"
+    })
+    #expect(title == nil)
+    let failed: String? = try await reads.load(unlocked: { unlocked }, fetch: { _ in
+        unlocked = true
+        throw ClientError.transport("offline")
+    })
+    #expect(failed == nil)
+}
+
+@MainActor @Test func reloadAfterRenameWinsOverOldTitlesErrorsAnd404s() async throws {
+    let reads = ChatReads()
+    for error: ClientError? in [nil, .transport("offline"), .api(status: 404, body: APIErrorBody(code: "NOT_FOUND", message: ""))] {
+        let old = try await reads.load(unlocked: { true }, fetch: { _ in
+            let current = try await reads.load(unlocked: { true }, fetch: { _ in "Synthetic Moss" })
+            #expect(current == "Synthetic Moss")
+            if let error { throw error }
+            return "Synthetic Fern"
+        })
+        #expect(old == nil)
+    }
+}
+
 @Test func errorMarksFailedWithCode() {
     var t = streaming()
     t.apply(.error(code: "AI_FAILED"))
@@ -232,6 +311,28 @@ private let points: JSONValue = .array([.object(["label": .string("2026-09"), "v
     #expect(try JSONDecoder().decode([String: String].self, from: body)["title"] == String(title.dropLast()))
 }
 
+@Test func titlePrefixKeepsFlagsAndAccentsWhole() {
+    let base = String(repeating: "x", count: 58)
+    #expect(ChatSummary.titlePrefix(base + "🇺🇸") == base)
+    #expect(ChatSummary.titlePrefix(base + "xe\u{301}") == base + "x")
+    #expect(ChatSummary.titlePrefix(" " + base + "💵x") == base + "💵")
+}
+
+@MainActor @Test func unlockedTitleRefreshKeepsPollingForLegacyAndCurrentQuestionTitles() async throws {
+    let base = String(repeating: "x", count: 59)
+    let titles = [base + "�", base, "Synthetic Fern"]
+    let transport = try FakeTransport(titles.map {
+        .success(HTTPResponse(status: 200, body: try JSONEncoder().encode(ChatDetail(id: "c", title: $0, messages: []))))
+    })
+    let client = APIClient(baseURL: testBase, token: "t", transport: transport)
+    for title in titles {
+        let result = await client.chatTitle(id: "c", question: base + "💵", unlocked: { true })
+        #expect(result?.title == title)
+        #expect(result?.automatic == (title != "Synthetic Fern"))
+    }
+    #expect(transport.requests.allSatisfy { $0.url.query == "profileUnlocked=1" })
+}
+
 @Test func streamRequestCarriesTokenAndAcceptsEventStream() async throws {
     let (url, headers) = try await APIClient(baseURL: testBase, token: "t", transport: FakeTransport([])).streamRequest(path: "/v1/chats/c1/messages")
     #expect(url.path() == "/v1/chats/c1/messages" && headers["Authorization"] == "Bearer t" && headers["Accept"] == "text/event-stream")
@@ -298,7 +399,7 @@ private let points: JSONValue = .array([.object(["label": .string("2026-09"), "v
 }
 
 @Test func typingNeverSplitsASpanAtTheStreamBoundary() {
-    for span in ["**Synthetic Quill**", "*Synthetic Wren*", "`Synthetic Moss`"] {
+    for span in ["**Synthetic Quill**", "*Synthetic Wren*", "`Synthetic Moss`", "**Rent was $500\nlast month**", "`Synthetic\nMoss`"] {
         let text = "XA " + span
         for target in 3...text.count {
             let n = TypingPace.settle(Array(text), target, complete: false)
@@ -312,6 +413,36 @@ private let points: JSONValue = .array([.object(["label": .string("2026-09"), "v
     let table = Array(header + "|---|--")
     for target in 7...table.count {
         #expect(TypingPace.settle(table, target, complete: false) == 6, "target=\(target)")
+    }
+}
+
+@Test func typingIgnoresMultiplicationInsideEmphasis() {
+    let span = "*Save $10 * 12 months*"
+    let text = Array(span + " next ")
+    for target in [3, 11, 14] {
+        #expect(TypingPace.settle(text, target, complete: false) == span.count)
+    }
+    #expect(TypingPace.settle(Array("*Save $10 * 12 "), 3, complete: false) == 0)
+}
+
+@Test func typingKeepsSpansWholeAcrossParagraphLineBreaks() {
+    for span in ["**Rent was $500\nlast month**", "*Synthetic\r\nQuill*", "`Synthetic\nMoss`"] {
+        for target in 1..<span.count {
+            #expect(TypingPace.settle(Array(span + " next "), target, complete: false) == span.count, "target=\(target)")
+        }
+    }
+    #expect(TypingPace.settle(Array("**Rent was $500\n\nnext month** "), 3, complete: false) == 6)
+}
+
+@Test func typingKeepsIndentedTableHeadersAndRowsWhole() {
+    for spaces in 1...3 {
+        let indent = String(repeating: " ", count: spaces)
+        let header = indent + "| XA | XB |\n"
+        let table = header + indent + "|---|---|\n"
+        #expect(TypingPace.settle(Array(header + indent), 3, complete: false) == 0)
+        #expect(TypingPace.settle(Array(header + indent + "|---|--"), 3, complete: false) == 0)
+        #expect(TypingPace.settle(Array(table), 3, complete: false) == table.count)
+        #expect(TypingPace.settle(Array(table + indent + "| XA "), table.count + 3, complete: false) == table.count)
     }
 }
 

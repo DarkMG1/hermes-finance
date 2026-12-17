@@ -107,10 +107,13 @@ test('same clientId after done replays without calling Claude', async () => {
 test('retrying an earlier answer after a later failure preserves both pairs and all tool inputs', async () => {
   const s = setup([toolRound(), answerRound('Synthetic Quill'), []]);
   const id = await s.create();
-  const first = events((await s.send(id, 'a')).payload);
+  const live = (await s.send(id, 'a')).payload;
+  const first = events(live);
   await s.send(id, 'b', 'Synthetic Wren');
   const before = getChat(s.db, id);
-  assert.deepEqual(events((await s.send(id, 'a')).payload), [first[0], first[1], { ...first[2], costCents: 0 }]);
+  const replay = (await s.send(id, 'a')).payload;
+  assert.equal(replay.split('\n\n')[0], live.split('\n\n')[0]);
+  assert.deepEqual(events(replay), [first[0], first[1], { ...first[2], costCents: 0 }]);
   assert.deepEqual(getChat(s.db, id), before);
   assert.equal(s.fake.requests.length, 3);
 });
@@ -356,6 +359,37 @@ test('POST /v1/chats/:id/stop stops the answer, saves it stopped and frees the c
   assert.equal((await stop()).statusCode, 204);
   const missing = await s.app.inject({ method: 'POST', url: '/v1/chats/missing/stop', headers: AUTH });
   assert.deepEqual([missing.statusCode, missing.json().code], [404, 'NOT_FOUND']);
+});
+
+test('a delayed Stop for a local or reopened answer leaves the next answer running', async () => {
+  const s = setup([answerRound('Synthetic Quill'), answerRound('Synthetic Wren')]);
+  const id = await s.create();
+  const first = events((await s.send(id, 'a')).payload).at(-1)!;
+  let release!: () => void;
+  s.fake.hold = { event: 1, until: new Promise<void>((r) => { release = r; }) };
+  const second = s.send(id, 'b');
+  await until(() => s.fake.requests.length === 2);
+  for (const target of ['clientId=a', `messageId=${first.messageId}`]) {
+    const stop = await s.app.inject({ method: 'POST', url: `/v1/chats/${id}/stop?${target}`, headers: AUTH });
+    assert.equal(stop.statusCode, 204);
+    assert.equal(getChat(s.db, id)!.messages.at(-1)!.status, 'streaming');
+  }
+  release();
+  assert.equal(events((await second).payload).at(-1)!.status, 'done');
+});
+
+test('Stop accepts the active client id and the saved answer id', async () => {
+  const s = setup([answerRound('Synthetic Moss'), answerRound('Synthetic Fern')]);
+  const id = await s.create();
+  s.fake.hold = { event: 1, until: new Promise(() => {}) };
+  for (const i of [1, 2]) {
+    const pending = s.send(id, String(i));
+    await until(() => s.fake.requests.length === i);
+    const target = i === 1 ? 'clientId=1' : `messageId=${getChat(s.db, id)!.messages.at(-1)!.id}`;
+    await s.app.inject({ method: 'POST', url: `/v1/chats/${id}/stop?${target}`, headers: AUTH });
+    await pending;
+    assert.equal(getChat(s.db, id)!.messages.at(-1)!.status, 'stopped');
+  }
 });
 
 test('no message text in logs', async () => {

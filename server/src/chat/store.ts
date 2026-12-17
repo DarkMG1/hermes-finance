@@ -10,9 +10,13 @@ type Row = { id: string; seq: number; role: 'user' | 'assistant'; content_json: 
   profile_locked: number };
 
 export const prefix = (text: string, length: number) => text.slice(0, length).replace(/[\uD800-\uDBFF]$/, '');
-export function questionTitle(db: Db, chatId: string): string {
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+export const titlePrefix = (text: string) => text.length <= 60 ? text : text.slice(0, graphemes.segment(text).containing(60)!.index);
+export function questionTitles(db: Db, chatId: string): [string, string] {
   const first = db.prepare("SELECT content_json FROM chat_messages WHERE conversation_id = ? AND role = 'user' ORDER BY seq LIMIT 1").pluck().get(chatId) as string;
-  return prefix((JSON.parse(first) as string).trim(), 60);
+  const text = (JSON.parse(first) as string).trim();
+  // SQLite replaced a split surrogate in older automatic titles with U+FFFD.
+  return [titlePrefix(text), text.slice(0, 60).toWellFormed()];
 }
 export const toolInput = (v: unknown): Block => v && typeof v === 'object' && !Array.isArray(v) ? v as Block : {};
 
@@ -103,7 +107,7 @@ function insert(db: Db, chatId: string, role: Row['role'], clientId: string | nu
 export function addUserMessage(db: Db, chatId: string, clientId: string, text: string, nowIso: string, profileLocked = false): string {
   return db.transaction(() => {
     db.prepare('UPDATE chat_conversations SET updated_at = ?, title = CASE WHEN title = \'\' THEN ? ELSE title END WHERE id = ?')
-      .run(nowIso, prefix(text.trim(), 60), chatId);
+      .run(nowIso, titlePrefix(text.trim()), chatId);
     const id = insert(db, chatId, 'user', clientId, text, 'done', nowIso, profileLocked);
     index(db, id, text);
     return id;
@@ -157,7 +161,7 @@ function failedTail(db: Db, chatId: string): number | null {
 export function dropFailedTail(db: Db, chatId: string): void {
   const seq = failedTail(db, chatId);
   if (seq === null) return;
-  if (seq === 2) db.prepare("UPDATE chat_conversations SET title = '', profile_title = 0 WHERE id = ? AND title = ?").run(chatId, questionTitle(db, chatId));
+  if (seq === 2) db.prepare("UPDATE chat_conversations SET title = '', profile_title = 0 WHERE id = ? AND title IN (?, ?)").run(chatId, ...questionTitles(db, chatId));
   db.prepare('DELETE FROM chat_messages WHERE conversation_id = ? AND (seq = ? OR (seq = ? AND role = \'user\'))').run(chatId, seq, seq - 1);
   // profile data that came only with the dropped answer leaves with it (profile_seq is the first answer that got any)
   db.prepare('UPDATE chat_conversations SET profile_seq = NULL WHERE id = ? AND profile_seq >= ?').run(chatId, seq);

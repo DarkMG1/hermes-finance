@@ -2,7 +2,7 @@ import type { Deps } from '../deps.ts';
 import { ClaudeError, toCents, type Claude, type Usage } from './anthropic.ts';
 import { TOOLS, pagesWanted, runTool } from './tools.ts';
 import { SILENT_FAILS, toolLabel } from './labels.ts';
-import { answerText, appendAssistant, chatUsesProfile, markProfile, prefix, questionTitle, replay, saveAssistant, toolInput, type ApiMessage } from './store.ts';
+import { answerText, appendAssistant, chatUsesProfile, markProfile, prefix, questionTitles, replay, saveAssistant, titlePrefix, toolInput, type ApiMessage } from './store.ts';
 
 export type ChatEvent = { type: 'tool'; name: string; label: string; input: Record<string, unknown> } | { type: 'text'; text: string }
   | { type: 'done'; messageId: string; costCents: number; status: 'done' | 'stopped' } | { type: 'error'; code: string };
@@ -67,8 +67,8 @@ const TITLE_PROMPT = 'Write a title of 3 to 6 words for this conversation about 
 
 async function autoTitle({ db, config }: Deps, claude: Claude, chatId: string, question: string, shown: string): Promise<void> {
   try {
-    const auto = questionTitle(db, chatId);
-    if (db.prepare('SELECT title FROM chat_conversations WHERE id = ?').pluck().get(chatId) !== auto) return;
+    const auto = db.prepare('SELECT title FROM chat_conversations WHERE id = ?').pluck().get(chatId) as string;
+    if (!questionTitles(db, chatId).includes(auto)) return;
     if (Number(db.prepare("SELECT COUNT(*) FROM chat_messages WHERE conversation_id = ? AND role = 'assistant' AND status = 'done'").pluck().get(chatId)) > TITLE_TRIES) return;
     const { reply } = await claude.messages('chat', {
       model: config.titleModel, max_tokens: 1000, output_config: { effort: 'low' }, system: TITLE_PROMPT,
@@ -77,7 +77,7 @@ async function autoTitle({ db, config }: Deps, claude: Claude, chatId: string, q
     const r = reply as { content?: Block[]; stop_reason?: string };
     if (r.stop_reason !== 'end_turn') return;
     const text = (r.content ?? []).filter((b) => b.type === 'text').map((b) => b.text as string).join('').trim();
-    const title = prefix(text.split('\n')[0]!.replace(/^["'“‘\s]+|["'”’.!?,:;\s]+$/g, ''), 60);
+    const title = titlePrefix(text.split('\n')[0]!.replace(/^["'“‘\s]+|["'”’.!?,:;\s]+$/g, ''));
     if (title) db.prepare('UPDATE chat_conversations SET title = ?, profile_title = profile_seq IS NOT NULL WHERE id = ? AND title = ?').run(title, chatId, auto);
   } catch (e) {
     console.error(`[hermes] chat title failed code=${e instanceof ClaudeError ? e.code : 'INTERNAL'}`);

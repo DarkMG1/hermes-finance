@@ -8,7 +8,7 @@ import { answer, type ChatEvent } from '../chat/agent.ts';
 import { usage } from '../chat/anthropic.ts';
 import { addUserMessage, chatUsesProfile, createChat, deleteChat, dropFailedTail, findByClientId, getChat, listChats, renameChat, startAssistant } from '../chat/store.ts';
 
-type Running = { ac: AbortController; done: Promise<unknown> };
+type Running = { ac: AbortController; done: Promise<unknown>; clientId: string; messageId: string };
 type ChatParams = { Params: { id: string } };
 type ProfileQuery = { Querystring: { profileUnlocked?: string } };
 const busyChats = new WeakMap<Deps['db'], Map<string, Running>>();
@@ -51,11 +51,14 @@ export function chatRoutes(app: FastifyInstance, deps: Deps): void {
   });
 
   // the only way to cut an answer short: leaving the screen or losing the connection lets it finish and save
-  app.post<ChatParams>('/v1/chats/:id/stop', async (req, reply) => {
+  app.post<ChatParams & { Querystring: { clientId?: string; messageId?: string } }>('/v1/chats/:id/stop', async (req, reply) => {
     if (!exists.get(req.params.id)) throw notFound();
     const running = busy.get(req.params.id);
-    running?.ac.abort();
-    await running?.done;
+    const { clientId, messageId } = req.query;
+    if (running && (clientId === undefined || clientId === running.clientId) && (messageId === undefined || messageId === running.messageId)) {
+      running.ac.abort();
+      await running.done;
+    }
     return reply.code(204).send();
   });
 
@@ -90,14 +93,14 @@ export function chatRoutes(app: FastifyInstance, deps: Deps): void {
     const send = (s: string) => { if (!raw.destroyed) raw.write(s); };
     const write = (e: ChatEvent) => send(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
     if (stored) {
-      for (const t of stored.tools) write({ type: 'tool', ...t, label: t.label ?? t.name });
+      for (const t of stored.tools) write({ type: 'tool', name: t.name, label: t.label ?? t.name, input: t.input });
       if (stored.text) write({ type: 'text', text: stored.text });
       write({ type: 'done', messageId: assistantId, costCents: 0, status: stored.status as 'done' | 'stopped' });
       return raw.end();
     }
     const ac = new AbortController();
     const done = answer(deps, chatId, assistantId, write, ac.signal);
-    busy.set(chatId, { ac, done: done.catch(() => {}) });
+    busy.set(chatId, { ac, done: done.catch(() => {}), clientId: body.clientId, messageId: assistantId });
     const keepalive = setInterval(() => send(': keepalive\n\n'), 15_000);
     try {
       await done;
