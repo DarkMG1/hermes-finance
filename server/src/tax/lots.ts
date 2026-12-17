@@ -26,7 +26,8 @@ function proportionalCents(cents: number, part: number, total: number) {
   return Number((product + offset) / divisor);
 }
 /** Split ratios a report's rounded added shares are snapped to: n/m with n, m ≤ 20. */
-const RATIOS = Array.from({ length: 400 }, (_, i) => (Math.floor(i / 20) + 1) / ((i % 20) + 1));
+const SPLIT_TERMS = Array.from({ length: 20 }, (_, i) => i + 1);
+const RATIOS = SPLIT_TERMS.flatMap((n) => SPLIT_TERMS.map((m) => n / m));
 /** Plaid's tax-advantaged investment subtypes: sales there aren't taxable, but their buys still wash a taxable loss. */
 export const SHELTERED = new Set(['401a', '401k', '403b', '457b', '529', 'education savings account', 'health reimbursement arrangement', 'hsa', 'ira', 'keogh',
   'lif', 'lira', 'lrif', 'lrsp', 'non-taxable brokerage account', 'pension', 'prif', 'profit sharing plan', 'qshr', 'rdsp', 'resp', 'retirement', 'rlif',
@@ -175,9 +176,9 @@ export function load(db: Db, asOf: string) {
       left.set(id, 0);
     }
     if (reconcile && units(target.quantity) + needed >= units(DUST)) {
-      // A split on or before the receipt date can only adjust shares already held.
+      // Keep the gap on the receipt unless replay shows the split itself accounts for it.
       const split = splits.get(key)?.findLast((r) => r.date <= received.get(targetId)!.date);
-      if (!split) target.quantity = (units(target.quantity) + needed) / SHARE_SCALE;
+      target.quantity = (units(target.quantity) + needed) / SHARE_SCALE;
       matchedEntries.set(key, { id: target.id, split, adjustment: needed / SHARE_SCALE });
       before.set(key, 0);
     }
@@ -254,7 +255,13 @@ export function buildLots(db: Db, asOf: string): {
           const target = entry?.split && r.date <= entry.split.date
             ? held.reduce((a, b) => a.quantity >= b.quantity ? a : b)
             : entry && held.find((l) => l.base === entry.id);
-          const residual = difference(after + (entry?.split === r ? entry.adjustment : 0), total * ratio);
+          const rounding = difference(total * ratio, after);
+          let residual = -rounding;
+          if (entry?.split === r && rounding && Math.abs(difference(entry.adjustment, rounding)) < DUST) {
+            const receipt = lots.find((l) => l.id === entry.id)!;
+            receipt.quantity = difference(receipt.quantity, entry.adjustment);
+            residual = difference(entry.adjustment, rounding);
+          }
           if (target && residual && target.quantity + residual >= DUST) target.quantity = units(target.quantity + residual) / SHARE_SCALE;
         }
         continue;
@@ -511,7 +518,11 @@ export function planSales(db: Db, built: ReturnType<typeof buildLots>, sell: { a
       }
     }
     if (washed < DUST) continue;
-    let disallowed = Math.round(loss * Math.min(1, washed / quantity));
+    // Clear a split denominator before rounding to share units (e.g. 1/3 of a 2/3-share lot).
+    const covered = Math.min(washed, quantity);
+    const fitsUnits = (q: number) => Math.abs(q - units(q) / SHARE_SCALE) <= Number.EPSILON * q;
+    const factor = SPLIT_TERMS.find((n) => fitsUnits(covered * n) && fitsUnits(quantity * n)) ?? 1;
+    let disallowed = proportionalCents(loss, units(covered * factor), units(quantity * factor));
     for (const p of group) {
       p.washDisallowedCents = Math.min(disallowed, Math.max(0, p.costCents - p.proceedsCents));
       disallowed -= p.washDisallowedCents;
