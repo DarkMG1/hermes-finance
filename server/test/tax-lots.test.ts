@@ -162,6 +162,22 @@ test('inference respects another account’s FIFO sales when checking for wash r
   assert.deepEqual([mixed.methods.brk2, mixed.basisMatched.brk2], ['fifo', false]);
 });
 
+test('inference revisits a FIFO match when another account’s HIFO loss changes its basis', () => {
+  const { db } = setup();
+  seedAccount(db, { id: 'brk2', type: 'investment', subtype: 'brokerage' });
+  buy(db, 'brk', 'sx', '2024-03-01', 2, 18000);
+  buy(db, 'brk', 'sx', '2024-06-01', 2, 22000);
+  sell(db, 'brk', 'sx', '2025-06-01', 2, 20000);
+  holding(db, 'brk', 'sx', 2, 18000);
+  buy(db, 'brk2', 'sx', '2025-06-05', 1, 10000);
+  buy(db, 'brk2', 'sx', '2025-06-11', 1, 11000);
+  sell(db, 'brk2', 'sx', '2025-09-01', 1, 13000);
+  holding(db, 'brk2', 'sx', 1, 11000);
+  const r = buildLots(db, AS_OF);
+  assert.deepEqual(r.sales.map((s) => s.proceedsCents - s.costCents + s.washDisallowedCents), [0, 1000]);
+  assert.deepEqual([r.methods.brk, r.methods.brk2, r.basisMatched.brk, r.basisMatched.brk2], ['hifo', 'hifo', true, true]);
+});
+
 test('inference retries accounts whose HIFO losses wash into each other', () => {
   const { db } = setup();
   seedAccount(db, { id: 'brk2', type: 'investment', subtype: 'brokerage' });
@@ -436,6 +452,26 @@ test('opposite rounding on two receipts keeps the entered lots when their sum ma
 01/03/2025,,,SYNA,Synthetic,REC,1,,`, AS_OF);
   importBrokerHistory(db, 'brk', file, AS_OF, AS_OF, false);
   assert.deepEqual(buildLots(db, AS_OF).lots.map((l) => l.quantity), [1.00004, 2.00006]);
+});
+
+test('individually rounded receipts that add up to the holding allow a full sale', () => {
+  const { db } = setup();
+  holding(db, 'brk', 'sx', 6.00018, 60000);
+  db.prepare(`INSERT INTO lot_entries (id, account_id, security_id, acquired_on, quantity, cost_cents)
+    VALUES ('one', 'brk', 'sx', '2024-12-01', 1.00006, 10000), ('two', 'brk', 'sx', '2024-12-02', 2.00006, 20000),
+           ('three', 'brk', 'sx', '2024-12-03', 3.00006, 30000)`).run();
+  const file = parseBrokerCsv(`Activity Date,Process Date,Settle Date,Instrument,Description,Trans Code,Quantity,Price,Amount
+01/05/2025,,,SYNA,Synthetic,REC,3.0001,,
+01/04/2025,,,SYNA,Synthetic,REC,2.0001,,
+01/03/2025,,,SYNA,Synthetic,REC,1.0001,,`, AS_OF);
+  const result = importBrokerHistory(db, 'brk', file, AS_OF, AS_OF, false);
+  const { lots, mismatched } = buildLots(db, AS_OF);
+  assert.equal(planSale(lots, 'fifo', 'brk', 'sx', 6.00018).blocked, null);
+  assert.deepEqual(lots.map((l) => l.quantity), [1.00006, 2.00006, 3.00006]);
+  assert.deepEqual(mismatched, []);
+  assert.equal(result.securities[0]!.status, 'verified');
+  db.prepare('UPDATE holdings SET quantity = 6.00008').run();
+  assert.equal(buildLots(db, AS_OF).mismatched.length, 1);
 });
 
 test('a rounded receipt reconciles to the full holding after a two-for-one split', async () => {

@@ -131,13 +131,24 @@ export function load(db: Db, asOf: string) {
     return { fits, left };
   };
   const full = net(true);
-  // below 0: the history adds up to more shares than are held (a reverse split, a cancelled trade, an outflow it lacks, a stale holding)
-  const mismatched = new Set([...full].filter(([, q]) => q <= -TOLERANCE).map(([p]) => p));
+  const { fits: first, left: initial } = fill(full, all);
+  const matched = new Map<string, Entry>();
+  for (const e of all) {
+    const r = slot(e);
+    if (r && first.has(e.id) && Math.abs(initial.get(r.id)!) < TOLERANCE) matched.set(r.id, e);
+  }
+  // Rounding across matched receipts can exceed the position tolerance even when the entered shares add up.
+  const byPosition = Map.groupBy(matched, ([, e]) => pair(e.accountId, e.securityId));
+  const receiptBalance = (key: string, offset: number) => {
+    const netGap = (byPosition.get(key) ?? []).reduce((sum, [id]) => sum + units(initial.get(id)!), units(offset));
+    // Opposite signs put the holding between the reported and entered totals.
+    return { netGap, reconcile: offset * netGap < 0 || Math.abs(offset) < TOLERANCE || Math.abs(netGap) < units(TOLERANCE) };
+  };
+  const mismatched = new Set([...full].filter(([p, q]) => q <= -TOLERANCE && !receiptBalance(p, q).reconcile).map(([p]) => p));
   // an entered lot that fits without the imported rows and not with them is explained by them: set aside (never deleted) while they're there,
   // as far as imported purchases account for its shares and the position adds up
   const own = all.filter((e) => !slot(e));
   const bare = fill(net(false), own).fits;
-  const first = fill(full, all).fits;
   const bought = new Map<string, number>();
   for (const r of rows) if (r.imported && r.type === 'buy') bought.set(pair(r.accountId, r.securityId), (bought.get(pair(r.accountId, r.securityId)) ?? 0) + r.quantity);
   const superseded = own.filter((e) => {
@@ -146,22 +157,16 @@ export function load(db: Db, asOf: string) {
     bought.set(p, bought.get(p)! - e.quantity);
     return true;
   });
-  const entered = all.filter((e) => !superseded.includes(e)).map((e) => ({ ...e, since: slot(e)?.date ?? e.acquiredOn }));
-  const { fits, left } = fill(full, entered);
+  const active = all.filter((e) => !superseded.includes(e));
+  const { fits, left } = fill(full, active);
   const before = new Map([...left].filter(([k]) => k.includes('\u0000')));
-  const matched = new Map<string, (typeof entered)[number]>();
-  for (const e of entered) {
-    const r = slot(e);
-    if (r && fits.has(e.id) && Math.abs(left.get(r.id)!) < TOLERANCE) matched.set(r.id, e);
-  }
   const splits = Map.groupBy(rows.filter((r) => r.type === 'split'), (r) => pair(r.accountId, r.securityId));
   const matchedEntries = new Map<string, { id: string; split?: Row; adjustment: number }>();
-  for (const [key, receipts] of Map.groupBy(matched, ([, e]) => pair(e.accountId, e.securityId))) {
-    const offset = before.get(key) ?? 0;
-    const reconcile = Math.abs(offset) < TOLERANCE;
-    const [, target] = receipts.find(([id]) => left.get(id)) ?? receipts[0]!;
+  for (const [key, receipts] of byPosition) {
+    const [targetId, target] = receipts.find(([id]) => left.get(id)) ?? receipts[0]!;
     // Receipt rounding can cancel across lots, so fill only the net gap before replaying sales.
-    let needed = receipts.reduce((sum, [id]) => sum + units(left.get(id)!), units(offset));
+    const { netGap, reconcile } = receiptBalance(key, before.get(key) ?? 0);
+    let needed = netGap;
     for (const [id, e] of receipts) {
       const gap = units(left.get(id)!);
       const change = gap * needed > 0 ? Math.sign(gap) * Math.min(Math.abs(gap), Math.abs(needed)) : 0;
@@ -171,12 +176,13 @@ export function load(db: Db, asOf: string) {
     }
     if (reconcile && units(target.quantity) + needed >= units(DUST)) {
       // A split on or before the receipt date can only adjust shares already held.
-      const split = splits.get(key)?.findLast((r) => r.date <= target.since);
+      const split = splits.get(key)?.findLast((r) => r.date <= received.get(targetId)!.date);
       if (!split) target.quantity = (units(target.quantity) + needed) / SHARE_SCALE;
       matchedEntries.set(key, { id: target.id, split, adjustment: needed / SHARE_SCALE });
       before.set(key, 0);
     }
   }
+  const entered = active.map((e) => ({ ...e, since: slot(e)?.date ?? e.acquiredOn }));
   return { tickerOf, rows, holdings, entered, before, fits, mismatched, superseded, matchedEntries, received: [...received.values()].map((r) => ({ ...r, left: left.get(r.id)! })) };
 }
 
@@ -340,23 +346,20 @@ export function buildLots(db: Db, asOf: string): {
   const fifo = replay();
   let selected = fifo;
   let candidates = accounts.filter((a) => inferred[a.id] && matches(fifo.lots, a.id) === false);
-  const rejected: string[] = [];
+  const triedTogether = candidates.length > 1;
   for (const { id } of candidates) methods[id] = 'hifo';
   // Reverting a failed trial can change another account's wash-adjusted basis.
   while (candidates.length) {
     selected = replay();
     const failed = candidates.filter((a) => !matches(selected.lots, a.id));
     if (!failed.length) break;
-    for (const { id } of failed) {
-      methods[id] = 'fifo';
-      rejected.push(id);
-    }
+    for (const { id } of failed) methods[id] = 'fifo';
     candidates = candidates.filter((a) => methods[a.id] === 'hifo');
     if (!candidates.length) selected = fifo;
   }
-  // Two HIFO trials can wash into each other even when one alone matches both accounts.
-  if (rejected.length > 1) for (const id of rejected) {
-    if (matches(selected.lots, id) !== false) continue;
+  // A HIFO loss can invalidate an initial FIFO match or interfere with another HIFO trial.
+  if (selected !== fifo || triedTogether) for (const { id } of accounts) {
+    if (!inferred[id] || methods[id] !== 'fifo' || matches(selected.lots, id) !== false) continue;
     methods[id] = 'hifo';
     const trial = replay();
     if (matches(trial.lots, id) && accounts.every((a) =>
