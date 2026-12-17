@@ -70,6 +70,24 @@ private struct VectorFile: Decodable { let cases: [VectorCase] }
     #expect(ItemShares.compute(items: [.init(amountCents: 100, people: ["me"])], taxCents: Int.max, tipCents: 1, feesCents: 0, targetCents: 100) == nil)
 }
 
+@Test func tiedRemaindersKeepFirstAppearanceAfterMe() {
+    let items = [305, -5].map { ItemShares.Item(amountCents: $0, people: ["p2", "me", "p1"]) }
+    let result = ItemShares.compute(items: items, taxCents: 0, tipCents: 1, feesCents: 1, targetCents: 302)
+    #expect(result?.shares == [.init(person: "me", cents: 101), .init(person: "p2", cents: 101), .init(person: "p1", cents: 100)])
+    #expect(result?.gapCents == 0)
+}
+
+@Test func sharePreviewRespectsTheServersCentLimit() {
+    let items = Array(repeating: ItemShares.Item(amountCents: DraftItem.maxCents, people: ["me"]), count: 100)
+    let limit = 1_000_000_000
+    #expect(ItemShares.compute(items: items, taxCents: 0, tipCents: 0, feesCents: 0, targetCents: limit)?.shares.first?.cents == limit)
+    #expect(ItemShares.compute(items: items, taxCents: 1, tipCents: 0, feesCents: 0, targetCents: limit + 1) == nil)
+    let huge = ItemShares.Item(amountCents: limit + 1, people: ["me"])
+    #expect(ItemShares.compute(items: [huge], taxCents: 0, tipCents: 0, feesCents: 0, targetCents: 1) == nil)
+    #expect(ItemShares.compute(items: items, taxCents: limit + 1, tipCents: 0, feesCents: 0, targetCents: 1) == nil)
+    #expect(ItemShares.compute(items: items, taxCents: 0, tipCents: Int.min, feesCents: 0, targetCents: 1) == nil)
+}
+
 @Test func combinedParticipantsMustFitTheSplitEditor() {
     let people = (0..<20).map { "p\($0)" }
     let owner = ItemShares.Item(amountCents: 100, people: ["me"])

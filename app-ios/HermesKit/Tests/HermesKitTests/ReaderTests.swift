@@ -117,6 +117,15 @@ private struct ClearingTransport: HTTPTransport {
     #expect(cache.load(key: key) != nil)
 }
 
+@Test func oldReaderCannotFallBackToANewSessionsCache() async throws {
+    let cache = tempCache()
+    defer { cache.clear() }
+    let old = Reader(client: APIClient(baseURL: testBase, token: "t", transport: FakeTransport([])), cache: cache)
+    cache.clear()
+    cache.store(try fixture("home"), key: testBase.absoluteString + "/v1/home?", savedAt: .now)
+    await #expect(throws: ClientError.self) { try await old.read("/v1/home", as: Home.self) }
+}
+
 @Test func cacheOrdersRequestsPerKeyEvenWhenTheLatestRequestFails() throws {
     let cache = tempCache()
     defer { cache.clear() }

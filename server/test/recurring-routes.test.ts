@@ -96,7 +96,7 @@ test('transaction membership uses the request clock across ledger, reconciliatio
   const insert = db.prepare("INSERT INTO recurring_streams VALUES (?, 'i1', 'Synthetic Wren', ?, 100, 100, ?, NULL, 1, 'mature', 'x', '[]')");
   insert.run('missed', 'monthly', '2025-10-01');
   insert.run('live', 'weekly', '2026-03-10');
-  db.prepare("INSERT INTO inbox_receipts (id, jpeg, bytes, captured_at, purchase_date, total_cents) VALUES ('r1', x'ffd8ff', 3, '2026-03-12T12:00:00Z', '2026-03-12', 100)").run();
+  db.prepare("INSERT INTO inbox_receipts (id, jpeg, bytes, captured_at, purchase_date, total_cents, read_at) VALUES ('r1', x'ffd8ff', 3, '2026-03-12T12:00:00Z', '2026-03-12', 100, 'seed')").run();
   const app = buildApp(deps);
   const get = async (url: string) => {
     const res = await app.inject({ method: 'GET', url, headers: AUTH });

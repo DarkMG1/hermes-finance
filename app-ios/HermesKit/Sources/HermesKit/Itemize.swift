@@ -83,35 +83,32 @@ public enum ItemShares {
     /// nil when the items can't be shared out: no items, nobody (or someone twice) on an item, items or a person's items
     /// adding up to zero or less, a target of zero or less, a share of zero cents, or amounts too big to multiply.
     public static func compute(items: [Item], taxCents: Int, tipCents: Int, feesCents: Int, targetCents: Int) -> Result? {
-        guard !items.isEmpty, targetCents > 0 else { return nil }
-        guard let itemsTotal = sum(items.map(\.amountCents)), itemsTotal > 0, let (order, base) = itemTotals(items) else { return nil }
-        let people = order.contains(me) ? [me] + order.filter { $0 != me } : order
+        let amounts = items.map(\.amountCents)
+        guard targetCents > 0, (amounts + [targetCents, taxCents, tipCents, feesCents]).allSatisfy({ $0.magnitude <= 1_000_000_000 }),
+              let itemsTotal = sum(amounts), itemsTotal > 0, let (order, base) = itemTotals(items) else { return nil }
+        let people = meFirst(order)
         guard people.count <= 20, people.allSatisfy({ (base[$0] ?? 0) > 0 }) else { return nil }
         var cents: [String: Int] = [:]
-        var frac: [String: Int] = [:]
+        var priority: [String: Int] = [:]
         for p in people {
             let (n, overflow) = (base[p] ?? 0).multipliedReportingOverflow(by: targetCents)
             if overflow { return nil }
             cents[p] = n / itemsTotal
-            frac[p] = n % itemsTotal
+            priority[p] = p == me ? itemsTotal : n % itemsTotal
         }
-        var left = targetCents - cents.values.reduce(0, +)
-        let ranked = people.filter { $0 != me }.sorted { a, b in
-            let fa = frac[a] ?? 0, fb = frac[b] ?? 0
-            return fa != fb ? fa > fb : people.firstIndex(of: a)! < people.firstIndex(of: b)!
-        }
-        let queue = people.contains(me) ? [me] + ranked : ranked
-        var i = 0
-        while left > 0 {
-            cents[queue[i], default: 0] += 1
-            i += 1
-            left -= 1
-        }
+        let left = targetCents - cents.values.reduce(0, +)
+        let queue = people.enumerated()
+            .sorted { (-priority[$0.element, default: 0], $0.offset) < (-priority[$1.element, default: 0], $1.offset) }.map(\.element)
+        for p in queue.prefix(left) { cents[p, default: 0] += 1 }
         guard people.allSatisfy({ (cents[$0] ?? 0) > 0 }) else { return nil }
         guard let receipt = sum([itemsTotal, taxCents, tipCents, feesCents]) else { return nil }
         let (gap, overflow) = targetCents.subtractingReportingOverflow(receipt)
         if overflow { return nil }
         return Result(shares: people.map { Share(person: $0, cents: cents[$0] ?? 0) }, gapCents: gap)
+    }
+
+    private static func meFirst(_ people: [String]) -> [String] {
+        people.contains(me) ? [me] + people.filter { $0 != me } : people
     }
 
     /// Each person's item total and the order people first appear. Items split evenly; an item's odd cents go to whoever
@@ -122,16 +119,14 @@ public enum ItemShares {
         var odd: [String: Int] = [:]
         for item in items {
             guard !item.people.isEmpty, Set(item.people).count == item.people.count else { return nil }
-            for p in item.people where !order.contains(p) { order.append(p) }
-            let people = item.people.contains(me) ? [me] + item.people.filter { $0 != me } : item.people
+            let people = meFirst(item.people)
             let each = item.amountCents / people.count
             let rem = item.amountCents - each * people.count
             let sign = rem.signum()
-            let takers = people.enumerated().sorted { a, b in
-                let oa = sign * (odd[a.element] ?? 0), ob = sign * (odd[b.element] ?? 0)
-                return oa != ob ? oa < ob : a.offset < b.offset
-            }.prefix(abs(rem)).map(\.element)
+            let takers = people.enumerated().sorted { (sign * odd[$0.element, default: 0], $0.offset) < (sign * odd[$1.element, default: 0], $1.offset) }
+                .prefix(abs(rem)).map(\.element)
             for p in people {
+                if base[p] == nil { order.append(p) }
                 guard let b = sum([base[p] ?? 0, each, takers.contains(p) ? sign : 0]) else { return nil }
                 base[p] = b
             }

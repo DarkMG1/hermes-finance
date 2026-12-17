@@ -53,6 +53,16 @@ private func boxed(_ text: String) -> Bool { !Redaction.boxes([line(text)]).isEm
     #expect(edge.x == 0 && edge.w == 1 && abs(edge.y - 0.986) < 1e-9 && abs(edge.y + edge.h - 1) < 1e-9)
 }
 
+@Test func overlappingRulesMeasureEachUTF16RangeOnce() {
+    var ranges: [Range<Int>] = []
+    _ = Redaction.boxes([line("🧾 000000000"), line("SSN account", y: 0.48)]) { index, range in
+        #expect(index == 0)
+        ranges.append(range)
+        return nil
+    }
+    #expect(ranges == [3..<12])
+}
+
 @Test func withoutAMeasureTheWholeLineIsBoxed() throws {
     // proportional glyphs put the digits anywhere on the line, so a guess by character count could leave edge digits showing
     let whole = Box(x: 0.1, y: 0.2, w: 0.8, h: 0.02)

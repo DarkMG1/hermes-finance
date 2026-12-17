@@ -42,7 +42,7 @@ export function createAnthropicReader(claude: Claude, model: string): ReceiptRea
         throw e instanceof ClaudeError ? new ReaderError(e.code) : e;
       }
       const content = reply.content;
-      const call = Array.isArray(content) ? content.find((c) => c.type === 'tool_use' && c.name === 'record_receipt') : undefined;
+      const call = Array.isArray(content) ? content.find((c) => c?.type === 'tool_use' && c.name === 'record_receipt') : undefined;
       const parsed = ReceiptReadOutput.safeParse(call?.input);
       if (!parsed.success) throw new ReaderError('INVALID_OUTPUT');
       return { ...parsed.data, model };

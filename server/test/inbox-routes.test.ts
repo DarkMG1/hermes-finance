@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { Itemization } from '@hermes/shared';
 import { buildApp } from '../src/app.ts';
 import { getInboxRow, matchInbox, storeRead } from '../src/inbox.ts';
 import { applyPages } from '../src/sync/apply.ts';
@@ -128,11 +129,53 @@ test('upload replies at once, reads in the background, and a retried id changes 
   assert.deepEqual((await get(`/v1/receipts/inbox/${ID}/photo`)).rawPayload, JPEG);
 });
 
+test('both upload paths accept exactly 3 MiB and report the same image errors', async () => {
+  const { app, db, put, deps } = setup();
+  deps.receiptReader = null;
+  seedTxn(db, { id: 'charge', accountId: 'card', date: '2026-03-10', amountCents: -1 });
+  for (const upload of [(payload: Buffer, type: string) => put(ID, payload, type), (payload: Buffer, type: string) =>
+    app.inject({ method: 'PUT', url: '/v1/transactions/charge/receipt', headers: { ...AUTH, 'content-type': type }, payload })]) {
+    assert.equal((await upload(Buffer.alloc(0), 'image/jpeg')).json().code, 'INVALID_IMAGE');
+    assert.equal((await upload(JPEG, 'image/png')).statusCode, 415);
+    const full = Buffer.concat([JPEG], 3 * 1024 * 1024);
+    assert.equal((await upload(full, 'image/jpeg')).json().bytes, full.length);
+  }
+});
+
+test('both read paths and item saves keep the same error contracts', async () => {
+  const { app, db, reader, put, putItems, post } = setup();
+  seedTxn(db, { id: 'charge', accountId: 'card', date: '2026-03-10', amountCents: -1 });
+  db.prepare("INSERT INTO receipts (transaction_id, jpeg, bytes, created_at) VALUES ('charge', ?, ?, 'seed')").run(JPEG, JPEG.length);
+  await put(ID);
+  await settle();
+  reader.next = new Error('synthetic');
+  for (const url of [`/v1/receipts/inbox/${ID}/read`, '/v1/transactions/charge/receipt/read']) {
+    const response = await post(url);
+    assert.deepEqual([response.statusCode, response.json().code], [502, 'READ_FAILED']);
+  }
+  const payload = { items: [{ name: 'Synthetic Fern', amountCents: 1, people: ['me', 'p1'] }], taxCents: 0, tipCents: 0, feesCents: 0 };
+  const inbox = await putItems(ID, payload);
+  const charge = await app.inject({ method: 'PUT', url: '/v1/transactions/charge/receipt/items', headers: { ...AUTH, 'idempotency-key': 'charge' }, payload });
+  assert.deepEqual([inbox.statusCode, charge.statusCode, charge.json().field], [400, 400, 'items']);
+  assert.deepEqual(inbox.json(), charge.json());
+});
+
 test('upload rejects a non-JPEG, a wrong type and a body over 3 MB', async () => {
   const { put } = setup();
   assert.equal((await put(ID, Buffer.from('nope'))).statusCode, 400);
   assert.equal((await put(ID, JPEG, 'image/png')).statusCode, 415);
   assert.equal((await put(ID, Buffer.concat([JPEG, Buffer.alloc(3 * 1024 * 1024)]))).statusCode, 413);
+});
+
+test('a maximum-length upload id still returns valid distinct item ids', async () => {
+  const { put, get } = setup();
+  const id = 'q'.repeat(100);
+  assert.equal((await put(id)).statusCode, 200);
+  await settle();
+  const response = await get(`/v1/receipts/inbox/${id}/items`);
+  assert.equal(response.statusCode, 200);
+  const { items } = Itemization.parse(response.json());
+  assert.equal(new Set(items.map((i) => i.id)).size, 2);
 });
 
 test('inbox capacity rejects new uploads at 200 while retries and freeing a slot still work', async () => {
@@ -248,6 +291,60 @@ test('a read that finishes after a hand link stores nothing', async () => {
   assert.equal((db.prepare("SELECT COUNT(*) AS n FROM receipt_items WHERE transaction_id = 'c1'").get() as { n: number }).n, 0);
 });
 
+for (const explicit of [false, true]) test(`reusing an upload id during a ${explicit ? 'manual' : 'background'} read never transfers items to the new photo`, async () => {
+  const { put, post, del, reader, db } = setup();
+  if (explicit) { await put(ID); await settle(); }
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  reader.read = async () => { started.resolve(); await gate.promise; return READ; };
+  const pending = explicit ? post(`/v1/receipts/inbox/${ID}/read`).then((r) => r) : await put(ID);
+  await started.promise;
+  await del(ID);
+  const replacement = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 2, 1]);
+  assert.equal((await put(ID, replacement)).statusCode, 200);
+  gate.resolve();
+  await settle();
+  const row = getInboxRow(db, ID)!;
+  assert.deepEqual([row.jpeg, row.read_at, row.total_cents, row.items], [replacement, null, null, null]);
+  if (explicit) assert.equal((await pending).statusCode, 409);
+});
+
+for (const active of [true, false]) test(`restoring a receipt linked mid-read reflects whether the reader is active (${active})`, async () => {
+  const { put, post, reader, db, deps, get } = setup();
+  const gate = Promise.withResolvers<void>();
+  reader.read = async () => { await gate.promise; return READ; };
+  await put(ID);
+  seedTxn(db, { id: 'charge', accountId: 'card', date: '2026-03-15', amountCents: -999 });
+  await post(`/v1/receipts/inbox/${ID}/link`, { transactionId: 'charge' });
+  if (!active) { gate.resolve(); await settle(); }
+  db.prepare("UPDATE transactions SET removed_at = 'gone' WHERE id = 'charge'").run();
+  matchInbox(deps);
+  const status = async () => (await get('/v1/receipts/inbox')).json().waiting[0].status;
+  assert.equal(await status(), active ? 'reading' : 'failed');
+  if (active) { gate.resolve(); await settle(); }
+  else await post(`/v1/receipts/inbox/${ID}/read`);
+  assert.equal(await status(), 'read');
+});
+
+test('a failed manual retry across link and restore leaves the receipt failed', async () => {
+  const { put, reader, db, deps, post, get } = setup();
+  reader.next = new Error('synthetic');
+  await put(ID);
+  await settle();
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  reader.read = async () => { started.resolve(); await gate.promise; throw new Error('synthetic'); };
+  const pending = post(`/v1/receipts/inbox/${ID}/read`).then((r) => r);
+  await started.promise;
+  seedTxn(db, { id: 'charge', accountId: 'card', date: '2026-03-15', amountCents: -999 });
+  await post(`/v1/receipts/inbox/${ID}/link`, { transactionId: 'charge' });
+  db.prepare("UPDATE transactions SET removed_at = 'gone' WHERE id = 'charge'").run();
+  matchInbox(deps);
+  gate.resolve();
+  assert.equal((await pending).statusCode, 502);
+  assert.equal((await get('/v1/receipts/inbox')).json().waiting[0].status, 'failed');
+});
+
 test('a background read that finishes after tags were saved keeps the tags', async () => {
   const { put, putItems, db, reader } = setup();
   let release!: () => void;
@@ -286,6 +383,24 @@ test('items: save tags, link by hand applies them, the card lists it until dismi
   assert.equal((await del(ID)).statusCode, 204);
   assert.equal((await del(ID)).statusCode, 204);
   assert.equal((await get('/v1/transactions/c1')).json().hasReceipt, true, 'the receipt stays on the transaction');
+});
+
+for (const action of ['items', 'link']) test(`replaying an inbox ${action} write never links a later charge`, async () => {
+  const { app, post, db, put } = setup();
+  await put(ID);
+  await settle();
+  const url = `/v1/receipts/inbox/${ID}/${action}`;
+  const write = () => action === 'link' ? post(url, { transactionId: 'first' }, 'again') :
+    app.inject({ method: 'PUT', url, headers: { ...AUTH, 'idempotency-key': 'again' },
+      payload: { items: [{ name: 'Synthetic Quill', amountCents: 1050, people: ['me'] }], taxCents: 0, tipCents: 0, feesCents: 0 } });
+  seedTxn(db, { id: 'first', accountId: 'card', date: '2026-02-10', amountCents: -999 });
+  const first = await write();
+  assert.equal(first.statusCode, 200);
+  const waiting = action === 'link' ? 'later' : ID;
+  if (action === 'link') { await put(waiting); await settle(); }
+  seedTxn(db, { id: 'new', accountId: 'card', date: '2026-03-14', amountCents: -1050, payee: 'Synthetic Moss' });
+  assert.deepEqual((await write()).json(), first.json());
+  assert.equal(getInboxRow(db, waiting)!.linked_transaction_id, null);
 });
 
 test('a sync links a waiting receipt, and a pending link follows the posted row', async () => {

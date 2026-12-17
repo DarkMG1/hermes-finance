@@ -23,7 +23,6 @@ export function purgeUnlinked(db: Db, now: Date): number {
 }
 
 const recordTypeOf = (kind: ProfileKind): DocumentRecordType => (kind === 'offer' ? 'job' : kind);
-const orphan = (db: Db, id: string) => db.prepare('DELETE FROM documents WHERE id = ? AND NOT EXISTS (SELECT 1 FROM document_links WHERE document_id = ?)').run(id, id);
 
 /** Links a save to the document it was read from (of the record's kind); no documentId is a no-op. Call inside the save's transaction. */
 export function linkDocument(db: Db, documentId: string | undefined, recordType: DocumentRecordType, recordId: string): void {
@@ -42,16 +41,18 @@ export function replaceLink(db: Db, documentId: string | undefined, recordType: 
   if (recordType !== 'pay_stub' && recordType !== 'tax_form') {
     db.prepare('DELETE FROM document_links WHERE document_id = ? AND record_type = ? AND record_id <> ?').run(documentId, recordType, recordId);
   }
-  const old = db.prepare('SELECT document_id FROM document_links WHERE record_type = ? AND record_id = ? AND document_id <> ?').pluck().all(recordType, recordId, documentId) as string[];
-  db.prepare('DELETE FROM document_links WHERE record_type = ? AND record_id = ? AND document_id <> ?').run(recordType, recordId, documentId);
-  for (const id of old) orphan(db, id);
+  dropLinks(db, recordType, recordId, documentId);
+}
+
+function dropLinks(db: Db, recordType: DocumentRecordType, recordId: string, keep: string | null): void {
+  const ids = db.prepare('DELETE FROM document_links WHERE record_type = ? AND record_id = ? AND document_id IS NOT ? RETURNING document_id')
+    .pluck().all(recordType, recordId, keep);
+  for (const id of ids) db.prepare('DELETE FROM documents WHERE id = ? AND NOT EXISTS (SELECT 1 FROM document_links WHERE document_id = ?)').run(id, id);
 }
 
 /** A deleted record drops its links; a document it was the last link of goes too. Call inside the delete's transaction. */
 export function unlinkRecord(db: Db, recordType: DocumentRecordType, recordId: string): void {
-  const ids = db.prepare('SELECT document_id FROM document_links WHERE record_type = ? AND record_id = ?').pluck().all(recordType, recordId) as string[];
-  db.prepare('DELETE FROM document_links WHERE record_type = ? AND record_id = ?').run(recordType, recordId);
-  for (const id of ids) orphan(db, id);
+  dropLinks(db, recordType, recordId, null);
 }
 
 const DOC = 'SELECT id, kind, created_at AS createdAt, page_count AS pageCount FROM documents';

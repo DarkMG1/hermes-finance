@@ -1,3 +1,5 @@
+import Foundation
+
 /// A receipt snapped before its bank charge arrived.
 public struct InboxReceipt: Codable, Sendable, Identifiable {
     public let id: String
@@ -15,6 +17,13 @@ public struct InboxReceipt: Codable, Sendable, Identifiable {
     /// The payee name already used for this store ("Acme" for "Acme Wholesale"), else `merchant`.
     public let payee: String?
     public let suggestions: [LedgerTransaction]
+
+    public var day: String {
+        if let purchaseDate { return purchaseDate }
+        let format = Date.ISO8601FormatStyle(includingFractionalSeconds: capturedAt.contains("."))
+        guard let date = try? Date(capturedAt, strategy: format) else { return String(capturedAt.prefix(10)) }
+        return date.formatted(Date.ISO8601FormatStyle(timeZone: .current).year().month().day())
+    }
 
     public func subtitle(day: String, personName: (String) -> String) -> String {
         var parts = [day]

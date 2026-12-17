@@ -76,6 +76,35 @@ import Testing
     #expect(queue.pending.isEmpty && !FileManager.default.fileExists(atPath: upload.file.path))
 }
 
+@Test func aFailedUploadCanRestartAfterDeletingAnotherPhoto() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    var queue = ReceiptQueueStore(directory: root)
+    try queue.selectServer(testBase)
+    try queue.add(Data([1]), id: "a")
+    try queue.add(Data([2]), id: "b")
+    let started = queue.beginUpload("a")
+    let upload = try #require(started)
+    try queue.delete("b")
+    #expect(queue.pending == ["a"] && queue.uploading == ["a"])
+    queue.endUpload(upload)
+    let retry = queue.beginUpload("a")
+    #expect(retry?.file == upload.file)
+}
+
+@Test func duplicatePhotoIdCannotOverwriteAnUpload() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    var queue = ReceiptQueueStore(directory: root)
+    try queue.selectServer(testBase)
+    try queue.add(Data([1]), id: "photo")
+    let started = queue.beginUpload("photo")
+    let upload = try #require(started)
+    #expect(throws: CocoaError.self) { try queue.add(Data([2]), id: "photo") }
+    #expect(queue.pending == ["photo"])
+    #expect(try Data(contentsOf: upload.file) == Data([1]))
+}
+
 @Test func successfulUploadRemovesOnlyItsCurrentPhoto() throws {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }

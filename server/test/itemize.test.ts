@@ -16,6 +16,13 @@ for (const v of vectors) {
   });
 }
 
+test('tied remainder cents follow first appearance after Me, including discounts', () => {
+  const people = ['p2', 'me', 'p1'];
+  const items = [305, -5].map((amountCents) => ({ amountCents, people }));
+  assert.deepEqual(computeShares({ items, taxCents: 0, feesCents: 1, tipCents: 1, targetCents: 302 }),
+    { shares: [{ person: 'me', cents: 101 }, { person: 'p2', cents: 101 }, { person: 'p1', cents: 100 }], gapCents: 0 });
+});
+
 test('shares always add up to the target', () => {
   const r = computeShares({ items: [{ amountCents: 333, people: ['me', 'p1', 'p2'] }, { amountCents: 777, people: ['p2', 'p3'] }], taxCents: 91, tipCents: 0, feesCents: 0, targetCents: 1201 });
   assert.equal(r.shares.reduce((s, x) => s + x.cents, 0), 1201);

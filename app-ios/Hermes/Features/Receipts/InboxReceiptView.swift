@@ -30,6 +30,8 @@ struct InboxReceiptView: View {
     @State private var linkTarget: String?
     @State private var payment = PendingWrite<CreateTransactionBody>()
     @State private var forWrite = PendingWrite<InboxForBody>()
+    /// a Mine not yet finished (its For write or its items save): Retry finishes the whole Mine
+    @State private var pendingMine = false
     @State private var pendingLink = PendingReceiptLink()
 
     var body: some View {
@@ -69,7 +71,7 @@ struct InboxReceiptView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(receipt.forPersonId != nil || forWrite.guardState.unresolved)
+                    .disabled(receipt.forPersonId != nil || blocked)
                 }
             } header: { Text("Who paid") } footer: {
                 Text(receipt.forPersonId != nil ? "A receipt that is all for someone is one you paid."
@@ -77,13 +79,16 @@ struct InboxReceiptView: View {
             }
             .disabled(busy)
             Section("Whose is it") {
-                if forWrite.guardState.unresolved {
-                    Button("Retry") { Task { await setFor(forWrite.body?.personId) } }
+                let split = receipt.forPersonId == nil ? receipt.taggedPersonIds ?? [] : []
+                let splitTitle = "Split by items with \(split.map(model.personName).joined(separator: ", "))"
+                if forWrite.guardState.unresolved || pendingMine {
+                    // the server's split stays until Retry clears it
+                    if !split.isEmpty { SelectionRow(title: splitTitle, selected: true) }
+                    Button("Retry") { Task { if pendingMine { await setMine() } else { await setFor(forWrite.body?.personId) } } }
                 } else {
-                    let split = receipt.forPersonId == nil ? receipt.taggedPersonIds ?? [] : []
                     Button { Task { await setMine() } } label: { SelectionRow(title: "Mine", selected: receipt.forPersonId == nil && split.isEmpty) }
                     Button { Task { await itemize() } } label: {
-                        SelectionRow(title: split.isEmpty ? "Split by items…" : "Split by items with \(split.map(model.personName).joined(separator: ", "))",
+                        SelectionRow(title: split.isEmpty ? "Split by items…" : splitTitle,
                                      selected: !split.isEmpty)
                     }
                     Button { choosingFor = true } label: {
@@ -167,7 +172,7 @@ struct InboxReceiptView: View {
         })
     }
 
-    private var blocked: Bool { payment.guardState.unresolved || pendingLink.target != nil || forWrite.guardState.unresolved }
+    private var blocked: Bool { payment.guardState.unresolved || pendingLink.target != nil || forWrite.guardState.unresolved || pendingMine }
 
     private func personList(title: String, noneTitle: String?, close: @escaping () -> Void) -> some View {
         NavigationStack {
@@ -178,8 +183,14 @@ struct InboxReceiptView: View {
 
     /// Mine: nobody else on it, whether it was all for someone or split by its items.
     private func setMine() async {
-        if receipt.forPersonId != nil { await setFor(nil); return }
-        guard receipt.taggedPersonIds?.isEmpty == false, !busy, let client = model.client else { return }
+        guard !busy, let client = model.client else { return }
+        pendingMine = true
+        // replayed even when a status poll already reads the person as cleared
+        if receipt.forPersonId != nil || forWrite.guardState.unresolved {
+            await setFor(nil)
+            guard receipt.forPersonId == nil, !forWrite.guardState.unresolved else { pendingMine = forWrite.guardState.unresolved; return }
+        }
+        guard receipt.taggedPersonIds?.isEmpty == false else { pendingMine = false; return }
         busy = true
         defer { busy = false }
         do {
@@ -188,8 +199,10 @@ struct InboxReceiptView: View {
                                      taxCents: saved.taxCents ?? 0, tipCents: saved.tipCents ?? 0, feesCents: saved.feesCents ?? 0)
             // the same body every time, so a repeat changes nothing and needs no kept key
             _ = try await client.saveInboxItems(id: receipt.id, body: body, idempotencyKey: UUID().uuidString)
+            pendingMine = false
             await refresh()
         } catch {
+            if case .api(404, _) = error as? ClientError { await refresh() }
             self.error = errorMessage(error)
         }
     }
@@ -207,7 +220,7 @@ struct InboxReceiptView: View {
     }
 
     private var day: Date {
-        DayText.date(receipt.purchaseDate ?? String(receipt.capturedAt.prefix(10))) ?? .now
+        DayText.date(receipt.day) ?? .now
     }
 
     private func loadPhoto() async {
@@ -223,7 +236,7 @@ struct InboxReceiptView: View {
     }
 
     private func link(_ t: LedgerTransaction, thenItemize: Bool = false) async {
-        guard !busy, !payment.guardState.unresolved, !forWrite.guardState.unresolved, pendingLink.allows(t.id),
+        guard !busy, !payment.guardState.unresolved, !forWrite.guardState.unresolved, !pendingMine, pendingLink.allows(t.id),
               let client = model.client else { return }
         if thenItemize { pendingLink.createdPayment = t }
         pendingLink.unlinked = t
@@ -256,7 +269,8 @@ struct InboxReceiptView: View {
 
     /// Logs and links the receipt total, retaining the submitted body until confirmed.
     private func paidBy(_ personId: String) async {
-        guard !busy, pendingLink.target == nil, !forWrite.guardState.unresolved, receipt.forPersonId == nil, let client = model.client else { return }
+        guard !busy, pendingLink.target == nil, !forWrite.guardState.unresolved, !pendingMine, receipt.forPersonId == nil,
+              let client = model.client else { return }
         guard let total = receipt.totalCents ?? payment.body.map({ -$0.amountCents }) else { return }
         let body = payment.prepare(CreateTransactionBody(date: DayText.ymd(day), amountCents: -total,
                                                          payee: receipt.payee ?? receipt.merchant ?? "Receipt",
@@ -293,7 +307,7 @@ struct InboxReceiptView: View {
     }
 
     private func readAgain() async {
-        guard !busy, !payment.guardState.unresolved, !forWrite.guardState.unresolved, pendingLink.target == nil, let client = model.client else { return }
+        guard !busy, !blocked, let client = model.client else { return }
         busy = true
         defer { busy = false }
         do {
@@ -307,7 +321,7 @@ struct InboxReceiptView: View {
     }
 
     private func delete() async {
-        guard !busy, !payment.guardState.unresolved, !forWrite.guardState.unresolved, pendingLink.target == nil else { return }
+        guard !busy, !blocked else { return }
         do {
             try await model.client?.deleteInboxReceipt(id: receipt.id)
             await onChange()
