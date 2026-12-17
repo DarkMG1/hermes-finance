@@ -15,6 +15,24 @@ test('zellePayee reads the first name in each bank format', () => {
   assert.equal(zellePayee('  Zelle payment to FERN  MOSS 1  '), 'Zelle - Fern');
   assert.equal(zellePayee('Zelle payment from WREN, QUILL 123'), 'Zelle - Wren');
   assert.equal(zellePayee('Zelle payment to WREN,QUILL 1'), 'Zelle - Wren');
+  assert.equal(zellePayee('Zelle  payment  to  QUILL WREN 123'), 'Zelle - Quill');
+});
+
+test('equivalent Unicode spellings and padded bank text get the same payee', () => {
+  const { deps: { db } } = makeTestDeps();
+  seedAccount(db, { id: 'a' });
+  const name = text('payment', 'to QUI\u0301LL WREN 123');
+  seedTxn(db, { id: 'p', source: 'plaid', sourceId: 'p', accountId: 'a', date: '2026-03-01', amountCents: 1, bankDescription: '  ' + name });
+  assert.equal(nameZellePayees(db, NOW), 1);
+  assert.equal(zellePayee(name), zellePayee(name.normalize()));
+  assert.equal(db.prepare('SELECT payee FROM transactions').pluck().get(), zellePayee(name));
+  db.exec('UPDATE transactions SET payee = NULL, payee_owner_set = 1');
+  assert.equal(nameZellePayees(db, NOW), 0);
+});
+
+test('only the first word matters and a reference inside it disqualifies it', () => {
+  assert.equal(zellePayee(text('payment', 'from WREN3 QUILL')), null);
+  assert.equal(zellePayee(text('transfer', 'from FERN-' + 'MOSS '.repeat(1000))), 'Zelle - Fern-moss');
 });
 
 test('zellePayee returns null when the text names nobody or is not Zelle', () => {

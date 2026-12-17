@@ -26,6 +26,7 @@ function bankById(deps: Deps, itemId: string) {
 
 export function bankRoutes(app: FastifyInstance, deps: Deps): void {
   const { db } = deps;
+  const completing = new Map<string, ReturnType<typeof idempotentAsync>>();
 
   app.get('/v1/banks', async () => listBanks(deps));
   app.get('/v1/plaid/items', async () => ({ used: itemsUsed(deps), limit: deps.config.plaidItemLimit }));
@@ -39,7 +40,8 @@ export function bankRoutes(app: FastifyInstance, deps: Deps): void {
         await deps.plaid.itemRemove(decryptToken(item.access_token_enc, deps.config.tokenKey))
           .catch((e) => { if (!(e instanceof PlaidError && GONE.has(e.code))) throw e; });
         db.transaction(() => {
-          db.prepare('UPDATE items SET removed_at = ? WHERE id = ?').run(deps.now().toISOString(), req.params.id);
+          if (!db.prepare('UPDATE items SET removed_at = ? WHERE id = ? AND access_token_enc = ? AND removed_at IS NULL')
+            .run(deps.now().toISOString(), req.params.id, item.access_token_enc).changes) return;
           db.prepare('UPDATE accounts SET hidden = 1, hidden_by_removal = 1 WHERE item_id = ? AND hidden = 0').run(req.params.id);
           // its bills end now, as a stream Plaid stopped does, instead of lingering until they miss two charges
           db.prepare('UPDATE recurring_streams SET is_active = 0 WHERE item_id = ?').run(req.params.id);
@@ -66,8 +68,7 @@ export function bankRoutes(app: FastifyInstance, deps: Deps): void {
       }
       const link = await deps.plaid.createLinkToken(opts);
       const id = randomUUID();
-      const ttl = new Date(deps.now().getTime() + SESSION_TTL_MS).toISOString();
-      const expiresAt = link.expiration < ttl ? link.expiration : ttl;
+      const expiresAt = new Date(Math.min(Date.parse(link.expiration) || Infinity, deps.now().getTime() + SESSION_TTL_MS)).toISOString();
       db.prepare('INSERT INTO link_sessions (id, link_token, mode, item_id, expires_at) VALUES (?, ?, ?, ?, ?)')
         .run(id, link.linkToken, body.mode, body.mode === 'update' ? body.itemId : null, expiresAt);
       return { status: 201, body: { sessionId: id, url: link.hostedLinkUrl, expiresAt } };
@@ -79,9 +80,9 @@ export function bankRoutes(app: FastifyInstance, deps: Deps): void {
     const s = db.prepare('SELECT * FROM link_sessions WHERE id = ?').get(req.params.id) as
       { id: string; link_token: string; mode: 'create' | 'update'; item_id: string | null; expires_at: string; completed_at: string | null } | undefined;
     if (!s) throw new ApiError(404, 'NOT_FOUND', 'link session not found');
-    const expired = s.expires_at < deps.now().toISOString();
+    const expired = Date.parse(s.expires_at) < deps.now().getTime();
 
-    const r = await idempotentAsync(deps, req, async () => {
+    const complete = async () => {
       if (s.completed_at && s.item_id) return { status: 200, body: bankById(deps, s.item_id) };
       const result = await deps.plaid.getLinkResult(s.link_token);
       if (expired && result.status !== 'complete') throw new ApiError(410, 'LINK_SESSION_EXPIRED', 'link session expired; start again');
@@ -113,15 +114,22 @@ export function bankRoutes(app: FastifyInstance, deps: Deps): void {
       } else {
         if (!itemId) throw new Error('update session without item');
         db.transaction(() => {
-          const live = db.prepare("UPDATE items SET status = 'ok', last_error_code = NULL WHERE id = ? AND removed_at IS NULL").run(itemId).changes;
+          const live = db.prepare(`UPDATE items SET status = 'ok', last_error_code = NULL,
+            investments_status = NULLIF(investments_status, 'consent_required') WHERE id = ? AND removed_at IS NULL`).run(itemId).changes;
           if (!live) throw new ApiError(404, 'NOT_FOUND', 'bank not found');
-          // consent was just given; holdings may still answer PRODUCT_NOT_READY, and a real refusal sets it again on the sync below
-          db.prepare("UPDATE items SET investments_status = NULL WHERE id = ? AND investments_status = 'consent_required'").run(itemId);
           db.prepare('UPDATE link_sessions SET completed_at = ? WHERE id = ?').run(deps.now().toISOString(), s.id);
         })();
       }
       await syncItem(deps, itemId);
       return { status: 200, body: bankById(deps, itemId) };
+    };
+    const r = await idempotentAsync(deps, req, () => {
+      // Plaid's public token is single-use even when callers supply different keys.
+      const pending = completing.get(s.id);
+      if (pending) return pending;
+      const promise = complete().finally(() => completing.delete(s.id));
+      completing.set(s.id, promise);
+      return promise;
     });
     return reply.code(r.status).send(r.body);
   });

@@ -11,10 +11,9 @@ type DayValue = { totalCents: number; cashCents: number; bySecurity: Map<string,
 export type AccountEstimate = { accountId: string; anchor: string; earliest: string; valueOn(day: string): DayValue };
 
 type Sec = { id: string; ticker: string | null; type: string | null; isCash: number };
-type Txn = { securityId: string | null; date: string; type: string; quantity: number; amountCents: number; priceCents: number | null; subtype: string | null };
+type Txn = { securityId: string | null; date: string; type: string; quantity: number; amountCents: number; subtype: string | null; split: number };
 
 const isCashSec = (s: Sec | undefined) => s !== undefined && (s.isCash === 1 || s.type === 'cash');
-const isSplit = (t: Txn) => (t.subtype ?? '').toLowerCase().includes('split');
 const movesShares = (t: Txn) => t.securityId !== null && (t.type === 'buy' || t.type === 'sell' || t.type === 'transfer');
 /** Only these have Tiingo prices; any other ticker (crypto, bonds, options) may name an unrelated stock. */
 export const PRICED_TYPES = ['equity', 'etf', 'mutual fund'];
@@ -23,12 +22,11 @@ export const PRICED_TYPES = ['equity', 'etf', 'mutual fund'];
 function atOrBefore(dates: string[], day: string): number {
   let lo = 0;
   let hi = dates.length - 1;
-  let found = -1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    if (dates[mid]! <= day) { found = mid; lo = mid + 1; } else hi = mid - 1;
+    if (dates[mid]! <= day) lo = mid + 1; else hi = mid - 1;
   }
-  return found;
+  return hi;
 }
 
 /**
@@ -51,16 +49,16 @@ export function loadAccountEstimate(db: Db, accountId: string): AccountEstimate 
   };
 
   const shares = new Map<string, number>();
-  const anchorPrice = new Map<string, number>();
+  const anchorBySecurity = new Map<string, number>();
   let cash = 0;
   for (const h of rows) {
     if (isCashSec(secs.get(h.securityId))) { cash += h.valueCents; continue; }
-    shares.set(h.securityId, (shares.get(h.securityId) ?? 0) + h.quantity);
-    if (h.quantity !== 0) anchorPrice.set(h.securityId, h.valueCents / h.quantity);
+    shares.set(h.securityId, h.quantity);
+    if (h.quantity !== 0) anchorBySecurity.set(h.securityId, h.valueCents);
   }
 
-  const txns = (db.prepare(`SELECT security_id AS securityId, date, type, quantity, amount_cents AS amountCents, price_cents AS priceCents, subtype
-    FROM investment_transactions WHERE account_id = ? AND date <= ? AND source IS NULL ORDER BY date`).all(accountId, anchor) as Txn[])
+  const txns = (db.prepare(`SELECT security_id AS securityId, date, type, quantity, amount_cents AS amountCents, subtype, COALESCE(subtype, '') LIKE '%split%' AS split
+    FROM investment_transactions WHERE account_id = ? AND date <= ? AND source IS NULL ORDER BY date, split DESC`).all(accountId, anchor) as Txn[])
     // buys and sells of a cash security are sweeps between cash forms; its other rows (deposits, fees, distributions) move cash
     .filter((t) => !(t.securityId && isCashSec(secs.get(t.securityId)) && (t.type === 'buy' || t.type === 'sell')));
   const earliest = txns[0]?.date ?? anchor;
@@ -86,11 +84,11 @@ export function loadAccountEstimate(db: Db, accountId: string): AccountEstimate 
   const plaidSplits = new Map<string, [string, number][]>();
   const quantities = new Map(shares);
   for (const t of txns.toReversed()) {
-    if (!t.securityId || !movesShares(t) || isCashSec(secs.get(t.securityId)) || (isSplit(t) && tiingoSplit(t))) continue;
+    if (!t.securityId || !movesShares(t) || isCashSec(secs.get(t.securityId)) || (t.split && tiingoSplit(t))) continue;
     const after = quantities.get(t.securityId) ?? 0;
     const before = after - t.quantity * splitsAfter(tickerOf(t.securityId), t.date);
     const factor = after / before;
-    if (isSplit(t) && Number.isFinite(factor) && factor > 0) {
+    if (t.split && Number.isFinite(factor) && factor > 0) {
       plaidSplits.set(t.securityId, [...(plaidSplits.get(t.securityId) ?? []), [t.date, factor]]);
     }
     quantities.set(t.securityId, before);
@@ -118,22 +116,14 @@ export function loadAccountEstimate(db: Db, accountId: string): AccountEstimate 
     return { totalCents: total, cashCents: cash, bySecurity, excluded };
   };
   const undo = (t: Txn) => {
-    if (movesShares(t) && isSplit(t) && tiingoSplit(t)) return;
+    if (movesShares(t) && t.split && tiingoSplit(t)) return;
     // a contribution's buy is paid from outside the account, not from its cash
     if (!(t.type === 'buy' && (t.subtype ?? '').toLowerCase().includes('contribution'))) cash += t.amountCents;
     if (!t.securityId || !movesShares(t) || isCashSec(secs.get(t.securityId))) return;
     shares.set(t.securityId, (shares.get(t.securityId) ?? 0) - t.quantity * splitsAfter(tickerOf(t.securityId), t.date));
   };
 
-  // on and after the anchor: the anchor holdings at their anchor prices
-  const anchorBySecurity = new Map<string, number>();
-  let anchorTotal = cash;
-  for (const [id, q] of shares) {
-    if (q === 0) continue;
-    const v = Math.round(q * (anchorPrice.get(id) ?? 0));
-    anchorBySecurity.set(id, v);
-    anchorTotal += v;
-  }
+  const anchorTotal = [...anchorBySecurity.values()].reduce((sum, cents) => sum + cents, cash);
   const anchorValue: DayValue = { totalCents: anchorTotal, cashCents: cash, bySecurity: anchorBySecurity, excluded: new Set() };
 
   // walk back day by day; before computing day d, undo every transaction dated after d

@@ -37,6 +37,34 @@ function buyAndDeposit(db: Db): void {
   }
 }
 
+test('a Plaid split precedes same-day trades in either feed order', () => {
+  for (const splitFirst of [false, true]) {
+    const { deps: { db } } = makeTestDeps();
+    seedAccount(db, { id: 'inv', type: 'investment' });
+    securities(db);
+    anchor(db, 'inv', [['sb', 30, 30000]]);
+    price(db, 'SYNB', '2026-02-28', 2000);
+    const split = () => txn(db, 's', 'inv', 'sb', '2026-03-01', 10, 0, null, 'stock split');
+    if (splitFirst) split();
+    txn(db, 'b', 'inv', 'sb', '2026-03-01', 10, 10000, 1000, 'contribution');
+    if (!splitFirst) split();
+    const est = loadAccountEstimate(db, 'inv')!;
+    assert.equal(est.valueOn('2026-02-28').totalCents, 20000);
+    assert.equal(est.valueOn('2026-03-01').totalCents, 30000);
+  }
+});
+
+test('the anchor keeps fractional positions, signed cash and zero-share exclusions', () => {
+  const { deps: { db } } = makeTestDeps();
+  seedAccount(db, { id: 'inv', type: 'investment' });
+  securities(db);
+  anchor(db, 'inv', [['sa', 0.125, 123], ['sb', 0, 0], ['sc', -0.25, -31], ['cash', -12, -12]]);
+  const est = loadAccountEstimate(db, 'inv')!;
+  const expected = { totalCents: 80, cashCents: -12, bySecurity: new Map([['sa', 123], ['sc', -31]]), excluded: new Set() };
+  assert.deepEqual(est.valueOn('2026-03-15'), expected);
+  assert.deepEqual(est.valueOn('2026-04-01'), expected);
+});
+
 test('shares and cash walk back from the anchor day; missing days carry the last close', () => {
   const { deps } = makeTestDeps();
   buyAndDeposit(deps.db);

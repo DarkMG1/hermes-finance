@@ -49,6 +49,27 @@ test('link tokens ask for Investments: optional on create, consent on update onl
   assert.equal(consent.products, undefined);
 });
 
+test('transaction and security mapping preserves zeros and defaults missing metadata', async (t) => {
+  const { deps } = makeTestDeps();
+  const client = createPlaidClient(deps.config);
+  const raw = { transaction_id: 'p', account_id: 'a', name: 'Synthetic Quill', amount: 0, date: '2028-02-29', pending: true };
+  const mapped = { transactionId: 'p', accountId: 'a', name: raw.name, amount: 0, date: raw.date, pending: true,
+    authorizedDate: null, merchantName: null, pendingTransactionId: null, category: null };
+  t.mock.method(PlaidApi.prototype, 'transactionsSync', async () => ({ data: {
+    added: [raw], modified: [{ ...raw, merchant_name: 'Synthetic Moss', personal_finance_category: { detailed: 'SYNTHETIC' } }],
+    removed: [{ transaction_id: 'r' }], next_cursor: 'next', has_more: false,
+  } }));
+  t.mock.method(PlaidApi.prototype, 'investmentsHoldingsGet', async () => ({ data: {
+    holdings: [], securities: [{ security_id: 's', close_price: 0 }],
+  } }));
+  assert.deepEqual(await client.transactionsSync('tok', null), {
+    added: [mapped], modified: [{ ...mapped, merchantName: 'Synthetic Moss', category: 'SYNTHETIC' }],
+    removed: [{ transactionId: 'r' }], nextCursor: 'next', hasMore: false,
+  });
+  assert.deepEqual((await client.investmentsHoldingsGet('tok')).securities,
+    [{ securityId: 's', name: null, ticker: null, type: null, isCash: false, closePrice: 0 }]);
+});
+
 test('investment pagination returns response account coverage, including empty accounts', async (t) => {
   const { deps } = makeTestDeps();
   const pages = [
@@ -80,5 +101,15 @@ test(`investment pagination rejects an incomplete fetch: ${incomplete}`, async (
       total_investment_transactions: calls === 2 && incomplete === 'total changed' ? 1 : 2,
     } };
   });
-  await assert.rejects(createPlaidClient(deps.config).investmentsTransactionsGet('synthetic-token', '2026-03-01', '2026-03-15'));
+  await assert.rejects(createPlaidClient(deps.config).investmentsTransactionsGet('synthetic-token', '2026-03-01', '2026-03-15'),
+    { code: incomplete === 'failed page' ? 'PLAID_REQUEST_FAILED' : 'INCOMPLETE_INVESTMENT_TRANSACTIONS' });
+});
+
+test('link errors preserve local and provider codes', async (t) => {
+  const { deps } = makeTestDeps();
+  const client = createPlaidClient(deps.config);
+  t.mock.method(PlaidApi.prototype, 'linkTokenCreate', async () => ({ data: {} }));
+  t.mock.method(PlaidApi.prototype, 'linkTokenGet', async () => { throw { response: { data: { error_code: 'INVALID_LINK_TOKEN' } } }; });
+  await assert.rejects(client.createLinkToken({ mode: 'create' }), { code: 'NO_HOSTED_LINK_URL' });
+  await assert.rejects(client.getLinkResult('synthetic'), { code: 'INVALID_LINK_TOKEN' });
 });

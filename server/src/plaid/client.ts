@@ -1,27 +1,21 @@
-import { Configuration, CountryCode, PlaidApi, PlaidEnvironments, Products, type LinkTokenCreateRequest, type LinkTokenGetSessionsResponse } from 'plaid';
+import { Configuration, CountryCode, PlaidApi, PlaidEnvironments, Products, type LinkTokenCreateRequest, type LinkTokenGetSessionsResponse, type Security, type Transaction } from 'plaid';
 import type { Config } from '../config.ts';
 import { PlaidError, type LinkResult, type LinkTokenOpts, type PlaidAccount, type PlaidHoldings, type PlaidInvestmentTxn, type PlaidPort, type PlaidSecurity, type PlaidTxn, type SyncPage } from './port.ts';
 
 const REDIRECT = 'hermesfinance://plaid-done';
 
 function rethrow(e: unknown): never {
+  if (e instanceof PlaidError) throw e;
   const data = (e as { response?: { data?: { error_code?: string } } }).response?.data;
   throw new PlaidError(data?.error_code ?? 'PLAID_REQUEST_FAILED');
 }
 
-type RawSecurity = { security_id: string; name: string | null; ticker_symbol: string | null; type: string | null; is_cash_equivalent: boolean | null; close_price: number | null };
-const mapSecurity = (s: RawSecurity): PlaidSecurity => ({
+const mapSecurity = (s: Security): PlaidSecurity => ({
   securityId: s.security_id, name: s.name ?? null, ticker: s.ticker_symbol ?? null, type: s.type ?? null,
   isCash: s.is_cash_equivalent === true, closePrice: s.close_price ?? null,
 });
 
-type RawTxn = {
-  transaction_id: string; account_id: string; amount: number; date: string; authorized_date?: string | null; name: string;
-  merchant_name?: string | null; pending: boolean; pending_transaction_id?: string | null;
-  personal_finance_category?: { primary: string; detailed: string } | null;
-};
-
-function mapTxn(t: RawTxn): PlaidTxn {
+function mapTxn(t: Transaction): PlaidTxn {
   return {
     transactionId: t.transaction_id, accountId: t.account_id, amount: t.amount, date: t.date,
     authorizedDate: t.authorized_date ?? null, name: t.name, merchantName: t.merchant_name ?? null, pending: t.pending,
@@ -63,7 +57,7 @@ export function createPlaidClient(config: Config): PlaidPort {
       try {
         const { data } = await api.transactionsSync({ access_token: accessToken, ...(cursor ? { cursor } : {}), count: 500 });
         return {
-          added: data.added.map((t) => mapTxn(t as RawTxn)), modified: data.modified.map((t) => mapTxn(t as RawTxn)),
+          added: data.added.map(mapTxn), modified: data.modified.map(mapTxn),
           removed: data.removed.map((r) => ({ transactionId: r.transaction_id })), nextCursor: data.next_cursor, hasMore: data.has_more,
         };
       } catch (e) { return rethrow(e); }
@@ -137,12 +131,11 @@ export function createPlaidClient(config: Config): PlaidPort {
     },
 
     async createLinkToken(opts) {
-      const req = buildLinkTokenRequest(opts);
       try {
-        const { data } = await api.linkTokenCreate(req);
+        const { data } = await api.linkTokenCreate(buildLinkTokenRequest(opts));
         if (!data.hosted_link_url) throw new PlaidError('NO_HOSTED_LINK_URL');
         return { linkToken: data.link_token, hostedLinkUrl: data.hosted_link_url, expiration: data.expiration };
-      } catch (e) { return e instanceof PlaidError ? Promise.reject(e) : rethrow(e); }
+      } catch (e) { return rethrow(e); }
     },
 
     async getLinkResult(linkToken): Promise<LinkResult> {

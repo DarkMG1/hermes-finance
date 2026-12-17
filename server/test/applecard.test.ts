@@ -27,6 +27,23 @@ test('parseCsv handles quotes, escaped quotes, CRLF, a BOM and blank lines', () 
   assert.throws(() => parseCsv('a,"open'), /unterminated quote/);
 });
 
+test('minimal headers, leap day, signed zero and quoted Unicode rows round-trip by occurrence', async () => {
+  const { deps } = makeTestDeps();
+  deps.now = () => new Date(2028, 1, 29, 12);
+  const app = buildApp(deps);
+  const header = 'Amount,Type,Description,Transaction Date,Clearing Date';
+  const line = (day: string) => `-0.00,Purchase,"Synthetic Quill, ""Wren"" 🌿",2/29/2028,${day}`;
+  const first = [header, line('3/1/2028'), line(''), line('3/2/2028')].join('\r');
+  assert.deepEqual(parseAppleCardCsv(first, '2028-02-29').map((r) => r.amountCents), [0, 0, 0]);
+  assert.equal((await post(app, first, 'a')).json().added, 3);
+  const stored = () => deps.db.prepare("SELECT id, clearing_date FROM transactions WHERE source = 'applecard' ORDER BY rowid").raw().all() as [string, string | null][];
+  const before = stored();
+  const next = [header, line('3/3/2028'), line('3/2/2028'), line('3/1/2028')].join('\n');
+  const r = await post(app, next, 'b');
+  assert.deepEqual([r.json().added, r.json().updated], [0, 3]);
+  assert.deepEqual(stored(), [before[0], [before[1]![0], '2028-03-03'], before[2]]);
+});
+
 test('parseAppleCardCsv maps columns, converts dates and flips the sign', () => {
   const rows = parseAppleCardCsv(SEPT, '2026-03-15');
   assert.equal(rows.length, 4);

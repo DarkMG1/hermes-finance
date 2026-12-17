@@ -4,6 +4,7 @@ import { applyPages, upsertAccounts } from '../src/sync/apply.ts';
 import { txn } from './fake-plaid.ts';
 import { AUTH, makeTestDeps, seedAccount, seedCategory, seedItem, seedSplit, seedPerson, seedTxn } from './helpers.ts';
 import { buildApp } from '../src/app.ts';
+import { matchInbox } from '../src/inbox.ts';
 import type { SyncPage } from '../src/plaid/port.ts';
 
 const NOW = '2026-03-15T12:00:00.000Z';
@@ -18,6 +19,26 @@ function setup() {
   const row = (sourceId: string) => deps.db.prepare("SELECT * FROM transactions WHERE source = 'plaid' AND source_id = ?").get(sourceId) as Record<string, unknown> | undefined;
   return { deps, apply, row };
 }
+
+test('mixed pages skip cutover and superseded placeholders and carry explicit clears only once', () => {
+  const { deps, apply, row } = setup();
+  const pending = txn({ transactionId: 'p', pending: true, amount: 0 });
+  const posted = txn({ transactionId: 't', pendingTransactionId: 'p', amount: -10000000 });
+  apply([page({ added: [pending] })]);
+  deps.db.exec("UPDATE transactions SET payee_owner_set = 1, category_owner_set = 1, notes = 'Synthetic Quill' WHERE source_id = 'p'");
+  const counts = apply([
+    page({ added: [txn({ transactionId: 'old', accountId: 'absent', date: '2026-02-28' })], removed: [{ transactionId: 'p' }] }),
+    page({ added: [posted, { ...pending, accountId: 'absent' }] }),
+  ], '2026-03-01');
+  assert.deepEqual(counts, { added: 1, modified: 0, removed: 1 });
+  assert.equal(deps.db.prepare("SELECT 1 FROM accounts WHERE plaid_account_id = 'absent'").get(), undefined);
+  assert.equal(row('p')?.amount_cents, 0);
+  const t = row('t')!;
+  assert.deepEqual([t.amount_cents, t.payee, t.payee_owner_set, t.category_owner_set, t.notes], [1000000000, null, 1, 1, 'Synthetic Quill']);
+  deps.db.exec("UPDATE transactions SET notes = NULL WHERE source_id = 't'");
+  apply([page({ modified: [posted] })]);
+  assert.equal(row('t')?.notes, null);
+});
 
 test('upsertAccounts stores balances in cents and updates on re-run', () => {
   const { deps } = setup();
@@ -83,6 +104,68 @@ test('pending to posted works when the pending removal arrives in a later page',
   apply([page({ added: [txn({ transactionId: 'post1', pendingTransactionId: 'pend1' })], hasMore: true }), page({ removed: [{ transactionId: 'pend1' }] })]);
   assert.equal(row('post1')?.notes, 'n');
   assert.ok(row('pend1')?.removed_at);
+});
+
+for (const sameSync of [true, false]) {
+  test(`a posted row that learns its pending row late takes the owner's edits (${sameSync ? 'same sync' : 'later sync'})`, () => {
+    const { deps, apply, row } = setup();
+    seedPerson(deps.db, { id: 'quill', name: 'Synthetic Quill' });
+    apply([page({ added: [txn({ transactionId: 'pend', pending: true, name: 'ZORBLAX BANK PENDING' })] })]);
+    const pendId = row('pend')!.id as string;
+    deps.db.prepare(`UPDATE transactions SET notes = 'n', person_id = 'quill', category_id = NULL, category_owner_set = 1, payee = 'Zorblax Bank', payee_owner_set = 1,
+      date = '2026-03-08', date_owner_set = 1, repayment_dismissed = 1 WHERE id = ?`).run(pendId);
+    seedSplit(deps.db, { id: 'l1', transactionId: pendId, amountCents: -1000, categoryId: null, personId: 'quill' });
+    deps.db.prepare("INSERT INTO receipts (transaction_id, jpeg, bytes, created_at) VALUES (?, x'FFD8FF', 3, 'x')").run(pendId);
+    deps.db.prepare("INSERT INTO receipt_items (id, transaction_id, position, name, amount_cents, people) VALUES ('ri-1', ?, 0, 'Synthetic Item', 500, '[\"me\"]')").run(pendId);
+    deps.db.prepare("INSERT INTO inbox_receipts (id, jpeg, bytes, captured_at, linked_transaction_id) VALUES ('i-a', x'FFD8FF', 3, 'x', ?)").run(pendId);
+    const early = page({ added: [txn({ transactionId: 'post' })], removed: [{ transactionId: 'pend' }] });
+    const late = page({ modified: [txn({ transactionId: 'post', pendingTransactionId: 'pend' })] });
+    if (sameSync) apply([{ ...early, hasMore: true }, late]);
+    else { apply([early]); apply([late]); }
+    const posted = row('post')!;
+    assert.deepEqual([posted.notes, posted.person_id, posted.category_id, posted.category_owner_set, posted.payee, posted.payee_owner_set],
+      ['n', 'quill', null, 1, 'Zorblax Bank', 1]);
+    assert.deepEqual([posted.date, posted.date_owner_set, posted.bank_date, posted.repayment_dismissed], ['2026-03-08', 1, '2026-03-10', 1]);
+    const owner = (sql: string) => (deps.db.prepare(sql).pluck().get() as string);
+    assert.deepEqual([owner("SELECT transaction_id FROM split_lines WHERE id = 'l1'"), owner('SELECT transaction_id FROM receipts'),
+      owner("SELECT transaction_id FROM receipt_items WHERE id = 'ri-1'"), owner("SELECT linked_transaction_id FROM inbox_receipts WHERE id = 'i-a'")], Array(4).fill(posted.id));
+    // carried once: a later clear on the posted row stays cleared
+    deps.db.prepare("UPDATE transactions SET notes = NULL WHERE source_id = 'post'").run();
+    apply([late]);
+    assert.equal(row('post')?.notes, null);
+  });
+}
+
+test('a late learn leaves the inbox link with its photo when the posted row has its own receipt, so the inbox gets it back', () => {
+  const { deps, apply, row } = setup();
+  apply([page({ added: [txn({ transactionId: 'pend', pending: true }), txn({ transactionId: 'post' })], removed: [{ transactionId: 'pend' }] })]);
+  const [pendId, postId] = [row('pend')!.id, row('post')!.id];
+  deps.db.prepare("INSERT INTO receipts (transaction_id, jpeg, bytes, created_at) VALUES (?, x'AAAA', 2, 'x'), (?, x'BBBB', 2, 'x')").run(pendId, postId);
+  deps.db.prepare("INSERT INTO inbox_receipts (id, jpeg, bytes, captured_at, linked_transaction_id, linked_at) VALUES ('i-a', NULL, 2, 'x', ?, 'x')").run(pendId);
+  apply([page({ modified: [txn({ transactionId: 'post', pendingTransactionId: 'pend' })] })]);
+  assert.equal(deps.db.prepare("SELECT linked_transaction_id FROM inbox_receipts WHERE id = 'i-a'").pluck().get(), pendId);
+  matchInbox(deps);
+  assert.deepEqual(deps.db.prepare("SELECT linked_transaction_id AS t, hex(jpeg) AS j FROM inbox_receipts WHERE id = 'i-a'").get(), { t: null, j: 'AAAA' });
+});
+
+test('a posted row that learns its pending row late keeps its own edits', () => {
+  const { deps, apply, row } = setup();
+  seedCategory(deps.db, { id: 'food', name: 'Food' });
+  seedCategory(deps.db, { id: 'fun', name: 'Fun' });
+  apply([page({ added: [txn({ transactionId: 'pend', pending: true }), txn({ transactionId: 'post' })] })]);
+  deps.db.prepare("UPDATE transactions SET notes = 'pending note', category_id = 'food', category_owner_set = 1, payee = 'Zorblax Bank', payee_owner_set = 1 WHERE source_id = 'pend'").run();
+  deps.db.prepare("UPDATE transactions SET date = '2026-03-08', date_owner_set = 1 WHERE source_id = 'pend'").run();
+  deps.db.prepare("UPDATE transactions SET notes = 'posted note', category_id = 'fun', category_owner_set = 1, payee = 'Synthetic Quill', payee_owner_set = 1, date = '2026-03-11', date_owner_set = 1 WHERE source_id = 'post'").run();
+  const [pendId, postId] = [row('pend')!.id, row('post')!.id];
+  for (const [r, t] of [['r-pend', pendId], ['r-post', postId]]) {
+    deps.db.prepare("INSERT INTO receipts (transaction_id, jpeg, bytes, created_at) VALUES (?, x'FFD8FF', 3, 'x')").run(t);
+    deps.db.prepare("INSERT INTO inbox_receipts (id, jpeg, bytes, captured_at, linked_transaction_id) VALUES (?, x'FFD8FF', 3, 'x', ?)").run(r, t);
+  }
+  apply([page({ modified: [txn({ transactionId: 'post', pendingTransactionId: 'pend' })] })]);
+  const posted = row('post')!;
+  assert.deepEqual([posted.notes, posted.category_id, posted.payee, posted.date], ['posted note', 'fun', 'Synthetic Quill', '2026-03-11']);
+  assert.deepEqual(deps.db.prepare('SELECT transaction_id FROM receipts ORDER BY transaction_id = ?').pluck().all(pendId), [postId, pendId]);
+  assert.equal(deps.db.prepare("SELECT linked_transaction_id FROM inbox_receipts WHERE id = 'r-pend'").pluck().get(), pendId);
 });
 
 for (const [renamed, postedName] of [[false, 'Synthetic Posted'], [true, 'Synthetic Posted'], [false, '#1234']] as const)

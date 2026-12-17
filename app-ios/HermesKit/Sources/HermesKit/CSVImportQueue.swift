@@ -25,14 +25,22 @@ public struct CSVImportQueue: Sendable {
 
     /// Data rows: non-blank lines outside quotes, less the header.
     public static func rowCount(_ csv: String) -> Int {
-        var rows = 0, quoted = false, blank = true
-        for c in csv {
-            if c == "\"" { quoted.toggle() }
-            if c.isNewline, !quoted {
+        enum Field { case start, plain, quoted, closed }
+        var field = Field.start
+        var rows = 0, blank = true
+        for c in csv.unicodeScalars {
+            if c == "\"" && field != .plain {
+                if field == .closed { blank = false }
+                field = field == .quoted ? .closed : .quoted
+            } else if field != .quoted && (c == "\n" || c == "\r") {
                 if !blank { rows += 1 }
                 blank = true
-            } else if !c.isWhitespace {
-                blank = false
+                field = .start
+            } else if field != .quoted && c == "," {
+                field = .start
+            } else if c != "\u{feff}" {
+                if field != .quoted { field = .plain }
+                if !c.properties.isWhitespace { blank = false }
             }
         }
         return max(rows + (blank ? 0 : 1) - 1, 0)
