@@ -1,6 +1,12 @@
 import Testing
 @testable import HermesKit
 
+@Test func aprilFifteenthCoversEveryWeekday() {
+    for (year, day) in zip(2023...2033, [15, 15, 15, 15, 18, 17, 15, 15, 15, 18, 18]) {
+        #expect(TaxDeadline.filing(taxYear: year) == "\(year + 1)-04-\(day)")
+    }
+}
+
 @Test func theFilingDeadlineMovesPastWeekendsAndTheAprilHoliday() {
     #expect(TaxDeadline.filing(taxYear: 2026) == "2027-04-15", "a Thursday")
     #expect(TaxDeadline.filing(taxYear: 2027) == "2028-04-18", "Saturday, Sunday, then the holiday observed on Monday")

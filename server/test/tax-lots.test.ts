@@ -1,8 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildApp } from '../src/app.ts';
+import { importBrokerHistory, parseBrokerCsv } from '../src/broker-import.ts';
+import { addDays, localDay } from '../src/days.ts';
 import type { Db } from '../src/db.ts';
-import { buildLots, planSale, type Lot } from '../src/tax/lots.ts';
+import { TaxLots } from '@hermes/shared';
+import { buildLots, lotsView, planSale, type Lot } from '../src/tax/lots.ts';
 import { AUTH, makeTestDeps, seedAccount } from './helpers.ts';
 
 const AS_OF = '2026-03-15';
@@ -18,7 +21,7 @@ function setup() {
   seedAccount(db, { id: 'brk', type: 'investment', subtype: 'brokerage' });
   seedAccount(db, { id: 'roth', type: 'investment', subtype: 'roth' });
   security(db, 'sx', 'SYNA');
-  return { db, get, send };
+  return { db, get, send, today: localDay(deps.now()) };
 }
 
 function security(db: Db, id: string, ticker: string | null, isCash = false) {
@@ -102,6 +105,62 @@ test('inference adds each holding\'s miss, so misses in opposite directions do n
   assert.deepEqual(r.lots.filter((l) => l.accountId === 'brk').map((l) => [l.securityId, l.quantity, l.costCents]), [['sx', 8, 80000], ['sy', 10, 116000]]);
 });
 
+test('inference respects another account’s FIFO sales when checking for wash replacements', async () => {
+  const { db, send } = setup();
+  seedAccount(db, { id: 'brk2', type: 'investment', subtype: 'brokerage' });
+  buy(db, 'brk', 'sx', '2024-03-01', 1, 5000);
+  buy(db, 'brk', 'sx', '2024-06-01', 1, 15000);
+  sell(db, 'brk', 'sx', '2025-06-01', 1, 10000);
+  holding(db, 'brk', 'sx', 1, 15000);
+  buy(db, 'brk2', 'sx', '2025-06-11', 1, 10000);
+  buy(db, 'brk2', 'sx', '2025-08-01', 1, 20000);
+  sell(db, 'brk2', 'sx', '2025-09-01', 1, 25000);
+  holding(db, 'brk2', 'sx', 1, 10000);
+  for (const method of ['fifo', null]) {
+    assert.equal((await send('PATCH', '/v1/accounts/brk/lot-method', { method })).statusCode, 200);
+    const r = buildLots(db, AS_OF);
+    assert.deepEqual([r.methods.brk, r.methods.brk2, r.basisMatched.brk2], ['fifo', 'hifo', true]);
+    assert.deepEqual(r.sales.map((s) => s.proceedsCents - s.costCents), [5000, 5000]);
+  }
+  db.prepare("UPDATE holdings SET cost_basis_cents = 15000 WHERE account_id = 'brk2'").run();
+  const mixed = buildLots(db, AS_OF);
+  assert.deepEqual([mixed.methods.brk2, mixed.basisMatched.brk2], ['fifo', false]);
+});
+
+test('inference revisits a FIFO match when another account’s HIFO loss changes its basis', () => {
+  const { db } = setup();
+  seedAccount(db, { id: 'brk2', type: 'investment', subtype: 'brokerage' });
+  buy(db, 'brk', 'sx', '2024-03-01', 2, 18000);
+  buy(db, 'brk', 'sx', '2024-06-01', 2, 22000);
+  sell(db, 'brk', 'sx', '2025-06-01', 2, 20000);
+  holding(db, 'brk', 'sx', 2, 18000);
+  buy(db, 'brk2', 'sx', '2025-06-05', 1, 10000);
+  buy(db, 'brk2', 'sx', '2025-06-11', 1, 11000);
+  sell(db, 'brk2', 'sx', '2025-09-01', 1, 13000);
+  holding(db, 'brk2', 'sx', 1, 11000);
+  const r = buildLots(db, AS_OF);
+  assert.deepEqual(r.sales.map((s) => s.proceedsCents - s.costCents + s.washDisallowedCents), [0, 1000]);
+  assert.deepEqual([r.methods.brk, r.methods.brk2, r.basisMatched.brk, r.basisMatched.brk2], ['hifo', 'hifo', true, true]);
+});
+
+test('inference retries accounts whose HIFO losses wash into each other', () => {
+  const { db } = setup();
+  seedAccount(db, { id: 'brk2', type: 'investment', subtype: 'brokerage' });
+  buy(db, 'brk', 'sx', '2024-03-01', 1, 5000);
+  buy(db, 'brk', 'sx', '2024-06-01', 1, 15000);
+  sell(db, 'brk', 'sx', '2025-06-01', 1, 10000);
+  buy(db, 'brk2', 'sx', '2025-06-11', 1, 10000);
+  buy(db, 'brk2', 'sx', '2025-08-01', 1, 20000);
+  sell(db, 'brk2', 'sx', '2025-09-01', 1, 17500);
+  buy(db, 'brk', 'sx', '2025-09-11', 1, 12500);
+  holding(db, 'brk', 'sx', 2, 30000);
+  holding(db, 'brk2', 'sx', 1, 10000);
+  const r = buildLots(db, AS_OF);
+  assert.equal(r.sales.reduce((gain, s) => gain + s.proceedsCents - s.costCents + s.washDisallowedCents, 0), 5000);
+  assert.deepEqual([r.methods.brk, r.methods.brk2, r.basisMatched.brk, r.basisMatched.brk2], ['fifo', 'hifo', true, true]);
+  assert.deepEqual(r.sales.map((s) => s.washDisallowedCents), [0, 2500]);
+});
+
 test('an owner-set method wins over inference', async () => {
   const { db, get, send } = setup();
   twoLotsOneSale(db, 80000);
@@ -131,7 +190,7 @@ test('holdings before the history become one unverified lot (quantity and cost =
 });
 
 test('an entered lot replaces the unverified remainder', async () => {
-  const { db, get, send } = setup();
+  const { db, get, send, today } = setup();
   holding(db, 'brk', 'sx', 15, 200000);
   const b = buy(db, 'brk', 'sx', '2025-01-10', 5, 50000);
   const whole = await send('POST', '/v1/tax/lots', { accountId: 'brk', securityId: 'sx', acquiredOn: '2020-05-01', quantity: 10, costCents: 140000 });
@@ -167,7 +226,8 @@ test('an entered lot replaces the unverified remainder', async () => {
   assert.equal(await bad({ quantity: 0 }), 'quantity');
   // any past date the contract takes; never after today
   assert.equal(await bad({ acquiredOn: '1999-12-31' }), 'quantity');
-  assert.equal(await bad({ acquiredOn: '2026-03-16' }), 'acquiredOn');
+  assert.equal(await bad({ acquiredOn: today }), 'quantity');
+  assert.equal(await bad({ acquiredOn: addDays(today, 1) }), 'acquiredOn');
 });
 
 test('a loss sale with a buy of the same security within 30 days before or after has its loss disallowed and added to the replacement lot', () => {
@@ -251,6 +311,203 @@ test('partial sales of fractional lots leave no dust', () => {
   assert.equal(r.sales.reduce((a, s) => a + s.proceedsCents, 0), 9001 + 10001 + 10003);
   assert.ok(Math.abs(r.lots.reduce((a, l) => a + l.quantity, 0) - 0.3333) < 1e-9);
   assert.ok(r.sales.every((s) => s.term === 'short' && s.quantity >= 1e-6));
+});
+
+test('lot replies keep sale terms and hide wash bookkeeping', () => {
+  const { db } = setup();
+  buy(db, 'brk', 'sx', '2024-02-29', 3, 9300);
+  sell(db, 'brk', 'sx', '2025-03-01', 1, 2700);
+  buy(db, 'brk', 'sx', '2025-03-31', 2, 6100);
+  holding(db, 'brk', 'sx', 4, 12700);
+  const view = lotsView(buildLots(db, AS_OF));
+  assert.deepEqual(view, TaxLots.parse(view));
+  assert.deepEqual(view.sales.map((s) => [s.term, s.washDisallowedCents]), [['long', 400]]);
+  assert.deepEqual(view.lots.map((l) => l.costCents), [6200, 3450, 3050]);
+});
+
+test('fractional lots never leave negative sale proceeds on the last lot', () => {
+  const { db } = setup();
+  for (const q of [0.125, 0.125, 0.125, 0.0001]) buy(db, 'brk', 'sx', '2025-01-03', q, 10);
+  sell(db, 'brk', 'sx', '2026-01-05', 0.3751, 38);
+  const { sales } = buildLots(db, AS_OF);
+  assert.equal(sales.reduce((n, s) => n + s.proceedsCents, 0), 38);
+  assert.ok(sales.every((s) => s.proceedsCents >= 0));
+});
+
+test('realized proceeds are proportional across holding periods and include the last fractional lot', () => {
+  const { db } = setup();
+  for (let i = 0; i < 8; i++) buy(db, 'brk', 'sx', i < 4 ? '2024-01-02' : '2025-09-02', 0.125, 1000);
+  buy(db, 'brk', 'sx', '2025-10-02', 0.0001, 1);
+  sell(db, 'brk', 'sx', '2026-01-05', 1.0001, 10006);
+  const { sales } = buildLots(db, AS_OF);
+  assert.equal(sales.filter((s) => s.term === 'long').reduce((n, s) => n + s.proceedsCents, 0), 5002);
+  assert.equal(sales.at(-1)!.proceedsCents, 1);
+  assert.equal(sales.reduce((n, s) => n + s.proceedsCents, 0), 10006);
+});
+
+test('equal fractional lots give the long-term lot the first half-cent of realized proceeds', () => {
+  const { db } = setup();
+  buy(db, 'brk', 'sx', '2024-01-02', 170.0015, 800000);
+  buy(db, 'brk', 'sx', '2025-09-02', 170.0015, 800000);
+  sell(db, 'brk', 'sx', '2026-01-05', 340.003, 1700015);
+  assert.deepEqual(buildLots(db, AS_OF).sales.map((s) => [s.term, s.proceedsCents]), [['long', 850008], ['short', 850007]]);
+});
+
+test('an imported sale with fees above the proceeds spreads the charge over both lots', () => {
+  const { db } = setup();
+  const file = parseBrokerCsv(`Activity Date,Process Date,Settle Date,Instrument,Description,Trans Code,Quantity,Price,Amount
+01/05/2026,,,SYNQ,Synthetic Quill,Sell,1,,($0.10)
+09/02/2025,,,SYNQ,Synthetic Quill,Buy,0.5,,($1.00)
+01/02/2024,,,SYNQ,Synthetic Quill,Buy,0.5,,($1.00)`, AS_OF);
+  importBrokerHistory(db, 'brk', file, AS_OF, AS_OF, false);
+  assert.deepEqual(buildLots(db, AS_OF).sales.map((s) => [s.term, s.proceedsCents]), [['long', -5], ['short', -5]]);
+});
+
+test('a received lot matched within broker precision leaves no unverified sliver', () => {
+  const { db } = setup();
+  holding(db, 'brk', 'sx', 1.00006, 12100);
+  db.prepare(`INSERT INTO investment_transactions (id, account_id, security_id, date, type, subtype, quantity, amount_cents, updated_at, source)
+    VALUES ('rec', 'brk', 'sx', '2025-01-03', 'transfer', 'receive', 1.0001, 0, 'x', 'broker')`).run();
+  db.prepare(`INSERT INTO lot_entries (id, account_id, security_id, acquired_on, quantity, cost_cents)
+    VALUES ('entry', 'brk', 'sx', '2024-12-05', 1.00006, 12100)`).run();
+  const { lots } = buildLots(db, AS_OF);
+  assert.deepEqual(lots.map((l) => [l.status, l.quantity]), [['entered', 1.00006]]);
+  assert.equal(planSale(lots, 'fifo', 'brk', 'sx', 1.00006).blocked, null);
+});
+
+test('a received lot matched within broker precision can sell the full holding', async () => {
+  const { db, send } = setup();
+  holding(db, 'brk', 'sx', 1.0001, 12100);
+  db.prepare(`INSERT INTO investment_transactions (id, account_id, security_id, date, type, subtype, quantity, amount_cents, updated_at, source)
+    VALUES ('rec', 'brk', 'sx', '2025-01-03', 'transfer', 'receive', 1.0001, 0, 'x', 'broker')`).run();
+  const entry = { accountId: 'brk', securityId: 'sx', acquiredOn: '2024-12-05', quantity: 1.00006, costCents: 12100, receivedId: 'rec' };
+  assert.equal((await send('POST', '/v1/tax/lots', entry)).statusCode, 201);
+  const { lots } = buildLots(db, AS_OF);
+  assert.equal(planSale(lots, 'fifo', 'brk', 'sx', 1.0001).blocked, null);
+  assert.deepEqual(lots.map((l) => [l.status, l.quantity, l.costCents]), [['entered', 1.0001, 12100]]);
+});
+
+test('a rounded receipt leaves the full share of another receipt available by lot ID', async () => {
+  const { db, send } = setup();
+  holding(db, 'brk', 'sx', 2.00006, 20000);
+  db.prepare(`INSERT INTO investment_transactions (id, account_id, security_id, date, type, subtype, quantity, amount_cents, updated_at, source)
+    VALUES ('first', 'brk', 'sx', '2025-01-03', 'transfer', 'receive', 1, 0, 'x', 'broker'),
+           ('second', 'brk', 'sx', '2025-01-04', 'transfer', 'receive', 1.0001, 0, 'x', 'broker')`).run();
+  const entry = { accountId: 'brk', securityId: 'sx', costCents: 10000 };
+  const first = await send('POST', '/v1/tax/lots', { ...entry, acquiredOn: '2024-12-01', quantity: 1, receivedId: 'first' });
+  const second = await send('POST', '/v1/tax/lots', { ...entry, acquiredOn: '2024-12-02', quantity: 1.00006, receivedId: 'second' });
+  assert.deepEqual([first.statusCode, second.statusCode], [201, 201]);
+  const { lots } = buildLots(db, AS_OF);
+  assert.equal(planSale(lots, 'specific', 'brk', 'sx', 1, [first.json().id]).blocked, null);
+  assert.deepEqual(lots.map((l) => l.quantity), [1, 1.00006]);
+  db.prepare('UPDATE holdings SET quantity = 2.00008').run();
+  assert.deepEqual(buildLots(db, AS_OF).lots.map((l) => l.quantity), [1, 1.00008]);
+  sell(db, 'brk', 'sx', '2025-09-01', 2.00008, 22000);
+  db.prepare('DELETE FROM holdings').run();
+  assert.deepEqual(buildLots(db, AS_OF).sales.map((s) => s.quantity), [1, 1.00008]);
+});
+
+test('opposite rounding on two receipts keeps the entered lots when their sum matches', () => {
+  const { db } = setup();
+  holding(db, 'brk', 'sx', 3.0001, 30000);
+  db.prepare(`INSERT INTO lot_entries (id, account_id, security_id, acquired_on, quantity, cost_cents)
+    VALUES ('one', 'brk', 'sx', '2024-12-01', 1.00004, 10000), ('two', 'brk', 'sx', '2024-12-02', 2.00006, 20000)`).run();
+  const file = parseBrokerCsv(`Activity Date,Process Date,Settle Date,Instrument,Description,Trans Code,Quantity,Price,Amount
+01/04/2025,,,SYNA,Synthetic,REC,2.0001,,
+01/03/2025,,,SYNA,Synthetic,REC,1,,`, AS_OF);
+  importBrokerHistory(db, 'brk', file, AS_OF, AS_OF, false);
+  assert.deepEqual(buildLots(db, AS_OF).lots.map((l) => l.quantity), [1.00004, 2.00006]);
+});
+
+test('individually rounded receipts that add up to the holding allow a full sale', () => {
+  const { db } = setup();
+  holding(db, 'brk', 'sx', 6.00018, 60000);
+  db.prepare(`INSERT INTO lot_entries (id, account_id, security_id, acquired_on, quantity, cost_cents)
+    VALUES ('one', 'brk', 'sx', '2024-12-01', 1.00006, 10000), ('two', 'brk', 'sx', '2024-12-02', 2.00006, 20000),
+           ('three', 'brk', 'sx', '2024-12-03', 3.00006, 30000)`).run();
+  const file = parseBrokerCsv(`Activity Date,Process Date,Settle Date,Instrument,Description,Trans Code,Quantity,Price,Amount
+01/05/2025,,,SYNA,Synthetic,REC,3.0001,,
+01/04/2025,,,SYNA,Synthetic,REC,2.0001,,
+01/03/2025,,,SYNA,Synthetic,REC,1.0001,,`, AS_OF);
+  const result = importBrokerHistory(db, 'brk', file, AS_OF, AS_OF, false);
+  const { lots, mismatched } = buildLots(db, AS_OF);
+  assert.equal(planSale(lots, 'fifo', 'brk', 'sx', 6.00018).blocked, null);
+  assert.deepEqual(lots.map((l) => l.quantity), [1.00006, 2.00006, 3.00006]);
+  assert.deepEqual(mismatched, []);
+  assert.equal(result.securities[0]!.status, 'verified');
+  db.prepare('UPDATE holdings SET quantity = 6.00008').run();
+  assert.equal(buildLots(db, AS_OF).mismatched.length, 1);
+});
+
+test('a rounded receipt reconciles to the full holding after a two-for-one split', async () => {
+  const { db, send } = setup();
+  holding(db, 'brk', 'sx', 2.00016, 12100);
+  db.prepare(`INSERT INTO investment_transactions (id, account_id, security_id, date, type, subtype, quantity, amount_cents, updated_at, source)
+    VALUES ('rec', 'brk', 'sx', '2025-01-03', 'transfer', 'receive', 1.0001, 0, 'x', 'broker'),
+           ('split', 'brk', 'sx', '2025-06-02', 'split', NULL, 1.0001, 0, 'x', 'broker')`).run();
+  const entry = { accountId: 'brk', securityId: 'sx', acquiredOn: '2024-12-05', quantity: 1.00008, costCents: 12100, receivedId: 'rec' };
+  assert.equal((await send('POST', '/v1/tax/lots', entry)).statusCode, 201);
+  const { lots } = buildLots(db, AS_OF);
+  assert.equal(planSale(lots, 'fifo', 'brk', 'sx', 2.00016).blocked, null);
+  assert.deepEqual(lots.map((l) => [l.quantity, l.costCents]), [[2.00016, 12100]]);
+  db.prepare('UPDATE holdings SET quantity = 2.00018').run();
+  assert.deepEqual(buildLots(db, AS_OF).lots.map((l) => l.quantity), [2.00018]);
+  sell(db, 'brk', 'sx', '2025-09-01', 2.00018, 22000);
+  db.prepare('DELETE FROM holdings').run();
+  assert.deepEqual(buildLots(db, AS_OF).sales.map((s) => s.quantity), [2.00018]);
+});
+
+test('a rounded reverse split leaves a later receipt intact and the full position sellable', async () => {
+  const { db, send } = setup();
+  buy(db, 'brk', 'sx', '2025-01-02', 2, 20000);
+  holding(db, 'brk', 'sx', 1.666667, 30000);
+  db.prepare(`INSERT INTO investment_transactions (id, account_id, security_id, date, type, subtype, quantity, amount_cents, updated_at, source)
+    VALUES ('split', 'brk', 'sx', '2025-06-02', 'split', NULL, -1.3333, 0, 'x', 'broker'),
+           ('rec', 'brk', 'sx', '2025-07-01', 'transfer', 'receive', 1, 0, 'x', 'broker')`).run();
+  const entry = { accountId: 'brk', securityId: 'sx', acquiredOn: '2024-12-05', quantity: 1, costCents: 10000, receivedId: 'rec' };
+  const receipt = await send('POST', '/v1/tax/lots', entry);
+  assert.equal(receipt.statusCode, 201);
+  const { lots } = buildLots(db, AS_OF);
+  assert.equal(planSale(lots, 'fifo', 'brk', 'sx', 1.666667).blocked, null);
+  assert.equal(planSale(lots, 'specific', 'brk', 'sx', 1, [receipt.json().id]).blocked, null);
+  assert.deepEqual(lots.map((l) => [l.status, l.quantity, l.costCents]), [['entered', 1, 10000], ['known', 0.666667, 20000]]);
+});
+
+for (const [bought, cost, split, sold, reported, held] of [
+  [2, 2_000_000, 2, 4, 1.0001, 1.00014],
+  [2, 2_000_000, 2, 4, 1.0001, 1.00006],
+  [2, 20000, -1.3333, 0.6667, 1.0001, 1.00006],
+  [10, 10000, 10, 20, 1.0001, 1.00012],
+  [2, 20000, -1, 1, 0.1234, 0.12344],
+  [10, 10000, 0, 10, 1.0001, 1.00012],
+] as const) {
+  test(`a receipt of ${held} shares keeps its rounding after a ${sold}-share sell-out`, () => {
+    const { db } = setup();
+    buy(db, 'brk', 'sx', '2025-01-02', bought, cost);
+    sell(db, 'brk', 'sx', '2025-06-10', sold, cost);
+    holding(db, 'brk', 'sx', held, 10000);
+    db.prepare(`INSERT INTO investment_transactions (id, account_id, security_id, date, type, subtype, quantity, amount_cents, updated_at, source)
+      VALUES ('split', 'brk', 'sx', ?, 'split', NULL, ?, 0, 'x', 'broker'),
+             ('rec', 'brk', 'sx', '2025-07-01', 'transfer', 'receive', ?, 0, 'x', 'broker')`).run(split ? '2025-06-02' : '2025-07-01', split, reported);
+    db.prepare(`INSERT INTO lot_entries (id, account_id, security_id, acquired_on, quantity, cost_cents, received_id)
+      VALUES ('entry', 'brk', 'sx', '2024-12-05', ?, 10000, 'rec')`).run(reported);
+    const { lots, sales } = buildLots(db, AS_OF);
+    assert.deepEqual(sales.map((s) => [s.quantity, s.costCents]), [[sold, cost]]);
+    assert.deepEqual(lots.map((l) => [l.status, l.quantity, l.costCents]), [['entered', held, 10000]]);
+    assert.equal(planSale(lots, 'specific', 'brk', 'sx', held, ['entry']).blocked, null);
+  });
+}
+
+test('a received remainder of exactly 0.0001 shares still accepts a final lot', async () => {
+  const { db, send } = setup();
+  holding(db, 'brk', 'sx', 1.0001, 12101);
+  db.prepare(`INSERT INTO investment_transactions (id, account_id, security_id, date, type, subtype, quantity, amount_cents, updated_at, source)
+    VALUES ('rec', 'brk', 'sx', '2025-01-03', 'transfer', 'receive', 1.0001, 0, 'x', 'broker')`).run();
+  const entry = { accountId: 'brk', securityId: 'sx', acquiredOn: '2024-12-05', receivedId: 'rec' };
+  for (const [quantity, costCents] of [[1, 12100], [0.0001, 1]]) {
+    assert.equal((await send('POST', '/v1/tax/lots', { ...entry, quantity, costCents })).statusCode, 201);
+  }
+  assert.deepEqual(buildLots(db, AS_OF).lots.map((l) => l.status), ['entered', 'entered']);
 });
 
 test('planSale blocks when any taken lot is unverified', () => {
@@ -356,6 +613,41 @@ test('basisMatched tells a method that reproduces the basis from FIFO by default
   holding(db, 'brk2', 'sy', 10, 55555);
   const r = buildLots(db, AS_OF);
   assert.deepEqual([r.methods.brk, r.basisMatched.brk, r.methods.brk2, r.inferred.brk2, r.basisMatched.brk2], ['hifo', true, 'fifo', true, false]);
+  assert.deepEqual(r.basisUnavailable, { brk: false, brk2: false, roth: true });
+});
+
+test('only clean positions contribute to method inference when another holding is mismatched', () => {
+  const { db } = setup();
+  security(db, 'Quill', 'SYNQ');
+  buy(db, 'brk', 'Quill', '2024-03-01', 2, 20000);
+  holding(db, 'brk', 'Quill', 1, 10000);
+  const alone = buildLots(db, AS_OF);
+  assert.deepEqual([alone.methods.brk, alone.basisMatched.brk, alone.basisUnavailable.brk], ['fifo', false, true]);
+  twoLotsOneSale(db, 80000);
+  const both = buildLots(db, AS_OF);
+  assert.deepEqual([both.methods.brk, both.basisMatched.brk, both.basisUnavailable.brk], ['hifo', true, false]);
+});
+
+test('lots omit the optional basis flag when every account has usable basis', () => {
+  const { db } = setup();
+  twoLotsOneSale(db, 80000);
+  buy(db, 'roth', 'sx', '2024-01-10', 1, 10000);
+  holding(db, 'roth', 'sx', 1, 10000);
+  assert.ok(!('basisUnavailable' in lotsView(buildLots(db, AS_OF))));
+});
+
+test('FIFO defaults without a basis match when every holding lacks a broker basis or has unverified shares', () => {
+  const { db } = setup();
+  buy(db, 'brk', 'sx', '2024-03-01', 10, 100000);
+  holding(db, 'brk', 'sx', 10, null);
+  security(db, 'Quill', 'SYNQ');
+  holding(db, 'brk', 'Quill', 2, 20000);
+  const view = () => TaxLots.parse(lotsView(buildLots(db, AS_OF)));
+  const r = view();
+  assert.deepEqual([r.methods.brk, r.inferred.brk, r.basisMatched.brk, r.basisUnavailable?.brk], ['fifo', true, false, true]);
+  buy(db, 'brk', 'Quill', '2024-03-01', 2, 20000);
+  const known = view();
+  assert.deepEqual([known.basisMatched.brk, known.basisUnavailable?.brk], [true, false]);
 });
 
 test('planSale: a lot chosen twice blocks; FIFO goes by the buy date, not a wash-tacked one', () => {

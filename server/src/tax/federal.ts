@@ -22,12 +22,12 @@ export type FederalInput = {
   assumptions?: Partial<Record<'wagesCents' | 'ordinaryDividendsCents' | 'withheldCents' | 'priorYearTaxCents', string>>;
 };
 
-const DEFAULT_SOURCES: Record<Exclude<keyof FederalInput, 'sources' | 'assumptions'> | 'figures', string> = {
-  filingStatus: 'profile', claimable: 'profile', fullTimeStudent: 'profile', wagesCents: 'pay stubs', interestCents: 'investment income and bank interest',
+const DEFAULT_SOURCES = {
+  wagesCents: 'pay stubs', interestCents: 'investment income and bank interest',
   ordinaryDividendsCents: 'investment income', qualifiedDividendsCents: 'investment income', sales: 'investment sales', capitalGainDistributionsCents: 'investment income',
-  carryover: 'carryover from prior-year return', studentLoanInterestCents: 'owner input: student loan interest', k401PreTaxCents: 'pay stubs',
-  tuitionCents: 'owner input: tuition', scholarshipsCents: 'owner input: scholarships', aotcYearsUsed: 'prior returns', withheldCents: 'pay stubs',
-  priorYearTaxCents: 'prior-year return', priorYearAgiCents: 'prior-year return', figures: 'IRS published figures',
+  carryover: 'carryover from prior-year return', studentLoanInterestCents: 'owner input: student loan interest',
+  tuitionCents: 'owner input: tuition', scholarshipsCents: 'owner input: scholarships', withheldCents: 'pay stubs',
+  priorYearTaxCents: 'prior-year return', figures: 'IRS published figures',
 };
 
 // Statutory, not indexed: 110% safe harbor above $150,000 prior AGI ($75,000 separate), no penalty when under $1,000 is owed; NIIT and additional Medicare tax start at $200,000 ($250,000 joint,
@@ -83,8 +83,8 @@ export function computeFederal(input: FederalInput, f: FederalFigures): ReturnRe
   const gains = (term: Sale['term']) => taxable.filter((s) => s.term === term).reduce((sum, s) => sum + s.proceedsCents - s.costCents + s.washDisallowedCents, 0);
   const short = gains('short') - input.carryover.shortCents;
   const long = gains('long') + distributions - input.carryover.longCents;
-  const lossDeduction = Math.min(Math.max(0, -(short + long)), f.capitalLossLimit);
-  const capitalGain = short + long >= 0 ? short + long : -lossDeduction;
+  const capitalGain = Math.max(short + long, -f.capitalLossLimit);
+  const lossDeduction = Math.max(0, -capitalGain);
   const capitalSource = `${src.sales}; ${src.carryover}`;
   if (distributions) add('capitalGainDistributions', 'Capital gain distributions (in long-term below)', distributions, src.capitalGainDistributionsCents);
   if (taxable.length || distributions || input.carryover.shortCents || input.carryover.longCents) {
@@ -92,17 +92,19 @@ export function computeFederal(input: FederalInput, f: FederalFigures): ReturnRe
     add('longTermNet', 'Net long-term gain or loss', long, capitalSource);
     add('capitalGain', 'Capital gain or (loss)', capitalGain, capitalSource,
       unknown > 0 && `${unknown} sale${unknown === 1 ? '' : 's'} of shares bought before the trade history: cost unknown, counted as no gain`,
-      short + long < 0 && -(short + long) > lossDeduction && 'Loss above the yearly limit carries to next year');
+      short + long < capitalGain && 'Loss above the yearly limit carries to next year');
   }
 
   // Adjustments and AGI
   const totalIncome = wages + scholarshipIncome + input.interestCents + input.ordinaryDividendsCents + capitalGain;
-  const studentLoan = input.claimable ? 0 : Math.min(input.studentLoanInterestCents, f.studentLoanInterest.max) * kept(totalIncome, f.studentLoanInterest.phaseOut[status]);
+  const [from, to] = f.studentLoanInterest.phaseOut[status];
+  const interest = Math.min(input.studentLoanInterestCents, f.studentLoanInterest.max);
+  const studentLoan = input.claimable ? 0 : Math.round(interest * Math.min(to - from, Math.max(0, to - totalIncome)) / (to - from));
   if (input.studentLoanInterestCents) {
     add('studentLoanInterest', 'Student loan interest deduction', -studentLoan, src.studentLoanInterestCents,
       input.claimable && 'Claimable as a dependent: student loan interest not deductible');
   }
-  const agi = totalIncome - Math.round(studentLoan);
+  const agi = totalIncome - studentLoan;
   add('agi', 'Adjusted gross income', agi, 'calculated');
 
   const base = input.filingStatus === 'head_of_household' ? f.standardDeduction.headOfHousehold : f.standardDeduction[status];
