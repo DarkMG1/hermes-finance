@@ -27,6 +27,13 @@ private func plain(_ text: AttributedString) -> String { String(text.characters)
     guard blocks.count == 3, case .table(let a) = blocks[0], case .table(let b) = blocks[2] else { Issue.record("\(blocks)"); return }
     #expect(a.map { $0.map(plain) } == [["A"], ["1"]] && b.map { $0.map(plain) } == [["B"], ["2"]])
 }
+
+@Test func markdownTableKeepsInlineStylesAndSparseRowsBetweenParagraphs() {
+    let blocks = MarkdownBlock.parse("XA\n\n| XA | XB |\n|---|---|\n| **Synthetic Quill** | |\n| | 💵 |\n\nXB")
+    guard blocks.count == 3, case .table(let rows) = blocks[1] else { Issue.record("\(blocks)"); return }
+    #expect(rows.map { $0.map(plain) } == [["XA", "XB"], ["Synthetic Quill", ""], ["", "💵"]])
+    #expect(rows[1][0].runs.contains { $0.inlinePresentationIntent == .stronglyEmphasized })
+}
 @Test func emptyTableCellsKeepTheirColumns() {
     let blocks = MarkdownBlock.parse("| A | B | C |\n|---|---|---|\n|  | m | z |\n| x |  |  |\n| p | | w |")
     guard blocks.count == 1, case .table(let rows) = blocks[0] else { Issue.record("\(blocks)"); return }

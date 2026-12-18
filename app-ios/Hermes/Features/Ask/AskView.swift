@@ -5,6 +5,7 @@ import SwiftUI
 struct AskView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.askProfileUnlocked) private var profileUnlocked
+    @State private var reads = ChatReads()
     @State private var chats: [ChatSummary]?
     @State private var error: String?
     @State private var outdated = false
@@ -94,20 +95,21 @@ struct AskView: View {
     private func load() async {
         guard let client = model.client else { return }
         do {
-            chats = try await client.chats(profileUnlocked: profileUnlocked.wrappedValue).chats
+            let list = try await reads.load(unlocked: { profileUnlocked.wrappedValue }, fetch: { try await client.chats(profileUnlocked: $0) })
+            guard let list else { return }
+            chats = list.chats
             error = nil
             outdated = false
         } catch ClientError.api(404, _) {
             outdated = true
         } catch {
-            guard !Task.isCancelled else { return }
             self.error = errorMessage(error)
         }
     }
 
     private func rename(_ chat: ChatSummary) async {
         do {
-            try await model.client?.renameChat(id: chat.id, title: String(newTitle.trimmingCharacters(in: .whitespaces).prefix(60)))
+            try await model.client?.renameChat(id: chat.id, title: newTitle)
             await load()
         } catch {
             self.error = errorMessage(error)

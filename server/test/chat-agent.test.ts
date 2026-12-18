@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { answer, MAX_ANSWER_MICROS, MAX_PAUSES, MAX_ROUNDS, type ChatEvent } from '../src/chat/agent.ts';
-import { addUserMessage, createChat, dropFailedTail, getChat, LOCKED_NOTE, replay, saveAssistant, startAssistant } from '../src/chat/store.ts';
+import { addUserMessage, createChat, dropFailedTail, getChat, LOCKED_NOTE, renameChat, replay, saveAssistant, startAssistant } from '../src/chat/store.ts';
 import { PROFILE_TOOLS } from '../src/chat/labels.ts';
 import { runTool } from '../src/chat/tools.ts';
 import { toolLabel } from '../src/chat/labels.ts';
@@ -213,6 +213,61 @@ test('abort keeps partial text as stopped', async () => {
   assert.deepEqual(replay(s.db, s.chatId).at(-1), { role: 'assistant', content: [{ type: 'text', text: 'You spent ' }] });
 });
 
+test('Stop during a resumed search keeps one assistant message and the next question works', async () => {
+  const s = setup([[start(), ...search(0, 'srv', 'Synthetic Quill'), ...end('pause_turn')],
+    [start(), ...text(0, 'Synthetic Wren', '…'), ...end('end_turn')], [start(), ...text(0, 'Synthetic Fern'), ...end('end_turn')]]);
+  s.fake.fail = { round: 1, event: 3, code: 'ABORTED' };
+  await s.run();
+  const turn = JSON.parse(s.db.prepare('SELECT content_json FROM chat_messages WHERE id = ?').pluck().get(s.assistantId) as string);
+  addUserMessage(s.db, s.chatId, 'c2', 'Synthetic Moss', NOW);
+  await answer(s.deps, s.chatId, startAssistant(s.db, s.chatId, NOW), () => {}, new AbortController().signal);
+  assert.deepEqual(getChat(s.db, s.chatId)!.messages.map((m) => m.status), ['done', 'stopped', 'done', 'done']);
+  assert.equal(turn.length, 1);
+  assert.deepEqual(turn[0].content.map((b: Ev) => b.type), ['server_tool_use', 'web_search_tool_result', 'text']);
+});
+
+test('blank blocks never add live text missing from the saved answer', async () => {
+  const s = setup([[start(), ...text(0, ' ', '\n'), ...text(1, '  ', 'Synthetic Quill'), ...text(2, '\n'),
+    ...text(3, 'Synthetic Wren', ' '), ...end('end_turn')]]);
+  await s.run();
+  const live = s.events.map((e) => e.type === 'text' ? e.text : '').join('');
+  assert.equal(live, getChat(s.db, s.chatId)!.messages[1]!.text);
+  assert.equal(live, '  Synthetic Quill\n\nSynthetic Wren ');
+});
+
+test('non-object tool inputs are refused without breaking saved chats or sending arrays to the app', async () => {
+  for (const input of [null, [], 'Synthetic Quill']) {
+    const s = setup([[start(), ...tool(0, 'tu1', 'profile', input), ...end('tool_use')], [start(), ...text(0, 'Synthetic Fern'), ...end('end_turn')]]);
+    await s.run();
+    const saved = getChat(s.db, s.chatId, true)!.messages[1]!;
+    assert.equal(saved.status, 'done');
+    assert.equal(saved.profileLocked, undefined);
+    assert.deepEqual(saved.tools[0]!.input, {});
+    assert.deepEqual(s.events[0], { type: 'tool', name: 'profile', label: 'About me', input: {} });
+    assert.equal((lastMessage(s.fake.requests[1]!).content as { is_error: boolean }[])[0]!.is_error, true);
+  }
+});
+
+test('malformed JSON never runs a tool with default arguments', async () => {
+  const call = tool(0, 'tu1', 'profile', {});
+  call[1]!.delta = { type: 'input_json_delta', partial_json: '{' };
+  const s = setup([[start(), ...call, ...end('tool_use')], [start(), ...text(0, 'Synthetic Quill'), ...end('end_turn')]]);
+  await s.run();
+  assert.equal((lastMessage(s.fake.requests[1]!).content as { is_error: boolean }[])[0]!.is_error, true);
+  assert.equal(getChat(s.db, s.chatId, true)!.messages[1]!.profileLocked, undefined);
+});
+
+test('an older malformed tool input stays readable and replayable as an object', () => {
+  const { db, chatId, assistantId } = setup([]);
+  saveAssistant(db, assistantId, [
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu', name: 'accounts', input: [] }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu', is_error: true, content: '{}' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'Synthetic Wren' }] },
+  ], 'done', null);
+  assert.deepEqual(getChat(db, chatId)!.messages[1]!.tools[0]!.input, {});
+  assert.deepEqual((replay(db, chatId)[1]!.content as Ev[])[0]!.input, {});
+});
+
 test('stopped turn with dangling tool_use replays valid', () => {
   const { db, chatId, assistantId } = setup([]);
   const use = { type: 'tool_use', id: 'tu1', name: 'accounts', input: {} };
@@ -302,6 +357,63 @@ test('title is the first message cut to 60 characters', () => {
   const { db, chatId } = setup([], long);
   addUserMessage(db, chatId, 'c2', 'Second question', NOW);
   assert.equal(getChat(db, chatId)!.title, 'x'.repeat(60));
+});
+
+test('title and title prompt cut before a split Unicode character', async () => {
+  const question = 'x'.repeat(59) + '💵' + 'y'.repeat(938) + '💵';
+  const s = setup([[start(), ...text(0, 'x'.repeat(499) + '💵'), ...end('end_turn')]], question);
+  assert.equal(getChat(s.db, s.chatId)!.title, 'x'.repeat(59));
+  s.fake.reply = titled('y'.repeat(59) + '💵');
+  await s.run();
+  await settle();
+  assert.equal(getChat(s.db, s.chatId)!.title, 'y'.repeat(59));
+  assert.ok((s.fake.messageRequests[0]!.body.messages as { content: string }[])[0]!.content.isWellFormed());
+});
+
+test('question and generated titles fit whole graphemes into 60 UTF-16 units', async () => {
+  const base = 'x'.repeat(58);
+  const s = setup([[start(), ...text(0, 'Synthetic Quill'), ...end('end_turn')]], base + '🇺🇸');
+  assert.equal(getChat(s.db, s.chatId)!.title, base);
+  s.fake.reply = titled(base + 'x' + 'e\u0301');
+  await s.run();
+  await settle();
+  assert.equal(getChat(s.db, s.chatId)!.title, base + 'x');
+  const fits = setup([], base + '💵x');
+  assert.equal(getChat(fits.db, fits.chatId)!.title, base + '💵');
+});
+
+test('replacing a failed first question clears a legacy title split at a surrogate', () => {
+  const question = 'x'.repeat(59) + '💵';
+  const { db, chatId, assistantId } = setup([], question);
+  renameChat(db, chatId, question.slice(0, 60));
+  assert.equal(getChat(db, chatId)!.title, 'x'.repeat(59) + '�');
+  saveAssistant(db, assistantId, [], 'failed', 'HTTP_500');
+  dropFailedTail(db, chatId);
+  addUserMessage(db, chatId, 'c2', 'Synthetic Wren', NOW);
+  assert.equal(getChat(db, chatId)!.title, 'Synthetic Wren');
+});
+
+test('the next answer can name a stopped chat with a legacy title but never a similar rename', async () => {
+  const base = 'x'.repeat(59);
+  for (const suffix of ['�', 'y']) {
+    const s = setup([[start(), ...text(0, 'Synthetic Moss'), ...end('end_turn')]], base + '💵');
+    renameChat(s.db, s.chatId, base + suffix);
+    saveAssistant(s.db, s.assistantId, [], 'stopped', null);
+    addUserMessage(s.db, s.chatId, 'c2', 'Synthetic Wren', NOW);
+    s.fake.reply = titled('Synthetic Fern');
+    await answer(s.deps, s.chatId, startAssistant(s.db, s.chatId, NOW), () => {}, new AbortController().signal);
+    await settle();
+    assert.equal(getChat(s.db, s.chatId)!.title, suffix === '�' ? 'Synthetic Fern' : base + suffix);
+  }
+});
+
+test('old stopped searches with separate partial text replay as one assistant message', () => {
+  const { db, chatId, assistantId } = setup([]);
+  saveAssistant(db, assistantId, [
+    { role: 'assistant', content: [{ type: 'server_tool_use', id: 'srv', name: 'web_search', input: {} }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'Synthetic Quill' }] },
+  ], 'stopped', null);
+  assert.deepEqual(replay(db, chatId).slice(1), [{ role: 'assistant', content: [{ type: 'text', text: 'Synthetic Quill' }] }]);
 });
 
 const settle = () => new Promise((r) => setImmediate(r));
@@ -487,6 +599,20 @@ const search = (i: number, id: string, query: string): Ev[] => [
 ];
 const searched = (searches: number): Ev[] => [{ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 50, server_tool_use: { web_search_requests: searches } } },
   { type: 'message_stop' }];
+
+test('Stop keeps a completed search beside its cited text and drops the unanswered search on replay', async () => {
+  const citation = { type: 'web_search_result_location', cited_text: 'Synthetic Quill' };
+  const round = [start(), ...search(0, 's1', 'Synthetic Quill'), ...text(2, 'Synthetic Wren').slice(0, 2),
+    { type: 'content_block_delta', index: 2, delta: { type: 'citations_delta', citation } }, { type: 'content_block_stop', index: 2 },
+    ...search(3, 's2', 'Synthetic Fern')];
+  const s = setup([round]);
+  s.fake.fail = { round: 0, event: round.length - 2, code: 'ABORTED' };
+  await s.run();
+  assert.deepEqual(getChat(s.db, s.chatId)!.messages[1]!.tools.map((t) => t.input.query), ['Synthetic Quill']);
+  const blocks = replay(s.db, s.chatId)[1]!.content as Ev[];
+  assert.deepEqual(blocks.map((b) => b.type), ['server_tool_use', 'web_search_tool_result', 'text']);
+  assert.deepEqual(blocks[2]!.citations, [citation]);
+});
 
 test('a web search runs on the server: its line shows, its blocks and the cited text are kept for replay, and it costs a cent', async () => {
   const cited = { type: 'web_search_result_location', url: 'https://example.com/limits', cited_text: 'The limit is $7,500.' };

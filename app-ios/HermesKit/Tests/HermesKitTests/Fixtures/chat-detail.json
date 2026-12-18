@@ -10,6 +10,7 @@
       "status": "done",
       "errorCode": null,
       "createdAt": "2026-03-15T12:00:00.000Z",
+      "clientId": "fixture-send",
       "text": "How much did I spend on food?",
       "tools": []
     },
