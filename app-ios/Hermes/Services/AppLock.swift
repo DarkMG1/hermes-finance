@@ -14,9 +14,14 @@ final class AppLock {
     private var launched = false
     private var backgroundedAt: ContinuousClock.Instant?
     private var authenticating = false
+    private var promptOnReturn = false
     private var hasToken = false
     private var isActive = false
-    /// Bumped on every background and every new lock, so a Face ID result that arrives later can't unlock.
+    private(set) var testModeUntil: ContinuousClock.Instant?
+    private var testToken: String?
+    private var testModeTask: Task<Void, Never>?
+    var testModeOn: Bool { testModeUntil.map { ContinuousClock.now < $0 } ?? false }
+    /// A late Face ID result cannot survive a background, lock or disconnect.
     private var generation = 0
     /// `generation` when Connect was tapped, and the enrolled faces then: a change to them before the connection completes voids it.
     private var connectGeneration: Int?
@@ -26,8 +31,9 @@ final class AppLock {
     private var failedReads = 0
     private static let readFailure = "Couldn't read the server token. Try again."
     private static let tokenFaces = "faceIDTokenFaces"
+    private let isConnected: @MainActor () -> Bool
     private let onToken: @MainActor (String?) -> Void
-    private let onFacesChanged: @MainActor () -> Void
+    let onFacesChanged: @MainActor () -> Void
     private let onSignOut: @MainActor () -> Void
 
     /// The financial profile is unlocked: any return from the background asks for Face ID, so it can keep what's open.
@@ -40,8 +46,9 @@ final class AppLock {
     /// Face ID opened the app a moment ago, for something sent to it: what that opens needn't ask again.
     var justUnlocked: Bool { unlockedAt.map { ContinuousClock.now - $0 < .seconds(5) } ?? false }
 
-    init(onToken: @escaping @MainActor (String?) -> Void, onSignOut: @escaping @MainActor () -> Void,
-         onFacesChanged: @escaping @MainActor () -> Void) {
+    init(isConnected: @escaping @MainActor () -> Bool, onToken: @escaping @MainActor (String?) -> Void,
+         onSignOut: @escaping @MainActor () -> Void, onFacesChanged: @escaping @MainActor () -> Void) {
+        self.isConnected = isConnected
         self.onToken = onToken
         self.onSignOut = onSignOut
         self.onFacesChanged = onFacesChanged
@@ -134,11 +141,49 @@ final class AppLock {
         return .confirmed(token: plain)
     }
 
+    func startTestMode() async -> OwnerCheck {
+        let started = generation
+        let result = await Self.confirmOwner(reason: "Start device test mode")
+        guard generation == started, isConnected(), !locked, testModeUntil == nil else { return .failed(nil) }
+        guard case .confirmed(let token) = result else { return result }
+        let deadline = ContinuousClock.now + .seconds(15 * 60)
+        testToken = token
+        testModeUntil = deadline
+        cover.showBanner(until: deadline)
+        testModeTask = Task { [weak self] in
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            if !Task.isCancelled { self?.endTestMode() }
+        }
+        return result
+    }
+
+    func endTestMode() {
+        guard testModeUntil != nil else { return }
+        testModeTask?.cancel()
+        testModeTask = nil
+        testToken = nil
+        testModeUntil = nil
+        cover.hideBanner()
+        UserDefaults.standard.set(true, forKey: "hideBalances")
+        if isConnected() { lock() }
+    }
+
+    func didDisconnect() {
+        generation += 1
+        endTestMode()
+    }
+
     /// A Face ID check started inside the app (Show balances). The prompt makes the scene inactive, which shows the privacy cover;
     /// hide it as soon as Face ID answers, as an unlock does, instead of after the prompt's dismiss animation.
     func confirmOwnerInApp(reason: String) async -> OwnerCheck {
         let started = generation
-        let result = await Self.confirmOwner(reason: reason)
+        let result: OwnerCheck
+        if let testToken {
+            guard testModeOn, isActive else { return .failed(nil) }
+            result = .confirmed(token: testToken)
+        } else {
+            result = await Self.confirmOwner(reason: reason)
+        }
         // backgrounded or locked since the prompt: phaseChanged owns the cover, and a late success must not show balances again
         guard generation == started else { return .failed(nil) }
         if !locked { cover.hide() }
@@ -210,13 +255,17 @@ final class AppLock {
         hasToken = false
         onToken(nil)
         showLocked()
-        authenticate()
+        promptOnReturn = !isActive
+        if isActive { authenticate() }
     }
 
-    func phaseChanged(to phase: ScenePhase, enabled: Bool, connected: Bool) {
+    func phaseChanged(to phase: ScenePhase, enabled: Bool) {
         isActive = phase == .active
-        if phase == .background { generation += 1 }
-        guard connected else {
+        if phase == .background {
+            generation += 1
+            backgroundedAt = backgroundedAt ?? .now
+        }
+        guard isConnected() else {
             // not connected: nothing to lock; didConnect locks once the Connect screen succeeds.
             // `launched` stays as is: a connection loaded at a later .active (prewarm while locked) still gets the launch lock
             locked = false
@@ -224,21 +273,28 @@ final class AppLock {
             if phase == .active { cover.hide() } else { cover.show(locked: false, message: nil) {} }
             return
         }
+        let testing = testModeOn
+        if testModeUntil != nil && !testing {
+            backgroundedAt = nil
+            endTestMode()
+            return
+        }
         switch phase {
-        case .background:
-            if backgroundedAt == nil { backgroundedAt = ContinuousClock.now }
-            cover.show(locked: locked, message: failure, signOut: signOut) { [weak self] in self?.authenticate() }
-        case .inactive:
+        case .background, .inactive:
             cover.show(locked: locked, message: failure, signOut: signOut) { [weak self] in self?.authenticate() }
         case .active:
             // the Face ID prompt itself makes the app inactive then active again: that return has no backgroundedAt, so it never re-prompts
             let due = !launched || backgroundedAt != nil
             let awayFor = launched ? backgroundedAt.map { Self.seconds(ContinuousClock.now - $0) } : nil
             let shouldLock = due && Self.hasBiometricHardware
-                && LockPolicy.shouldLock(enabled: enabled, awayFor: awayFor, profileOpen: keepsOpen, hasToken: hasToken)
+                && LockPolicy.shouldLock(enabled: enabled, awayFor: awayFor, profileOpen: keepsOpen, hasToken: hasToken, testMode: testing)
             launched = true
             backgroundedAt = nil
-            if shouldLock {
+            if locked && promptOnReturn {
+                promptOnReturn = false
+                showLocked()
+                authenticate()
+            } else if shouldLock {
                 lock()
             } else if locked && (enabled || keepsOpen || !hasToken) {
                 showLocked()

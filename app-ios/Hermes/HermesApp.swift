@@ -26,10 +26,10 @@ struct HermesApp: App {
     init() {
         let model = AppModel()
         _model = State(initialValue: model)
-        _lock = State(initialValue: AppLock(onToken: model.setToken, onSignOut: model.disconnect) {
+        _lock = State(initialValue: AppLock(isConnected: { model.reader != nil }, onToken: model.setToken, onSignOut: model.disconnect, onFacesChanged: {
             UserDefaults.standard.set(true, forKey: "faceIDChanged")
             model.disconnect()
-        })
+        }))
         // an x to clear a single-line text field (payee, account name, ...)
         UITextField.appearance().clearButtonMode = .whileEditing
         UserDefaults.standard.set(true, forKey: "hideBalances")
@@ -61,7 +61,7 @@ struct HermesApp: App {
                 await model.refreshReferenceData(coalescing: true)
             }
             .onChange(of: model.reader != nil) { _, connected in
-                if connected { lock.didConnect(enabled: AppLock.requireFaceID) }
+                if connected { lock.didConnect(enabled: AppLock.requireFaceID) } else { lock.didDisconnect() }
             }
             .onChange(of: scenePhase, initial: true) { _, phase in
                 // balances hide whenever Hermes leaves the screen; showing them again needs Face ID
@@ -79,7 +79,7 @@ struct HermesApp: App {
                     }
                 }
                 if phase == .active { Task { await model.receiptQueue.retryAll(client: model.client) } }
-                lock.phaseChanged(to: phase, enabled: AppLock.requireFaceID, connected: model.reader != nil)
+                lock.phaseChanged(to: phase, enabled: AppLock.requireFaceID)
             }
         }
     }

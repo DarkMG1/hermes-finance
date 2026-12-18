@@ -24,6 +24,13 @@ import Testing
     #expect(LockPolicy.shouldLock(enabled: false, awayFor: 1, hasToken: false))
 }
 
+@Test func testModeNeverLocks() {
+    #expect(!LockPolicy.shouldLock(enabled: true, awayFor: 3600, testMode: true))
+    #expect(!LockPolicy.shouldLock(enabled: true, awayFor: nil, testMode: true))
+    #expect(!LockPolicy.shouldLock(enabled: false, awayFor: 1, profileOpen: true, testMode: true))
+    #expect(!LockPolicy.shouldLock(enabled: true, awayFor: 60, hasToken: false, testMode: true))
+}
+
 @Test func requestsWaitForTheNextUnlockAndFailOnceSignedOut() async throws {
     let session = SessionToken()
     let transport = FakeTransport([FakeTransport.json(200, "{}")])

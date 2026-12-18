@@ -5,9 +5,12 @@ import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
+    @Environment(AppLock.self) private var lock
     @Environment(\.webAuthenticationSession) private var webAuth
     @AppStorage("appearance") private var appearance = Appearance.system
     @State private var requireFaceID = AppLock.requireFaceID
+    @State private var startingTestMode = false
+    @State private var testModeError: String?
     @State private var banks: LoadState<[Bank]> = .loading
     @State private var linker = BankLinker()
     @State private var syncWrites = WriteGuard()
@@ -129,9 +132,7 @@ struct SettingsView: View {
                                     AppLock.requireFaceID = false
                                     requireFaceID = AppLock.requireFaceID
                                 case .failed: break
-                                case .facesChanged:
-                                    UserDefaults.standard.set(true, forKey: "faceIDChanged")
-                                    model.disconnect()
+                                case .facesChanged: lock.onFacesChanged()
                                 }
                             }
                         }
@@ -146,6 +147,35 @@ struct SettingsView: View {
                      : AppLock.hasBiometricHardware
                      ? "Face ID is unavailable right now. Hermes stays locked until it works again."
                      : "Set up Face ID in iOS Settings to lock Hermes.")
+            }
+            if AppLock.hasBiometricHardware {
+                Section {
+                    if let deadline = lock.testModeUntil {
+                        Button(action: lock.endTestMode) {
+                            TestModeCountdown(deadline: deadline) { Text("End test mode · \($0) left") }
+                        }
+                    } else {
+                        Button("Unlock for 15 minutes") {
+                            guard !startingTestMode else { return }
+                            startingTestMode = true
+                            Task {
+                                defer { startingTestMode = false }
+                                testModeError = nil
+                                switch await lock.startTestMode() {
+                                case .confirmed: break
+                                case .failed(let message): testModeError = message
+                                case .facesChanged: lock.onFacesChanged()
+                                }
+                            }
+                        }
+                        .disabled(startingTestMode || !AppLock.canUseFaceID)
+                    }
+                    InlineError(message: testModeError)
+                } header: {
+                    Text("Device test mode")
+                } footer: {
+                    Text("Face ID prompts inside Hermes pass for 15 minutes. Turning off Face ID still asks.")
+                }
             }
             Section("Appearance") {
                 Picker("Appearance", selection: $appearance) {
