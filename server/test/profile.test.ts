@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildApp } from '../src/app.ts';
 import { migrate, openDb } from '../src/db.ts';
-import { vestEvents } from '../src/profile.ts';
+import { payStubs, vestEvents } from '../src/profile.ts';
 import { applyPages } from '../src/sync/apply.ts';
 import type { SyncPage } from '../src/plaid/port.ts';
 import { txn } from './fake-plaid.ts';
@@ -50,6 +50,26 @@ test('About me rejects bad values with the field', async () => {
     assert.equal(r.json().field, field);
   }
   assert.equal((await send('PUT', '/v1/profile', { birthYear: 2026, retirementPct: 100, dependents: 20 })).statusCode, 200);
+});
+
+test('concurrent retries replay one job and independent edits merge without replaying over them', async () => {
+  const { send, get } = setup();
+  const create = () => send('POST', '/v1/jobs', { employer: 'Synthetic Quill', status: 'current', note: '✒️' }, 'one');
+  const [a, b] = await Promise.all([create(), create()]);
+  assert.deepEqual([a.statusCode, b.statusCode, b.json()], [201, 201, a.json()]);
+  const url = '/v1/jobs/' + a.json().id;
+  const edit = () => send('PATCH', url, { title: 'Synthetic Moss', paySchedule: 'monthly', payDays: [31] }, 'two');
+  const [first, second] = await Promise.all([edit(), send('PATCH', url, { state: 'XA', monthlyCents: 0 })]);
+  assert.deepEqual([first.statusCode, second.statusCode], [200, 200]);
+  assert.equal((await send('PATCH', url, { title: 'Synthetic Fern' }, 'two')).statusCode, 409);
+  assert.deepEqual((await edit()).json(), first.json());
+  const [j] = (await get('/v1/jobs')).json();
+  assert.deepEqual([j.note, j.title, j.state, j.monthlyCents, j.payDays], ['✒️', 'Synthetic Moss', 'XA', 0, [31]]);
+  assert.equal((await send('DELETE', url, undefined, 'three')).statusCode, 200);
+  assert.equal((await send('DELETE', url, undefined, 'three')).statusCode, 200);
+  assert.deepEqual((await get('/v1/jobs')).json(), []);
+  for (const path of ['/w4', '/state-w4/XA']) assert.equal((await send('PUT', url + path, { exempt: false })).statusCode, 404);
+  assert.equal((await send('POST', url + '/grants', { kind: 'rsu', shares: 1, grantDate: '2024-02-29', vestMonths: 1, vestEveryMonths: 1 })).statusCode, 404);
 });
 
 test('jobs: create, list, patch, validate status and dates, delete', async () => {
@@ -213,6 +233,15 @@ test('028 keeps AI usage rows, lets the profile reader record, and allows one pr
   assert.equal(db.prepare("SELECT id FROM ai_usage WHERE feature = 'profile'").pluck().get(), 3, 'new rows keep counting from the copied ids');
 });
 
+test('vesting on leap day counts a terminal cliff once and excludes the cutoff day', () => {
+  const g = { id: 'quill', shares: 1.5, valueCents: 1, grantDate: '2024-01-31', cliffMonths: 1, vestMonths: 1, vestEveryMonths: 1 };
+  assert.deepEqual(vestEvents(g, '2024-02-28', 4), [{ grantId: 'quill', date: '2024-02-29', shares: 1.5, valueCents: 1 }]);
+  assert.deepEqual(vestEvents(g, '2024-02-29', 4), []);
+  assert.deepEqual(vestEvents({ ...g, cliffMonths: 0, vestMonths: 3, shares: 3 }, '2024-02-29', 1).map((v) => v.date), ['2024-03-31']);
+  assert.deepEqual(vestEvents({ ...g, vestMonths: 3 }, '2024-01-31', 2).map((v) => [v.date, v.shares, v.valueCents]),
+    [['2024-03-31', 1, 0], ['2024-04-30', 0.5, 1]], 'the empty February cliff uses no slot and April gets the remainder');
+});
+
 test('vesting: 4-year RSU, 12-month cliff, quarterly after', () => {
   const g = { id: 'g1', kind: 'rsu', shares: 400, valueCents: null, strikeCents: null, grantDate: '2026-01-15', cliffMonths: 12, vestMonths: 48, vestEveryMonths: 3 };
   assert.deepEqual(vestEvents(g, '2026-01-15', 3).map((e) => [e.date, e.shares]), [['2027-01-15', 100], ['2027-04-15', 25], ['2027-07-15', 25]]);
@@ -267,6 +296,20 @@ const stub = { payDate: '2026-03-13', periodStart: '2026-02-28', periodEnd: '202
   socialSecurityCents: 24800, medicareCents: 5800, retirementCents: 24000, otherDeductionsCents: 400, netCents: 280000 };
 /** another stub with the same pay date and net, so not a duplicate */
 const twinStub = { ...stub, grossCents: 400001, federalCents: 50001 };
+
+test('year-to-date totals include earlier stubs only for the jobs and years in range', async () => {
+  const { send, db } = setup();
+  const job = (await send('POST', '/v1/jobs', { employer: 'Synthetic Wren', status: 'past' })).json().id;
+  for (const [jobId, payDate, grossCents] of [[job, '2023-12-31', 1], [job, '2024-01-01', 2], [job, '2024-02-29', 4],
+    [null, '2024-02-29', 8], [job, '2024-03-01', 16], [null, '2022-01-01', 32]] as const) {
+    await send('POST', '/v1/pay-stubs', { jobId, payDate, grossCents, netCents: grossCents });
+  }
+  const q = { from: '2023-12-31', to: '2024-02-29' };
+  const { stubs, ytd } = payStubs(db, q);
+  assert.deepEqual(stubs.map((s) => s.payDate), ['2024-02-29', '2024-02-29', '2024-01-01', '2023-12-31']);
+  assert.deepEqual(ytd.map((s) => [s.year, s.jobId, s.grossCents]), [[2023, job, 1], [2024, null, 8], [2024, job, 6]]);
+  assert.deepEqual(payStubs(db, { ...q, jobId: job, from: q.to }).ytd.map((s) => s.netCents), [6]);
+});
 
 test('a job keeps the state it is worked in', async () => {
   const { send } = setup();
@@ -401,6 +444,15 @@ test('a job that has left asks whether its last stub is final while a check is s
   assert.deepEqual([after.stubAfterFinal, 'suggestFinalStubId' in after], [true, false]);
 });
 
+test('an older app echoing the same state and total keeps printed wages and other states', async () => {
+  const { send } = setup();
+  const states = [{ state: 'XA', withheldCents: 1, wagesCents: 20 }, { state: 'XB', withheldCents: 2, wagesCents: 30 }];
+  const s = (await send('POST', '/v1/pay-stubs', { payDate: '2024-02-29', grossCents: 50, stateCents: 3, states, netCents: 47 })).json();
+  const edited = await send('PATCH', `/v1/pay-stubs/${s.id}`, { state: 'XA', stateCents: 3, kind: 'final' });
+  assert.deepEqual(edited.json().states, states);
+  assert.deepEqual((await send('PATCH', `/v1/pay-stubs/${s.id}`, { states: null })).json().states, [{ state: 'XA', withheldCents: 3, wagesCents: null }]);
+});
+
 test('pay stub state lines: several states, the single fields from them, and older apps writing the single fields', async () => {
   const { send } = setup();
   const lines = [{ state: 'XA', withheldCents: 10000, wagesCents: null }, { state: 'XB', withheldCents: 5000, wagesCents: 150000 }];
@@ -465,6 +517,31 @@ test('pay stubs: create, validate the parts against net, patch, delete; the job 
   assert.equal((await send('DELETE', `/v1/pay-stubs/${s.id}`, undefined, 'd')).statusCode, 200);
   assert.equal((await send('DELETE', `/v1/pay-stubs/${s.id}`, undefined, 'd')).statusCode, 200);
   assert.equal((await send('DELETE', `/v1/pay-stubs/${s.id}`)).statusCode, 404);
+});
+
+test('matching orders exact deposits before every distinct pair and only one stub wins a link', async () => {
+  const { db, send, get } = setup();
+  seedAccount(db, { id: 'quill' });
+  const date = '2024-02-29';
+  for (const [id, amountCents] of Object.entries({ a: 1, b: 2, c: 3, d: 2, e: 4, f: 3, g: 2 })) seedTxn(db, { id, accountId: 'quill', date, amountCents });
+  const create = async (grossCents: number) => '/v1/pay-stubs/' + (await send('POST', '/v1/pay-stubs', { payDate: date, grossCents, netCents: 4 })).json().id;
+  const a = await create(4), b = await create(5);
+  assert.deepEqual((await get(a + '/matches')).json().suggestions, [['e'], ['a', 'c'], ['a', 'f'], ['b', 'd'], ['b', 'g'], ['d', 'g']]);
+  const results = await Promise.all([a, b].map((url) => send('PUT', url + '/link', { transactionIds: ['e'] })));
+  assert.deepEqual(results.map((r) => r.statusCode).sort(), [200, 409]);
+  assert.equal(results.find((r) => r.statusCode === 409)!.json().code, 'ALREADY_LINKED');
+});
+
+test('echoing net and pay date keeps a re-dated deposit until either value changes', async () => {
+  const { send, db } = setup();
+  seedAccount(db, { id: 'quill' });
+  const pay = { payDate: '2024-02-29', grossCents: 17, netCents: 17 };
+  seedTxn(db, { id: 'wren', accountId: 'quill', date: '2024-03-03', amountCents: 17 });
+  const url = `/v1/pay-stubs/${(await send('POST', '/v1/pay-stubs', pay)).json().id}`;
+  assert.equal((await send('PUT', url + '/link', { transactionIds: ['wren'] })).statusCode, 200);
+  db.prepare("UPDATE transactions SET date = '2024-03-04' WHERE id = 'wren'").run();
+  assert.deepEqual((await send('PATCH', url, { ...pay, kind: 'final' })).json().transactionIds, ['wren']);
+  assert.deepEqual((await send('PATCH', url, { netCents: 16 })).json().transactionIds, []);
 });
 
 test('stub matches: bank deposits within 3 days, at most the net, closest then newest, with singles and pairs that add up; never a deposit another stub holds', async () => {
@@ -578,6 +655,12 @@ test('a posted row another stub already holds keeps that stub, the pending side 
 test('Settings can check for the profile without loading it', async () => {
   const { get } = setup();
   assert.deepEqual((await get('/v1/profile/exists')).json(), { ok: true });
+});
+
+test('effective rate rounds exact half steps up at four places', async () => {
+  const { send, get } = setup();
+  await send('PUT', '/v1/tax-returns', { year: 2024, jurisdiction: 'federal', totalIncomeCents: 20000, totalTaxCents: 3 });
+  assert.equal((await get('/v1/tax-years')).json().years[0].effectiveRate, 0.0002);
 });
 
 test('tax forms and returns: CRUD, upsert by year and jurisdiction, tax years newest first with the federal effective rate', async () => {

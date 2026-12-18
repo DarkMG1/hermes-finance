@@ -20,6 +20,22 @@ import Testing
     #expect(try decode(LedgerTransaction.self, "transaction").payStub == nil)
 }
 
+@Test func effectiveRateRoundsOnceFromFederalCents() throws {
+    func rate(tax: Int, apiRate: Double = 0.1355) throws -> String? {
+        let json = """
+        {"year":2025,"forms":[],"effectiveRate":\(apiRate),"returns":[
+            {"id":"state","jurisdiction":"XA","totalTaxCents":800,"totalIncomeCents":20000},
+            {"id":"fed","jurisdiction":"federal","totalTaxCents":\(tax),"totalIncomeCents":20000}
+        ]}
+        """
+        return try JSONDecoder().decode(TaxYears.Year.self, from: Data(json.utf8)).effectiveRateText
+    }
+    #expect(try rate(tax: 2690, apiRate: 0.1345) == (0.135).formatted(.percent.precision(.fractionLength(1))))
+    // 13.545% and 13.55% have the same API rate but display as different tenths.
+    #expect(try rate(tax: 2709) == (0.135).formatted(.percent.precision(.fractionLength(1))))
+    #expect(try rate(tax: 2710) == (0.136).formatted(.percent.precision(.fractionLength(1))))
+}
+
 @Test func olderServerTransactionWithoutPayStubDecodes() throws {
     var json = try #require(JSONSerialization.jsonObject(with: fixture("transaction-pay-stub")) as? [String: Any])
     json.removeValue(forKey: "payStub")
@@ -248,6 +264,33 @@ import Testing
     json.removeValue(forKey: "claimedAsDependent")
     let old = try JSONDecoder().decode(Profile.self, from: JSONSerialization.data(withJSONObject: json))
     #expect(old.fullTimeStudent == nil && old.claimedAsDependent == nil)
+}
+
+@Test func stubReviewsInheritOnlyTheDocumentAndAlwaysHaveADraft() throws {
+    let json = #"{"kind":"pay_stub","documentId":"quill","recordId":"moss","saved":true,"draft":{},"#
+        + #""stubs":[{"draft":{}},{"draft":{},"saved":true,"recordId":"fern","uncertain":["kind"]}]}"#
+    let read = try JSONDecoder().decode(ProfileReadResult.self, from: Data(json.utf8))
+    #expect(read.reads.map(\.documentId) == ["quill", "quill"])
+    #expect(read.reads.map(\.recordId) == [nil, "fern"])
+    #expect(read.reads.map(\.saved) == [false, true])
+    #expect(read.reads.map(\.uncertain) == [[], ["kind"]])
+    for stubs in ["[]", "null"] {
+        let old = try JSONDecoder().decode(ProfileReadResult.self, from: Data(#"{"kind":"pay_stub","draft":{},"stubs":\#(stubs)}"#.utf8))
+        #expect(old.reads == [old])
+    }
+}
+
+@Test func keptPatchPreservesNestedLinesZeroAndExplicitClears() throws {
+    var original = PayStubBody()
+    original.jobId = "quill"
+    original.kind = "final"
+    var body = original
+    body.jobId = nil
+    body.stateLines = [StubStateLine(state: "XA", withheldCents: 0, wagesCents: 1_000_000_000)]
+    let patch = try edit(body, from: original, keepUnchanged: false)
+    #expect(try keeping(patch, nil) == patch)
+    #expect(try keeping(patch, "wren") == ["jobId": .null, "documentId": .string("wren"), "state": .string("XA"), "stateCents": .number(0),
+        "states": .array([.object(["state": .string("XA"), "withheldCents": .number(0), "wagesCents": .number(1_000_000_000)])])])
 }
 
 @Test func readsCarryTheirDocumentAndRecordAndAnOlderServerHasNeither() throws {

@@ -2,6 +2,24 @@ import Foundation
 import Testing
 @testable import HermesKit
 
+@Test func pageBudgetRejectsInvalidCountsBeforeEncoding() {
+    for count in [0, PageBudget.maxPages + 1, -1] {
+        #expect(PageBudget.fit(pages: count) { _, _, _ in Data([1]) } == nil)
+    }
+    #expect(PageBudget.fit(pages: 24) { _, _, _ in Data([1]) }?.count == 24)
+}
+
+@Test func pageBudgetIncludesEscapedBase64InTheReadRequest() async throws {
+    let pages = try #require(PageBudget.fit(pages: 1) { _, _, quality in
+        Data([0xff, 0xd8, 0xff, 0xe0]) + Data(repeating: 0x3f, count: quality == 0.7 ? 5_800_000 : 2_000_000)
+    })
+    let transport = FakeTransport([.success(HTTPResponse(status: 200, body: try fixture("profile-read-tax-return")))])
+    let client = APIClient(baseURL: testBase, token: "t", transport: transport)
+    _ = try await client.readProfileDocument(kind: .taxReturn, pages: pages)
+    let size = try #require(transport.requests.first?.body?.count)
+    #expect(size <= 8 * 1024 * 1024)
+}
+
 @Test func pageBudgetStepsDownUntilTheTotalFits() {
     var tried: [String] = []
     let pages = PageBudget.fit(pages: 8) { page, side, quality in
@@ -15,6 +33,11 @@ import Testing
     #expect(PageBudget.fit(pages: 1) { _, _, _ in Data(count: 5_900_001) } == nil)
     #expect(PageBudget.fit(pages: 2) { page, _, _ in page == 1 ? nil : Data(count: 10) } == nil)
     #expect(PageBudget.fit(pages: 2) { _, _, _ in Data(count: 2_950_000) }?.count == 2)
+}
+
+@Test func signedFieldTextCoversIntegerBounds() {
+    #expect(FieldText.cents(Int.max) == "92,233,720,368,547,758.07")
+    #expect(FieldText.cents(Int.min) == "-92,233,720,368,547,758.08")
 }
 
 @Test func fieldTextRoundTrips() {

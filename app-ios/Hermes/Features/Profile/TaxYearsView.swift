@@ -16,8 +16,8 @@ struct TaxYearsView: View {
                 }
                 ForEach(years, id: \.year) { year in
                     Section(String(year.year)) {
-                        if let rate = year.effectiveRate {
-                            LabeledContent("Effective rate", value: rate.formatted(.percent.precision(.fractionLength(1))))
+                        if let rate = year.effectiveRateText {
+                            LabeledContent("Effective rate", value: rate)
                         }
                         ForEach(year.returns) { r in
                             let place = r.jurisdiction == "federal" ? "Federal" : r.jurisdiction ?? "Return"

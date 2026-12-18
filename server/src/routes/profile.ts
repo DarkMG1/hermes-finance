@@ -29,6 +29,8 @@ const jobValues = (j: CreateJobBody) => [j.employer, j.title ?? null, j.status, 
   j.payDays ? JSON.stringify(j.payDays.toSorted((a, b) => a - b)) : null, j.reimburserPersonId ?? null];
 const grantValues = (g: GrantBody) => [g.kind, g.shares ?? null, g.valueCents ?? null, g.strikeCents ?? null, g.grantDate, g.cliffMonths ?? 0, g.vestMonths, g.vestEveryMonths];
 const assign = (cols: string[]) => cols.map((c) => `${c} = ?`).join(', ');
+const marks = (cols: string[]) => cols.map(() => '?').join(', ');
+const bit = (v: boolean | null | undefined) => (v == null ? null : Number(v));
 const pick = (o: object, keys: string[]) => Object.fromEntries(keys.map((k) => [k, (o as Record<string, unknown>)[k]]));
 const notFound = (what: string) => new ApiError(404, 'NOT_FOUND', `${what} not found`);
 const STUB_COLS = ['job_id', 'pay_date', 'period_start', 'period_end', 'gross_cents', 'federal_cents', 'state_cents', 'social_security_cents', 'medicare_cents',
@@ -40,37 +42,44 @@ const RETURN_COLS = ['year', 'jurisdiction', 'filing_status', 'wages_cents', 'to
 // left-out deduction lines and other pay are 0
 const stubValues = (s: PayStubBody) => [s.jobId ?? null, s.payDate, s.periodStart ?? null, s.periodEnd ?? null, s.grossCents, s.federalCents ?? 0, s.stateCents ?? 0,
   s.socialSecurityCents ?? 0, s.medicareCents ?? 0, s.retirementCents ?? 0, s.otherDeductionsCents ?? 0, s.otherPayCents ?? 0, s.netCents, s.ytdGrossCents ?? null,
-  stubLines(s)[0]?.state ?? s.state ?? null, s.kind ?? 'regular', s.reimbursementCents ?? null];
+  s.states?.[0]?.state ?? s.state ?? null, s.kind ?? 'regular', s.reimbursementCents ?? null];
 const formValues = (f: TaxFormBody) => [f.jobId ?? null, f.year, f.kind, f.payer, f.amountCents, f.federalWithheldCents ?? null, f.state ?? null,
   f.stateWithheldCents ?? null, f.ssWagesCents ?? null, f.medicareWagesCents ?? null];
 const returnValues = (t: TaxReturnBody) => [t.year, t.jurisdiction, t.filingStatus ?? null, t.wagesCents ?? null, t.totalIncomeCents ?? null, t.agiCents ?? null,
   t.deductionKind ?? null, t.deductionCents ?? null, t.taxableIncomeCents ?? null, t.totalTaxCents ?? null, t.creditsCents ?? null, t.withholdingCents ?? null,
   t.refundCents ?? null, t.capitalGainsCents ?? null, t.capitalLossCarryoverCents ?? null,
-  t.capitalLossCarryoverShortCents ?? null, t.capitalLossCarryoverLongCents ?? null,
-  t.claimedAsDependent == null ? null : Number(t.claimedAsDependent)];
-const marks = (cols: string[]) => cols.map(() => '?').join(', ');
+  t.capitalLossCarryoverShortCents ?? null, t.capitalLossCarryoverLongCents ?? null, bit(t.claimedAsDependent)];
 /** The stub's state lines: its `states`, else one from state and stateCents. */
 const stubLines = (s: PayStubBody) => (s.states?.length ? s.states : s.state ? [{ state: s.state, withheldCents: s.stateCents ?? 0, wagesCents: null }] : []);
 
 export function profileRoutes(app: FastifyInstance, deps: Deps): void {
   const { db } = deps;
+  const write = (req: FastifyRequest, reply: FastifyReply, run: Parameters<typeof idempotentWrite>[2]) => {
+    const { status, body } = idempotentWrite(deps, req, run);
+    return reply.code(status).send(body);
+  };
   const today = () => localDay(deps.now());
   const job = (id: string) => {
-    const j = getJob(db, id, today());
+    const day = today();
+    const j = getJob(db, id, day);
     if (!j) throw notFound('job');
-    const suggestFinalStubId = suggestFinalStub(j, today());
+    const suggestFinalStubId = suggestFinalStub(j, day);
+    const detail = suggestFinalStubId ? { ...j, suggestFinalStubId } : j;
+    if (!j.reimburserPersonId) return detail;
     // previews of what Split would write; not in getJob, which the projection and Ask also read
-    const people = j.reimburserPersonId ? listPeople(db, true) : [];
+    const people = listPeople(db, true);
     const reimburser = people.find((p) => p.id === j.reimburserPersonId);
     const tried = j.stubs.map((s) => [s.id, reimbursementSplit(db, s, undefined, people)] as const);
     const reimbursementSplits = tried.map(([, r]) => r).filter((r) => typeof r !== 'string');
     // a reimbursement Hermes can't split: the paycheck is in several deposits, or the deposit no longer equals the net
     const reimbursementByHand = tried.filter(([, r]) => r === 'several' || r === 'mismatch').map(([id]) => id);
-    return { ...j, ...(suggestFinalStubId && { suggestFinalStubId }), ...(reimburser && { reimburser }), ...(reimbursementSplits.length && { reimbursementSplits }),
+    return { ...detail, ...(reimburser && { reimburser }), ...(reimbursementSplits.length && { reimbursementSplits }),
       ...(reimbursementByHand.length && { reimbursementByHand }) };
   };
-  const assertJob = (id: string | null | undefined) => {
-    if (id && !db.prepare('SELECT 1 FROM jobs WHERE id = ?').get(id)) throw new ApiError(400, 'INVALID_REQUEST', 'jobId: unknown job', 'jobId');
+  const assertJob = (id: string | null | undefined, source: 'body' | 'path') => {
+    if (id == null || db.prepare('SELECT 1 FROM jobs WHERE id = ?').get(id)) return;
+    if (source === 'path') throw notFound('job');
+    throw new ApiError(400, 'INVALID_REQUEST', 'jobId: unknown job', 'jobId');
   };
   /** the pay schedule a stub states goes to its job when the job has none */
   const scheduleToJob = (jobId: string | null | undefined, schedule: string | null | undefined) => {
@@ -98,14 +107,13 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
     if (!s) throw notFound('pay stub');
     return s;
   };
-  const del = (table: string, what: string, recordType?: DocumentRecordType) => async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-    const r = idempotentWrite(deps, req, () => {
-      if (!db.prepare(`DELETE FROM ${table} WHERE id = ?`).run(req.params.id).changes) throw notFound(what);
+  const del = (table: string, what: string, recordType?: DocumentRecordType) => async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) =>
+    write(req, reply, () => {
+      const key = recordType === 'w4' ? 'job_id' : 'id';
+      if (!db.prepare(`DELETE FROM ${table} WHERE ${key} = ?`).run(req.params.id).changes) throw notFound(what);
       if (recordType) unlinkRecord(db, recordType, req.params.id);
       return { status: 200, body: { ok: true } };
     });
-    return reply.code(r.status).send(r.body);
-  };
 
   app.get('/v1/profile', async () => getProfile(db));
   // lets Settings show its row without loading any profile data before Face ID
@@ -157,8 +165,7 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
   app.put('/v1/profile', async (req, reply) => {
     const body = parseBody(PutProfileBody, req.body);
     if (body.birthYear && body.birthYear > Number(today().slice(0, 4))) throw new ApiError(400, 'INVALID_REQUEST', 'birthYear: must not be in the future', 'birthYear');
-    const r = idempotentWrite(deps, req, () => ({ status: 200, body: putProfile(db, body, deps.now().toISOString()) }));
-    return reply.code(r.status).send(r.body);
+    return write(req, reply, () => ({ status: 200, body: putProfile(db, body, deps.now().toISOString()) }));
   });
 
   app.get('/v1/jobs', async () => listJobs(db));
@@ -167,21 +174,20 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
   app.post('/v1/jobs', async (req, reply) => {
     const body = parseBody(CreateJobBody, req.body);
     assertDates(body, JOB_DATES);
-    const r = idempotentWrite(deps, req, () => {
+    return write(req, reply, () => {
       assertPersonTaggable(db, body.reimburserPersonId, 'reimburserPersonId', '');
       const id = randomUUID();
       const now = deps.now().toISOString();
-      db.prepare(`INSERT INTO jobs (id, ${JOB_COLS.join(', ')}, created_at, updated_at) VALUES (?, ${JOB_COLS.map(() => '?').join(', ')}, ?, ?)`)
+      db.prepare(`INSERT INTO jobs (id, ${JOB_COLS.join(', ')}, created_at, updated_at) VALUES (?, ${marks(JOB_COLS)}, ?, ?)`)
         .run(id, ...jobValues(body), now, now);
       linkDocument(db, body.documentId, 'job', id);
       return { status: 201, body: job(id) };
     });
-    return reply.code(r.status).send(r.body);
   });
 
   app.patch<{ Params: { id: string } }>('/v1/jobs/:id', async (req, reply) => {
     const patch = parseBody(PatchJobBody, req.body);
-    const r = idempotentWrite(deps, req, () => {
+    return write(req, reply, () => {
       const current = job(req.params.id);
       // a changed schedule sent without pay days drops the stored ones: they were the old schedule's
       const merged = parseBody(CreateJobBody, { ...pick(current, Object.keys(CreateJobBody.shape)), ...(patch.paySchedule !== undefined && patch.paySchedule !== current.paySchedule && { payDays: null }), ...patch });
@@ -192,39 +198,34 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
       replaceLink(db, patch.documentId, 'job', current.id);
       return { status: 200, body: job(current.id) };
     });
-    return reply.code(r.status).send(r.body);
   });
 
-  app.delete<{ Params: { id: string } }>('/v1/jobs/:id', async (req, reply) => {
-    const r = idempotentWrite(deps, req, () => {
-      const { id } = req.params;
-      const states = db.prepare('SELECT state FROM state_w4s WHERE job_id = ?').pluck().all(id) as string[];
-      if (!db.prepare('DELETE FROM jobs WHERE id = ?').run(id).changes) throw notFound('job');
-      // its W-4 and state forms go with it
-      unlinkRecord(db, 'job', id);
-      unlinkRecord(db, 'w4', id);
-      for (const s of states) unlinkRecord(db, 'state_w4', `${id}:${s}`);
-      return { status: 200, body: { ok: true } };
-    });
-    return reply.code(r.status).send(r.body);
-  });
+  app.delete<{ Params: { id: string } }>('/v1/jobs/:id', async (req, reply) => write(req, reply, () => {
+    const { id } = req.params;
+    const states = db.prepare('SELECT state FROM state_w4s WHERE job_id = ?').pluck().all(id) as string[];
+    if (!db.prepare('DELETE FROM jobs WHERE id = ?').run(id).changes) throw notFound('job');
+    // its W-4 and state forms go with it
+    unlinkRecord(db, 'job', id);
+    unlinkRecord(db, 'w4', id);
+    for (const s of states) unlinkRecord(db, 'state_w4', `${id}:${s}`);
+    return { status: 200, body: { ok: true } };
+  }));
 
   app.post<{ Params: { id: string } }>('/v1/jobs/:id/grants', async (req, reply) => {
     const body = parseBody(GrantBody, req.body);
     assertDates(body, ['grantDate']);
-    const r = idempotentWrite(deps, req, () => {
-      job(req.params.id);
+    return write(req, reply, () => {
+      assertJob(req.params.id, 'path');
       const id = randomUUID();
-      db.prepare(`INSERT INTO equity_grants (id, job_id, ${GRANT_COLS.join(', ')}) VALUES (?, ?, ${GRANT_COLS.map(() => '?').join(', ')})`)
+      db.prepare(`INSERT INTO equity_grants (id, job_id, ${GRANT_COLS.join(', ')}) VALUES (?, ?, ${marks(GRANT_COLS)})`)
         .run(id, req.params.id, ...grantValues(body));
       return { status: 201, body: getGrant(db, req.params.id, id) };
     });
-    return reply.code(r.status).send(r.body);
   });
 
   app.patch<{ Params: { id: string; grantId: string } }>('/v1/jobs/:id/grants/:grantId', async (req, reply) => {
     const patch = parseBody(PatchGrantBody, req.body);
-    const r = idempotentWrite(deps, req, () => {
+    return write(req, reply, () => {
       const current = getGrant(db, req.params.id, req.params.grantId);
       if (!current) throw notFound('grant');
       const { id, jobId } = current;
@@ -233,24 +234,19 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
       db.prepare(`UPDATE equity_grants SET ${assign(GRANT_COLS)} WHERE id = ?`).run(...grantValues(merged), id);
       return { status: 200, body: getGrant(db, jobId, id) };
     });
-    return reply.code(r.status).send(r.body);
   });
 
-  app.delete<{ Params: { id: string; grantId: string } }>('/v1/jobs/:id/grants/:grantId', async (req, reply) => {
-    const r = idempotentWrite(deps, req, () => {
-      if (!db.prepare('DELETE FROM equity_grants WHERE job_id = ? AND id = ?').run(req.params.id, req.params.grantId).changes) throw notFound('grant');
-      return { status: 200, body: { ok: true } };
-    });
-    return reply.code(r.status).send(r.body);
-  });
+  app.delete<{ Params: { id: string; grantId: string } }>('/v1/jobs/:id/grants/:grantId', async (req, reply) => write(req, reply, () => {
+    if (!db.prepare('DELETE FROM equity_grants WHERE job_id = ? AND id = ?').run(req.params.id, req.params.grantId).changes) throw notFound('grant');
+    return { status: 200, body: { ok: true } };
+  }));
 
   // replaces the job's W-4: only the latest one applies
   app.put<{ Params: { id: string } }>('/v1/jobs/:id/w4', async (req, reply) => {
     const w = parseBody(W4Body, req.body);
     assertDates(w, ['signedOn']);
-    const r = idempotentWrite(deps, req, () => {
-      job(req.params.id);
-      const bit = (v: boolean | null | undefined) => (v == null ? null : Number(v));
+    return write(req, reply, () => {
+      assertJob(req.params.id, 'path');
       db.prepare(`INSERT OR REPLACE INTO w4s (job_id, signed_on, filing_status, multiple_jobs, dependents_cents, other_income_cents, deductions_cents,
         extra_withholding_cents, exempt, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(req.params.id, w.signedOn ?? null, w.filingStatus ?? null,
         bit(w.multipleJobs), w.dependentsCents ?? null, w.otherIncomeCents ?? null, w.deductionsCents ?? null, w.extraWithholdingCents ?? null, bit(w.exempt),
@@ -258,16 +254,8 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
       replaceLink(db, w.documentId, 'w4', req.params.id);
       return { status: 200, body: getW4(db, req.params.id) };
     });
-    return reply.code(r.status).send(r.body);
   });
-  app.delete<{ Params: { id: string } }>('/v1/jobs/:id/w4', async (req, reply) => {
-    const r = idempotentWrite(deps, req, () => {
-      if (!db.prepare('DELETE FROM w4s WHERE job_id = ?').run(req.params.id).changes) throw notFound('W-4');
-      unlinkRecord(db, 'w4', req.params.id);
-      return { status: 200, body: { ok: true } };
-    });
-    return reply.code(r.status).send(r.body);
-  });
+  app.delete('/v1/jobs/:id/w4', del('w4s', 'W-4', 'w4'));
 
   // replaces the job's form for that state
   app.put<{ Params: { id: string; state: string } }>('/v1/jobs/:id/state-w4/:state', async (req, reply) => {
@@ -275,30 +263,26 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
     if (!/^[A-Z]{2}$/.test(state)) throw new ApiError(400, 'INVALID_REQUEST', 'state: expected a 2-letter state code', 'state');
     const w = parseBody(StateW4Body, req.body);
     assertDates(w, ['signedOn']);
-    const r = idempotentWrite(deps, req, () => {
-      job(req.params.id);
+    return write(req, reply, () => {
+      assertJob(req.params.id, 'path');
       db.prepare(`INSERT OR REPLACE INTO state_w4s (job_id, state, signed_on, filing_status, allowances, additional_allowances, extra_withholding_cents, exempt,
         updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(req.params.id, state, w.signedOn ?? null, w.filingStatus ?? null, w.allowances ?? null,
-        w.additionalAllowances ?? null, w.extraWithholdingCents ?? null, w.exempt == null ? null : Number(w.exempt), deps.now().toISOString());
+        w.additionalAllowances ?? null, w.extraWithholdingCents ?? null, bit(w.exempt), deps.now().toISOString());
       replaceLink(db, w.documentId, 'state_w4', `${req.params.id}:${state}`);
       return { status: 200, body: getStateW4(db, req.params.id, state) };
     });
-    return reply.code(r.status).send(r.body);
   });
-  app.delete<{ Params: { id: string; state: string } }>('/v1/jobs/:id/state-w4/:state', async (req, reply) => {
-    const r = idempotentWrite(deps, req, () => {
-      if (!db.prepare('DELETE FROM state_w4s WHERE job_id = ? AND state = ?').run(req.params.id, req.params.state).changes) throw notFound('state form');
-      unlinkRecord(db, 'state_w4', `${req.params.id}:${req.params.state}`);
-      return { status: 200, body: { ok: true } };
-    });
-    return reply.code(r.status).send(r.body);
-  });
+  app.delete<{ Params: { id: string; state: string } }>('/v1/jobs/:id/state-w4/:state', async (req, reply) => write(req, reply, () => {
+    if (!db.prepare('DELETE FROM state_w4s WHERE job_id = ? AND state = ?').run(req.params.id, req.params.state).changes) throw notFound('state form');
+    unlinkRecord(db, 'state_w4', `${req.params.id}:${req.params.state}`);
+    return { status: 200, body: { ok: true } };
+  }));
 
   app.post('/v1/pay-stubs', async (req, reply) => {
     const body = parseBody(PayStubBody, req.body);
     assertDates(body, STUB_DATES);
-    const r = idempotentWrite(deps, req, () => {
-      assertJob(body.jobId);
+    return write(req, reply, () => {
+      assertJob(body.jobId, 'body');
       assertNotDuplicate(body);
       const id = randomUUID();
       db.prepare(`INSERT INTO pay_stubs (id, ${STUB_COLS.join(', ')}, created_at) VALUES (?, ${marks(STUB_COLS)}, ?)`).run(id, ...stubValues(body), deps.now().toISOString());
@@ -307,34 +291,34 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
       linkDocument(db, body.documentId, 'pay_stub', id);
       return { status: 201, body: stub(id) };
     });
-    return reply.code(r.status).send(r.body);
   });
 
   // an edit to net or pay date that the linked deposits no longer match drops the links
   app.patch<{ Params: { id: string } }>('/v1/pay-stubs/:id', async (req, reply) => {
     const patch = parseBody(PatchPayStubBody, req.body);
-    const r = idempotentWrite(deps, req, () => {
+    return write(req, reply, () => {
       const current = stub(req.params.id);
+      const { id, transactionIds } = current;
+      const changed = (k: keyof typeof current & keyof typeof patch) => patch[k] !== undefined && patch[k] !== current[k];
       // an older app's edit of the single state fields replaces the lines with one
-      const legacy = patch.states === undefined && (patch.state !== undefined || patch.stateCents !== undefined);
+      const legacy = patch.states === undefined && (changed('state') || changed('stateCents'));
       // an older app lowering other pay below the reimbursement it has never heard of: the reimbursement is no longer known
       const stale = patch.reimbursementCents === undefined && patch.otherPayCents !== undefined && patch.otherPayCents < (current.reimbursementCents ?? 0);
       const merged = parseBody(PayStubBody, { ...pick(current, Object.keys(PayStubBody.shape)), ...(legacy && { states: null }), ...(stale && { reimbursementCents: null }), ...patch });
       assertDates(merged, STUB_DATES);
-      assertJob(merged.jobId);
+      assertJob(merged.jobId, 'body');
       // a legacy duplicate can still be edited in ways the duplicate test doesn't look at
-      if ((['jobId', 'payDate', 'grossCents', 'netCents'] as const).some((k) => (merged[k] ?? null) !== (current[k] ?? null))) assertNotDuplicate(merged, current.id);
-      db.prepare(`UPDATE pay_stubs SET ${assign(STUB_COLS)} WHERE id = ?`).run(...stubValues(merged), current.id);
-      saveLines(current.id, merged);
+      const checkLinks = changed('payDate') || changed('netCents');
+      if (checkLinks || changed('jobId') || changed('grossCents')) assertNotDuplicate(merged, id);
+      db.prepare(`UPDATE pay_stubs SET ${assign(STUB_COLS)} WHERE id = ?`).run(...stubValues(merged), id);
+      if (legacy || patch.states !== undefined) saveLines(id, merged);
       scheduleToJob(merged.jobId, patch.paySchedule);
-      replaceLink(db, patch.documentId, 'pay_stub', current.id);
-      const s = stub(current.id);
-      if (s.transactionIds.length && (patch.netCents !== undefined || patch.payDate !== undefined) && !linkable(db, s, s.transactionIds)) {
-        db.prepare('DELETE FROM pay_stub_deposits WHERE stub_id = ?').run(s.id);
+      replaceLink(db, patch.documentId, 'pay_stub', id);
+      if (checkLinks && transactionIds.length && !linkable(db, { ...current, ...merged }, transactionIds)) {
+        db.prepare('DELETE FROM pay_stub_deposits WHERE stub_id = ?').run(id);
       }
-      return { status: 200, body: stub(s.id) };
+      return { status: 200, body: stub(id) };
     });
-    return reply.code(r.status).send(r.body);
   });
 
   app.get('/v1/pay-stubs/unassigned', async () => unassignedStubs(db));
@@ -356,7 +340,7 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
 
   app.put<{ Params: { id: string } }>('/v1/pay-stubs/:id/link', async (req, reply) => {
     const { transactionIds: ids, splitReimbursement: split } = parseBody(LinkPayStubBody, req.body);
-    const r = idempotentWrite(deps, req, () => {
+    return write(req, reply, () => {
       const s = stub(req.params.id);
       if (ids.some((id) => db.prepare(`SELECT 1 FROM pay_stub_deposits d JOIN transactions t ON t.id = d.transaction_id AND t.removed_at IS NULL
         WHERE d.transaction_id = ? AND d.stub_id <> ?`).get(id, s.id))) {
@@ -369,48 +353,42 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
       const add = db.prepare('INSERT INTO pay_stub_deposits (stub_id, transaction_id) VALUES (?, ?)');
       for (const id of ids) add.run(s.id, id);
       // a refusal undoes the link too: the app only asks for a split the matches read offered (never the other-pay fallback); an unlink has nothing to split
-      if (split && ids.length) splitReimbursement(db, stub(s.id), deps.now().toISOString(), true);
+      if (split && ids.length) splitReimbursement(db, s, deps.now().toISOString(), true);
       return { status: 200, body: stub(s.id) };
     });
-    return reply.code(r.status).send(r.body);
   });
 
   // a past stub: no re-link, whose 3-day window a re-dated deposit would fail
-  app.post<{ Params: { id: string } }>('/v1/pay-stubs/:id/split-reimbursement', async (req, reply) => {
-    const r = idempotentWrite(deps, req, () => {
-      const s = stub(req.params.id);
-      splitReimbursement(db, s, deps.now().toISOString());
-      return { status: 200, body: s };
-    });
-    return reply.code(r.status).send(r.body);
-  });
+  app.post<{ Params: { id: string } }>('/v1/pay-stubs/:id/split-reimbursement', async (req, reply) => write(req, reply, () => {
+    const s = stub(req.params.id);
+    splitReimbursement(db, s, deps.now().toISOString());
+    return { status: 200, body: s };
+  }));
 
   app.post('/v1/tax-forms', async (req, reply) => {
     const body = parseBody(TaxFormBody, req.body);
-    const r = idempotentWrite(deps, req, () => {
+    return write(req, reply, () => {
       assertYear(body.year);
-      assertJob(body.jobId);
+      assertJob(body.jobId, 'body');
       const id = randomUUID();
       db.prepare(`INSERT INTO tax_forms (id, ${FORM_COLS.join(', ')}, created_at) VALUES (?, ${marks(FORM_COLS)}, ?)`).run(id, ...formValues(body), deps.now().toISOString());
       linkDocument(db, body.documentId, 'tax_form', id);
       return { status: 201, body: getForm(db, id) };
     });
-    return reply.code(r.status).send(r.body);
   });
 
   app.patch<{ Params: { id: string } }>('/v1/tax-forms/:id', async (req, reply) => {
     const patch = parseBody(PatchTaxFormBody, req.body);
-    const r = idempotentWrite(deps, req, () => {
+    return write(req, reply, () => {
       const current = getForm(db, req.params.id);
       if (!current) throw notFound('tax form');
       const merged = parseBody(TaxFormBody, { ...pick(current, Object.keys(TaxFormBody.shape)), ...patch });
       assertYear(merged.year);
-      assertJob(merged.jobId);
+      assertJob(merged.jobId, 'body');
       db.prepare(`UPDATE tax_forms SET ${assign(FORM_COLS)} WHERE id = ?`).run(...formValues(merged), current.id);
       replaceLink(db, patch.documentId, 'tax_form', current.id);
       return { status: 200, body: getForm(db, current.id) };
     });
-    return reply.code(r.status).send(r.body);
   });
 
   app.delete('/v1/tax-forms/:id', del('tax_forms', 'tax form', 'tax_form'));
@@ -418,7 +396,7 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
 
   app.put('/v1/tax-returns', async (req, reply) => {
     const body = parseBody(TaxReturnBody, req.body);
-    const r = idempotentWrite(deps, req, () => {
+    return write(req, reply, () => {
       assertYear(body.year);
       const now = deps.now().toISOString();
       db.prepare(`INSERT INTO tax_returns (id, ${RETURN_COLS.join(', ')}, created_at, updated_at) VALUES (?, ${marks(RETURN_COLS)}, ?, ?)
@@ -428,7 +406,6 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
       replaceLink(db, body.documentId, 'tax_return', saved.id);
       return { status: 200, body: saved };
     });
-    return reply.code(r.status).send(r.body);
   });
 
   app.delete('/v1/tax-returns/:id', del('tax_returns', 'tax return', 'tax_return'));
@@ -439,7 +416,7 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
     if (recordType === undefined && recordId === undefined) return { documents: listDocuments(db) };
     const type = DocumentRecordType.safeParse(recordType);
     if (!type.success) throw new ApiError(400, 'INVALID_REQUEST', 'recordType: unknown record type', 'recordType');
-    if (!recordId) throw new ApiError(400, 'INVALID_REQUEST', 'recordId: required with recordType', 'recordId');
+    if (typeof recordId !== 'string' || !recordId) throw new ApiError(400, 'INVALID_REQUEST', 'recordId: required with recordType', 'recordId');
     return { documents: listDocuments(db, { recordType: type.data, recordId }) };
   });
   app.get<{ Params: { id: string } }>('/v1/documents/:id', async (req) => {
@@ -474,14 +451,13 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
   app.put('/v1/tax/inputs/:year', async (req: YearReq, reply) => {
     const year = yearParam(req.params.year);
     const b = parseBody(TaxInputsBody, req.body);
-    const r = idempotentWrite(deps, req, () => {
+    return write(req, reply, () => {
       db.prepare(`INSERT INTO tax_inputs (year, tuition_cents, scholarships_cents, student_loan_interest_cents, k401_cents, updated_at) VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT (year) DO UPDATE SET tuition_cents = excluded.tuition_cents, scholarships_cents = excluded.scholarships_cents,
           student_loan_interest_cents = excluded.student_loan_interest_cents, k401_cents = excluded.k401_cents, updated_at = excluded.updated_at`)
         .run(year, b.tuitionCents ?? null, b.scholarshipsCents ?? null, b.studentLoanInterestCents ?? null, b.k401Cents ?? null, deps.now().toISOString());
       return { status: 200, body: getTaxInputs(db, year) };
     });
-    return reply.code(r.status).send(r.body);
   });
 
   app.get<{ Params: { year: string } }>('/v1/tax/scenario/:year', async (req) => getScenario(db, yearParam(req.params.year)));
@@ -489,19 +465,19 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
     const year = yearParam(req.params.year);
     const b = parseBody(TaxScenarioBody, req.body);
     if (b.moveDate && Number(b.moveDate.slice(0, 4)) !== year) throw new ApiError(400, 'INVALID_REQUEST', 'moveDate: must be within the year', 'moveDate');
-    const r = idempotentWrite(deps, req, () => {
+    return write(req, reply, () => {
       db.prepare(`INSERT INTO tax_scenarios (year, move_date, move_to, relocation_cents, bonus_cents, k401_cents, roth_cents, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (year) DO UPDATE SET move_date = excluded.move_date, move_to = excluded.move_to, relocation_cents = excluded.relocation_cents,
           bonus_cents = excluded.bonus_cents, k401_cents = excluded.k401_cents, roth_cents = excluded.roth_cents, updated_at = excluded.updated_at`)
         .run(year, b.moveDate ?? null, b.moveTo ?? null, b.relocationCents ?? null, b.bonusCents ?? null, b.k401Cents ?? null, b.rothCents ?? null, deps.now().toISOString());
       return { status: 200, body: getScenario(db, year) };
     });
-    return reply.code(r.status).send(r.body);
   });
 
   // a contribution counts for its deposit year, or the year before when deposited by the day that year's return is due (Apr 15, or the next business day)
   const assertRothYear = (date: string, taxYear: number) => {
     const y = Number(date.slice(0, 4));
+    if (taxYear < 2000) throw new ApiError(400, 'INVALID_REQUEST', 'taxYear: expected a year from 2000', 'taxYear');
     if (taxYear !== y && !(taxYear === y - 1 && date <= filingDeadline(y - 1))) {
       throw new ApiError(400, 'INVALID_REQUEST', "taxYear: must be the deposit year, or the year before for a deposit made by that year's filing deadline", 'taxYear');
     }
@@ -511,17 +487,16 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
     const b = parseBody(RothContributionBody, req.body);
     assertDates(b, ['date']);
     assertRothYear(b.date, b.taxYear);
-    const r = idempotentWrite(deps, req, () => {
+    return write(req, reply, () => {
       const id = randomUUID();
       db.prepare('INSERT INTO roth_contributions (id, date, amount_cents, tax_year) VALUES (?, ?, ?, ?)').run(id, b.date, b.amountCents, b.taxYear);
       return { status: 201, body: { id, date: b.date, amountCents: b.amountCents, taxYear: b.taxYear, transactionId: null } };
     });
-    return reply.code(r.status).send(r.body);
   });
   app.put<{ Params: { id: string } }>('/v1/tax/roth-contributions/:id', async (req, reply) => {
     const b = parseBody(PatchRothContributionBody, req.body);
     assertDates(b, ['date']);
-    const r = idempotentWrite(deps, req, () => {
+    return write(req, reply, () => {
       const row = db.prepare('SELECT date, amount_cents AS amountCents, tax_year AS taxYear FROM roth_contributions WHERE id = ? AND dismissed = 0')
         .get(req.params.id) as { date: string; amountCents: number; taxYear: number } | undefined;
       if (!row) throw notFound('Roth contribution');
@@ -531,18 +506,14 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
         .run(next.date, next.amountCents, next.taxYear, b.date !== undefined || b.amountCents !== undefined ? 1 : 0, req.params.id);
       return { status: 200, body: db.prepare('SELECT id, date, amount_cents AS amountCents, tax_year AS taxYear, transaction_id AS transactionId FROM roth_contributions WHERE id = ?').get(req.params.id) };
     });
-    return reply.code(r.status).send(r.body);
   });
-  app.delete<{ Params: { id: string } }>('/v1/tax/roth-contributions/:id', async (req, reply) => {
-    const r = idempotentWrite(deps, req, () => {
-      // a suggested row is kept as dismissed so the next list doesn't suggest it again
-      const changes = db.prepare('UPDATE roth_contributions SET dismissed = 1 WHERE id = ? AND transaction_id IS NOT NULL AND dismissed = 0').run(req.params.id).changes
-        || db.prepare('DELETE FROM roth_contributions WHERE id = ? AND transaction_id IS NULL').run(req.params.id).changes;
-      if (!changes) throw notFound('Roth contribution');
-      return { status: 200, body: { ok: true } };
-    });
-    return reply.code(r.status).send(r.body);
-  });
+  app.delete<{ Params: { id: string } }>('/v1/tax/roth-contributions/:id', async (req, reply) => write(req, reply, () => {
+    // a suggested row is kept as dismissed so the next list doesn't suggest it again
+    const changes = db.prepare('UPDATE roth_contributions SET dismissed = 1 WHERE id = ? AND transaction_id IS NOT NULL AND dismissed = 0').run(req.params.id).changes
+      || db.prepare('DELETE FROM roth_contributions WHERE id = ? AND transaction_id IS NULL').run(req.params.id).changes;
+    if (!changes) throw notFound('Roth contribution');
+    return { status: 200, body: { ok: true } };
+  }));
 
   const taxYear = (v: unknown) => {
     const year = v === undefined ? openYears(today())[0]! : Number(v);
@@ -572,25 +543,24 @@ export function profileRoutes(app: FastifyInstance, deps: Deps): void {
       throw new ApiError(400, 'INVALID_REQUEST', 'accountId: unknown investment account', 'accountId');
     }
     if (!db.prepare('SELECT 1 FROM securities WHERE id = ?').get(b.securityId)) throw new ApiError(400, 'INVALID_REQUEST', 'securityId: unknown security', 'securityId');
-    const r = idempotentWrite(deps, req, () => {
+    return write(req, reply, () => {
+      if (b.quantity < DUST) throw new ApiError(400, 'INVALID_REQUEST', `quantity: enter at least ${DUST} shares`, 'quantity');
       // a lot covers shares held before the history that no entered lot covers yet, never more
       const left = preHistoryRemainder(db, b.accountId, b.securityId, today(), b.receivedId);
       const what = b.receivedId ? 'received there' : 'held before the history';
-      if (b.quantity - left > DUST) throw new ApiError(400, 'INVALID_REQUEST', `quantity: only ${+left.toFixed(6)} shares ${what} have no lot`, 'quantity');
+      if (left < DUST / 2 || b.quantity - left > DUST) throw new ApiError(400, 'INVALID_REQUEST', `quantity: only ${+left.toFixed(6)} shares ${what} have no lot`, 'quantity');
       const id = randomUUID();
       db.prepare('INSERT INTO lot_entries (id, account_id, security_id, acquired_on, quantity, cost_cents, received_id) VALUES (?, ?, ?, ?, ?, ?, ?)')
         .run(id, b.accountId, b.securityId, b.acquiredOn, b.quantity, b.costCents, b.receivedId ?? null);
       return { status: 201, body: { id, ...b } };
     });
-    return reply.code(r.status).send(r.body);
   });
   app.delete('/v1/tax/lots/:id', del('lot_entries', 'lot'));
   app.patch<{ Params: { id: string } }>('/v1/accounts/:id/lot-method', async (req, reply) => {
     const { method } = parseBody(LotMethodBody, req.body);
-    const r = idempotentWrite(deps, req, () => {
+    return write(req, reply, () => {
       if (!db.prepare("UPDATE accounts SET lot_method = ? WHERE id = ? AND type = 'investment'").run(method, req.params.id).changes) throw notFound('investment account');
       return { status: 200, body: { accountId: req.params.id, method } };
     });
-    return reply.code(r.status).send(r.body);
   });
 }

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ProfileDrafts, ProfileReadResult } from '@hermes/shared';
+import { MAX_AMOUNT_CENTS, ProfileDrafts, ProfileReadResult } from '@hermes/shared';
 import { buildApp } from '../src/app.ts';
 import { createClaude } from '../src/chat/anthropic.ts';
 import { createAnthropicProfileReader, scrubIdentifiers } from '../src/profile-reader.ts';
@@ -254,6 +254,15 @@ test('an offer read keeps pay days only when they fit the schedule it read', asy
     [null, null, null, null]);
 });
 
+test('the state total for older apps respects the draft limit without losing printed lines', async () => {
+  const stubs = [0, 1].map((withheldCents) => ({ state: 'XB', stateCents: 2,
+    states: [{ state: 'XA', withheldCents: MAX_AMOUNT_CENTS }, { state: 'XB', withheldCents }] }));
+  const { reader } = makeReader(reply([{ type: 'tool_use', name: 'record_pay_stub', input: { stubs } }]));
+  const r = await reader.read('pay_stub', [JPEG]);
+  assert.ok(r.kind === 'pay_stub');
+  assert.deepEqual(r.stubs.map(({ draft: d }) => [d.state, d.stateCents, d.states?.length]), [['XA', MAX_AMOUNT_CENTS, 2], ['XA', null, 2]]);
+});
+
 test('the Anthropic reader carries the kind and the pay schedule the model read', async () => {
   const stub = (payDate: string, more: object) => ({ employer: 'SYNTHETIC EMPLOYER', payDate, grossCents: 200000, netCents: 160000, uncertain: [], ...more });
   const { reader } = makeReader(reply([{ type: 'tool_use', name: 'record_pay_stub', input: { stubs: [stub('2026-06-12', { kind: 'bonus', paySchedule: 'biweekly' }),
@@ -289,6 +298,13 @@ test('the Anthropic reader keeps every pay stub in order, drops a malformed one,
   assert.match(text, /several pay stubs: put each in stubs, in page order, once each \(a stub over two pages is one entry\)/);
   const none = makeReader(reply([{ type: 'tool_use', name: 'record_pay_stub', input: { stubs: ['junk'] } }])).reader;
   await assert.rejects(none.read('pay_stub', [JPEG]), (e) => (e as ReaderError).code === 'INVALID_OUTPUT');
+});
+
+test('a null content block does not hide a valid tool call or turn unreadable pages into a transport error', async () => {
+  const offer = { type: 'tool_use', name: 'record_offer', input: { employer: 'Synthetic Quill' } };
+  const result = await makeReader(reply([null, offer])).reader.read('offer', [JPEG]);
+  assert.ok(result.kind === 'offer' && result.draft.employer === 'Synthetic Quill');
+  await assert.rejects(makeReader(reply([null])).reader.read('offer', [JPEG]), { code: 'INVALID_OUTPUT' });
 });
 
 test('no tool call, the wrong tool or a non-object input is INVALID_OUTPUT; credit errors keep their code', async () => {
