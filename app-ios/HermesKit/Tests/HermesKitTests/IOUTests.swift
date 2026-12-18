@@ -58,6 +58,237 @@ private func item(_ id: String, left: Int, total: Int? = nil, date: String = "20
     #expect(PaybackFill.amounts(many, selected: Set(many.map(\.id)), paybackCents: 1000).count == PaybackFill.maxItems)
 }
 
+private func loadResult<T: Sendable>(_ value: T, cached: Bool = false) -> Loaded<T> {
+    Loaded(value: value, savedAt: .now, fromCache: cached)
+}
+
+@Test func savedRepaymentStaysGoneUntilFreshSuggestionsArrive() throws {
+    var state = RepaymentState()
+    let rows = try decode([RepaymentSuggestion].self, "people-suggestions")
+    state.loaded(loadResult(rows))
+    state.finished("txn-5")
+    #expect(state.suggestions.isEmpty)
+    state.readFailed("Offline")
+    state.loaded(loadResult(rows, cached: true))
+    #expect(state.suggestions.isEmpty)
+    state.loaded(loadResult(rows))
+    #expect(state.suggestions.map(\.id) == ["txn-5"])
+}
+
+@Test func reopeningIOUsHidesCachedSuggestionsUntilAFreshRead() throws {
+    let rows = try decode([RepaymentSuggestion].self, "people-suggestions")
+    var reopened = RepaymentState()
+    reopened.loaded(loadResult(rows, cached: true))
+    #expect(reopened.suggestions.isEmpty)
+    #expect(reopened.readError != nil)
+    reopened.loaded(loadResult(rows))
+    #expect(reopened.suggestions.map(\.id) == ["txn-5"])
+    #expect(reopened.readError == nil)
+    reopened.loaded(loadResult(rows, cached: true))
+    #expect(reopened.suggestions.isEmpty)
+}
+
+@Test func freshPeopleWithCachedSuggestionsWarnsAndHidesStaleRepayments() async throws {
+    let cache = ResponseCache(directory: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
+    defer { cache.clear() }
+    let transport = FakeTransport([
+        .success(HTTPResponse(status: 200, body: try fixture("people-suggestions"))),
+        .success(HTTPResponse(status: 200, body: try fixture("people"))),
+        FakeTransport.json(503, "Service unavailable"),
+        FakeTransport.json(200, #"{"repaymentAccountId":"a1"}"#)
+    ])
+    let reader = Reader(client: APIClient(baseURL: testBase, token: "t", transport: transport), cache: cache)
+    var state = RepaymentState()
+    state.loaded(try await reader.read("/v1/people/suggestions", as: [RepaymentSuggestion].self))
+    #expect(!state.suggestions.isEmpty)
+
+    let people = try await reader.read("/v1/people", as: [Person].self)
+    let suggestions = try await reader.read("/v1/people/suggestions", as: [RepaymentSuggestion].self)
+    let settings = try await reader.read("/v1/people/settings", as: PeopleSettings.self)
+    #expect(!people.fromCache && suggestions.fromCache && !settings.fromCache)
+    state.loaded(suggestions)
+    state.loadedSettings(settings)
+    #expect(state.suggestions.isEmpty)
+    #expect(state.readError == "Couldn't refresh possible repayments.")
+    #expect(state.settingsReadError == nil)
+}
+
+@Test func cachedIOUReadsReportRefreshErrorsAndKeepAnUnconfirmedWrite() {
+    var state = RepaymentState()
+    let attempt = state.begin("settings", choice: "a1")
+    state.failed("settings", choice: "a1", attempt: attempt, error: timeout, message: timeout.message)
+    state.readFailed("Can't load suggestions")
+    state.settingsReadError = "Can't load settings"
+    state.loaded(loadResult([], cached: true))
+    state.loadedSettings(loadResult(PeopleSettings(repaymentAccountId: "a1"), cached: true))
+    #expect(state.readError == "Couldn't refresh possible repayments.")
+    #expect(state.settingsReadError == "Couldn't refresh the repayment account.")
+    #expect(state.message("settings") != nil)
+}
+
+private let timeout = ClientError.transport("Offline")
+private let rejection = ClientError.api(status: 400, body: APIErrorBody(code: "INVALID_REQUEST", message: "rejected"))
+
+@Test func repaymentErrorsStayWithTheFailedRowAcrossReadsAndOtherWrites() throws {
+    var state = RepaymentState()
+    let rows = try decode([RepaymentSuggestion].self, "people-suggestions")
+    state.loaded(loadResult(rows))
+    let attempt = state.begin("txn-5", choice: "person-1")
+    state.failed("txn-5", choice: "person-1", attempt: attempt, error: timeout, message: timeout.message)
+    state.finished("txn-6")
+    #expect(state.message("txn-5") == "Couldn't confirm. Try again.")
+    #expect(state.suggestions.map(\.id) == ["txn-5"])
+    state.readFailed("Offline")
+    #expect(state.readError == "Offline")
+    #expect(state.suggestions.isEmpty)
+    let account = state.begin("settings", choice: "a1")
+    state.failed("settings", choice: "a1", attempt: account, error: rejection, message: rejection.message)
+    state.loaded(loadResult(rows))
+    #expect(state.readError == nil)
+    #expect(state.message("txn-5") == "Couldn't confirm. Try again.")
+    state.loaded(loadResult([], cached: true))
+    #expect(state.message("txn-5") != nil)
+    state.loaded(loadResult([]))
+    #expect(state.message("txn-5") == nil)
+    #expect(state.message("settings") == "Rejected")
+}
+
+@Test func openingAnotherPickerDoesNotClearRowOrSettingsReadErrors() throws {
+    var state = RepaymentState()
+    let rows = try decode([RepaymentSuggestion].self, "people-suggestions")
+    state.loaded(loadResult(rows))
+    state.choicesRead("txn-5", error: "Can't load items")
+    state.settingsReadError = "Can't load settings"
+    state.choicesRead("txn-6")
+    #expect(state.message("txn-5") == "Can't load items")
+    #expect(state.settingsReadError == "Can't load settings")
+    state.loaded(loadResult(rows))
+    #expect(state.message("txn-5") == "Can't load items")
+    state.choicesRead("txn-5")
+    #expect(state.message("txn-5") == nil)
+}
+
+@Test func suggestionsAndSettingsReadErrorsRecoverIndependently() {
+    var state = RepaymentState()
+    state.readFailed("Can't load suggestions")
+    state.settingsReadError = "Can't load settings"
+    state.loaded(loadResult([]))
+    #expect(state.readError == nil)
+    #expect(state.settingsReadError == "Can't load settings")
+    state.readFailed("Can't load suggestions")
+    #expect(state.readError == "Can't load suggestions")
+    #expect(state.settingsReadError == "Can't load settings")
+    state.loadedSettings(loadResult(PeopleSettings(repaymentAccountId: nil)))
+    #expect(state.settingsReadError == nil)
+    #expect(state.readError == "Can't load suggestions")
+}
+
+@Test func openingAndCancellingPickerClearsRejectionButKeepsSuggestion() throws {
+    var state = RepaymentState()
+    state.loaded(loadResult(try decode([RepaymentSuggestion].self, "people-suggestions")))
+    let first = state.begin("txn-5", choice: "person-1")
+    state.failed("txn-5", choice: "person-1", attempt: first, error: rejection, message: rejection.message)
+    #expect(state.message("txn-5") == "Rejected")
+    _ = state.begin("txn-5", choice: "person-2")
+    state.choicesRead("txn-5")
+    state.finished("txn-5", needsPicker: true)
+    let refresh = state.cancelPicker("txn-5", writes: WriteGuard())
+    #expect(!refresh)
+    #expect(state.message("txn-5") == nil)
+    #expect(state.suggestions.map(\.id) == ["txn-5"])
+}
+
+@Test func closingPickerAfterALostSaveReplyHidesTheOriginalConfirmUntilRefresh() throws {
+    var state = RepaymentState()
+    let rows = try decode([RepaymentSuggestion].self, "people-suggestions")
+    state.loaded(loadResult(rows))
+    #expect(state.suggestions.first?.personId == "person-1")
+    _ = state.begin("txn-5", choice: "person-2")
+    state.finished("txn-5", needsPicker: true)
+    var writes = WriteGuard()
+    writes.didFail(timeout)
+    let refresh = state.cancelPicker("txn-5", writes: writes)
+    #expect(refresh)
+    #expect(state.suggestions.isEmpty)
+    state.loaded(loadResult(rows, cached: true))
+    #expect(state.suggestions.isEmpty)
+    state.loaded(loadResult(rows))
+    #expect(state.suggestions.map(\.id) == ["txn-5"])
+}
+
+@Test func paybackChoiceUsesRemainingCapacityAfterAWriteOff() {
+    let items = [item("a", left: 100), item("b", left: 200)]
+    let partial = PaybackChoices(items: items, linked: [], capacityCents: 200)
+    let exhausted = PaybackChoices(items: items, linked: [], capacityCents: 0)
+    #expect(partial.hasChoice(payback: 300))
+    #expect(!exhausted.hasChoice(payback: 100))
+}
+
+@Test func exhaustedPaybackHasNoChoiceEvenWithSeveralOpenItems() {
+    let items = [item("a", left: 1), item("b", left: 2)]
+    #expect(!PaybackFill.hasChoice(items, paybackCents: 0))
+    #expect(PaybackFill.reachable(items, selected: ["a|", "b|"], paybackCents: 0).isEmpty)
+}
+
+@Test(arguments: ["settings", "txn-5"])
+func repaymentRetryKeyOnlySurvivesConsecutiveAttemptsOnTheSameRow(row: String) {
+    var state = RepaymentState()
+    let first = state.begin(row, choice: "a")
+    state.failed(row, choice: "a", attempt: first, error: timeout, message: timeout.message)
+    state.finished("txn-6")
+    let retry = state.begin(row, choice: "a")
+    #expect(retry.key == first.key)
+    state.failed(row, choice: "a", attempt: retry, error: timeout, message: timeout.message)
+    let other = state.begin(row, choice: "b")
+    #expect(other.key != first.key)
+    state.failed(row, choice: "b", attempt: other, error: timeout, message: timeout.message)
+    let again = state.begin(row, choice: "a")
+    #expect(again.key != first.key)
+    state.failed(row, choice: "a", attempt: again, error: rejection, message: rejection.message)
+    #expect(state.begin(row, choice: "a").key != again.key)
+    let last = state.begin(row, choice: "b")
+    state.failed(row, choice: "b", attempt: last, error: timeout, message: timeout.message)
+    state.finished(row)
+    #expect(state.message(row) == nil)
+    #expect(state.begin(row, choice: "b").key != last.key)
+}
+
+@Test(arguments: ["a2", ""])
+func cachedSettingsCannotReplaceASuccessfulSave(choice: String) {
+    let original = PeopleSettings(repaymentAccountId: "a1")
+    let saved = PeopleSettings(repaymentAccountId: choice.isEmpty ? nil : choice)
+    var state = RepaymentState()
+    state.loadedSettings(loadResult(original, cached: true))
+    #expect(state.settings == original)
+    #expect(state.settingsReadError != nil)
+    _ = state.begin("settings", choice: choice)
+    state.confirmedSettings(saved)
+    state.finished("settings")
+    #expect(state.settings == saved)
+    #expect(state.settingsReadError == nil)
+    state.loadedSettings(loadResult(original, cached: true))
+    #expect(state.settings == saved)
+    #expect(state.settingsReadError != nil)
+    state.loadedSettings(loadResult(original))
+    #expect(state.settings == original)
+    #expect(state.settingsReadError == nil)
+}
+
+@Test(arguments: ["a1", ""])
+func onlyAFreshMatchingAccountResolvesAnUncertainSave(choice: String) {
+    var state = RepaymentState()
+    let account = PeopleSettings(repaymentAccountId: choice.isEmpty ? nil : choice)
+    let first = state.begin("settings", choice: choice)
+    state.failed("settings", choice: choice, attempt: first, error: timeout, message: timeout.message)
+    state.loadedSettings(loadResult(account, cached: true))
+    #expect(state.message("settings") != nil)
+    state.loadedSettings(loadResult(PeopleSettings(repaymentAccountId: "a2")))
+    #expect(state.message("settings") != nil)
+    state.loadedSettings(loadResult(account))
+    #expect(state.message("settings") == nil)
+    #expect(state.begin("settings", choice: choice).key != first.key)
+}
+
 @Test func noChoiceForOneItemOrAPaybackThatClearsThemAll() {
     #expect(!PaybackFill.hasChoice([], paybackCents: 100))
     #expect(!PaybackFill.hasChoice([item("a", left: 500)], paybackCents: 100))
@@ -76,6 +307,19 @@ private func item(_ id: String, left: Int, total: Int? = nil, date: String = "20
     let items = [item("a", left: 1000, date: "2026-03-01"), item("b", left: 2000, date: "2026-03-02"), item("c", left: 3000, date: "2026-03-03")]
     let filled = PaybackFill.amounts(items, selected: ["c|", "a|", "b|"], paybackCents: 2500)
     #expect(filled == [PaybackItem(transactionId: "a", lineId: nil, amountCents: 1000), PaybackItem(transactionId: "b", lineId: nil, amountCents: 1500)])
+}
+
+@Test func splitPaybackKeepsLineIdentityAndIgnoresStaleSelections() {
+    let items = ["L1", "L2"].map {
+        OpenItem(transactionId: "split", lineId: $0, date: "2024-02-29", payee: "Synthetic Moss",
+                 totalCents: 1_000_000_000, leftCents: 7, hasReceipt: false, paybacks: [])
+    }
+    let selected: Set<String> = ["split|", "split|L2", "split|gone"]
+    #expect(PaybackFill.reachable(items, selected: selected, paybackCents: 5) == ["split|L2"])
+    #expect(PaybackFill.amounts(items, selected: selected, paybackCents: 5) == [
+        PaybackItem(transactionId: "split", lineId: "L2", amountCents: 5)
+    ])
+    #expect(PaybackFill.amounts(items, selected: selected, paybackCents: -1).isEmpty)
 }
 
 @Test func amountsFromTheServerListFillOldestFirstEvenWhenTheExactMatchIsNewest() {

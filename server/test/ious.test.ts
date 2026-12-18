@@ -76,10 +76,11 @@ test('two paybacks linked to one item: the earlier is applied first, the later i
 
 test('invariant on random synthetic ledgers: sum of left = max(balance, 0), never negative', () => {
   let seed = 7;
-  const rnd = (k: number) => { seed = (seed * 1103515245 + 12345) % 2 ** 31; return seed % k; };
+  let linkedWriteOffs = 0;
+  const rnd = (k: number) => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return Math.floor(seed * k / 2 ** 32); };
   for (let run = 0; run < 300; run++) {
     const es: Tagged[] = [];
-    for (let i = 0; i < 1 + rnd(12); i++) {
+    for (let i = 0, count = 1 + rnd(12); i < count; i++) {
       const kind = rnd(5);
       const cents = 100 + rnd(9000);
       es.push(e(`r${run}-${i}`, kind < 3 ? -cents : cents, { paid_by: kind === 4 ? 1 : 0, forgiven: kind === 3 && rnd(4) === 0 ? 1 : 0 }));
@@ -89,15 +90,18 @@ test('invariant on random synthetic ledgers: sum of left = max(balance, 0), neve
       es.splice(rnd(es.length + 1), 0, e(`r${run}-even`, -(1 + rnd(-balance(es))), { forgiven: 1 }));
       es.splice(rnd(es.length + 1), 0, e(`r${run}-late`, -(100 + rnd(5000))));
     }
-    const items = es.filter((x) => x.amount < 0);
+    const items = es.filter((x) => x.amount < 0 && !x.forgiven);
     const backs = es.filter((x) => x.amount > 0 && !x.paid_by && !x.forgiven);
     const links: Link[] = [];
     for (const b of backs) for (const it of items) if (rnd(3) === 0) links.push(l(b.transaction_id, it.transaction_id, 1 + rnd(12000)));
     const s = settle(es, links);
+    if (s.paidBack.size && es.some((t) => t.forgiven && t.amount < 0)) linkedWriteOffs++;
     const lefts = [...s.items.values()].map((v) => v.leftCents);
     assert.ok(lefts.every((x) => x >= 0));
     assert.equal(lefts.reduce((a, b) => a + b, 0), Math.max(balance(es), 0), `run ${run}`);
+    assert.equal([...s.credit.values()].reduce((a, b) => a + b, 0), Math.max(-balance(es), 0), `credit run ${run}`);
   }
+  assert.ok(linkedWriteOffs > 0, 'exercise write-offs with applied links');
 });
 
 test('a write-off takes the leftover credit before a debt dated earlier but recorded later', () => {
@@ -119,6 +123,24 @@ test('two links from one payback onto one item report one entry each side', () =
   const s = settle(es, [l('back', 'item', 1000, '2026-04-01T00:00:00Z', { id: 'k1' }), l('back', 'item', 2000, '2026-04-02T00:00:00Z', { id: 'k2' })]);
   assert.deepEqual(s.items.get(entryKey('item', null))!.paybacks.map((p) => [p.transactionId, p.amountCents]), [['back', 3000]]);
   assert.deepEqual(s.paidBack.get(entryKey('back', null)), [{ transactionId: 'item', lineId: null, amountCents: 3000 }]);
+});
+
+test('a write-off uses excess from a shrunken charge before cutting another link', () => {
+  const es = [e('a', -10), e('b', -5), e('first', 10), e('second', 10), e('even', -5, { forgiven: 1 })];
+  const links = [l('first', 'a', 10), l('second', 'b', 10)];
+  const s = settle(es, links);
+  assert.equal(s.paidBack.get('first|')?.[0]?.amountCents, 10);
+  assert.equal(s.paidBack.get('second|')?.[0]?.amountCents, 5);
+  assert.equal(settle(es.filter((t) => t.transaction_id !== 'first'), links, false).shortCents, 0);
+});
+
+test('a removed charge releases its payback to cover a write-off', () => {
+  const es = [e('a', -10), e('first', 10), e('second', 10), e('even', -10, { forgiven: 1 })];
+  const links = [l('first', 'a', 10), l('second', 'removed', 10)];
+  const s = settle(es, links);
+  assert.equal(s.paidBack.get('first|')?.[0]?.amountCents, 10);
+  assert.deepEqual(left(s), { a: 0 });
+  assert.equal(settle([...es, e('later', 10)], links).credit.get('later|'), 10, 'the write-off uses the oldest unlinked credit first');
 });
 
 function app() {
@@ -187,6 +209,41 @@ test('PUT payback tags the deposit, clears its category, links items; GET offers
   // replace with "just the balance"
   assert.equal((await send('PUT', '/v1/transactions/dep/payback', 'pb-2', { personId: 'p1', items: [] })).statusCode, 200);
   assert.equal((deps.db.prepare('SELECT COUNT(*) AS n FROM iou_links').get() as { n: number }).n, 0);
+});
+
+test('a 200-item payback keeps selection order when the bank reduces it', async () => {
+  const { deps, get, send } = app();
+  const items = Array.from({ length: 200 }, (_, i) => ({ transactionId: `item-${i}`, amountCents: 1 }));
+  for (const { transactionId } of items) {
+    seedTxn(deps.db, { id: transactionId, accountId: 'a1', date: '2026-02-28', amountCents: -1, personId: 'p1' });
+  }
+  seedTxn(deps.db, { id: 'dep', accountId: 'a1', date: '2026-03-01', amountCents: 200, source: 'plaid', sourceId: 'd1' });
+  const url = '/v1/transactions/dep/payback';
+  assert.equal((await send('PUT', url, 'full', { personId: 'p1', items })).statusCode, 200);
+  deps.db.prepare("UPDATE transactions SET amount_cents = 12 WHERE id = 'dep'").run();
+  assert.equal((await get('/v1/transactions/dep')).iou.paidBack.at(-1).transactionId, 'item-11');
+  assert.equal((await get(url + '?personId=p1')).linked[11].transactionId, 'item-11');
+});
+
+test('competing paybacks claim a charge once and the winning retry replays', async () => {
+  const { deps, send, get } = app();
+  const amountCents = 1_000_000_000;
+  seedTxn(deps.db, { id: 'item', accountId: 'a1', date: '2026-02-28', amountCents: -amountCents, personId: 'p1' });
+  const ids = ['dep1', 'dep2'];
+  for (const id of ids) seedTxn(deps.db, { id, accountId: 'a1', date: '2026-03-01', amountCents });
+  const put = (id: string, amount: number) => send('PUT', `/v1/transactions/${id}/payback`, id,
+    { personId: 'p1', items: [{ transactionId: 'item', amountCents: amount }] });
+  for (const bad of [0, -1, amountCents + 1]) assert.equal((await put('dep1', bad)).statusCode, 400);
+  const results = await Promise.all(ids.map((id) => put(id, amountCents)));
+  assert.deepEqual(results.map((r) => r.statusCode).sort(), [200, 400]);
+  const winner = results.find((r) => r.statusCode === 200)!.json();
+  const links = deps.db.prepare('SELECT id FROM iou_links WHERE payback_transaction_id = ?').pluck();
+  const original = links.all(winner.id);
+  assert.equal(original.length, 1);
+  assert.deepEqual((await put(winner.id, amountCents)).json(), winner);
+  assert.deepEqual(links.all(winner.id), original);
+  assert.equal((await get('/v1/people/p1')).person.balanceCents, 0);
+  assert.equal((await get('/v1/people/p1')).spentOnThemCents, amountCents);
 });
 
 test('PUT payback validation: other person, closed item, over item, over payback, duplicate, money out, split without line, forgiven', async () => {
@@ -442,6 +499,20 @@ test('splitting a linked deposit moves its link to the person\'s positive line; 
   assert.deepEqual(row(), { l: personLine });
   assert.equal((await send('PUT', '/v1/transactions/dep/splits', 'ps-2', { lines: [] })).statusCode, 200);
   assert.equal(row(), undefined);
+});
+
+test('a reordered deposit split keeps a payback on its original line, even with two lines for one person', async () => {
+  const { deps, send, get } = app();
+  seedTxn(deps.db, { id: 'charge', accountId: 'a1', date: '2026-02-28', amountCents: -2, personId: 'p1' });
+  seedTxn(deps.db, { id: 'dep', accountId: 'a1', date: '2026-03-01', amountCents: 3 });
+  const lines = [1, 2].map((amountCents) => ({ id: `line-${amountCents}`, amountCents, personId: 'p1', categoryId: null, payee: 'Synthetic Quill' }));
+  for (const line of lines) seedSplit(deps.db, { ...line, transactionId: 'dep' });
+  const url = '/v1/transactions/dep/payback';
+  const items = [{ transactionId: 'charge', lineId: null, amountCents: 2 }];
+  assert.equal((await send('PUT', url, 'link', { personId: 'p1', lineId: 'line-2', items })).statusCode, 200);
+  const moved = (await send('PUT', '/v1/transactions/dep/splits', 'move', { lines: lines.reverse() })).json().splitLines;
+  assert.deepEqual((await get(`${url}?personId=p1&lineId=${moved[0].id}`)).linked, items);
+  assert.deepEqual((await get(`${url}?personId=p1&lineId=${moved[1].id}`)).linked, []);
 });
 
 test('cleanup lists live rows in the Reimbursement category, unsplit or by a split line, newest first', async () => {

@@ -1,19 +1,15 @@
 import HermesKit
 import SwiftUI
 
-/// Who owes the owner, and how much; likely repayments to confirm.
 struct WhoOwesView: View {
     @Environment(AppModel.self) private var model
     @State private var state: LoadState<[Person]> = .loading
-    @State private var suggestions: [RepaymentSuggestion] = []
-    @State private var settings: PeopleSettings?
+    @State private var repayments = RepaymentState()
     @State private var selected: LedgerTransaction?
     @State private var adding = false
     @State private var addingFor: LedgerTransaction?
     @State private var paying: PaybackTarget?
-    @State private var writes: [String: WriteGuard] = [:]
     @State private var busyIds: Set<String> = []
-    @State private var errors = RequestErrors()
     @State private var loadGeneration = OpenGeneration()
 
     var body: some View {
@@ -21,11 +17,16 @@ struct WhoOwesView: View {
             // swiftlint:disable:next multiple_closures_with_trailing_closure
             LoadingContent(state: state, retry: { Task { await load() } }) { loaded in
                 LastUpdated(loaded: loaded)
-                InlineError(message: errors.message)
-                if !suggestions.isEmpty {
+                if !loaded.fromCache {
+                    InlineError(message: repayments.readError)
+                    if let message = repayments.settingsReadError, message != repayments.readError {
+                        InlineError(message: message)
+                    }
+                }
+                if !repayments.suggestions.isEmpty {
                     Card {
                         Text("Possible repayments").textStyle(.headline)
-                        ForEach(suggestions) { suggestion in suggestionRow(suggestion) }
+                        ForEach(repayments.suggestions) { suggestion in suggestionRow(suggestion) }
                     }
                 }
                 let open = loaded.value.filter { $0.balanceCents != 0 }
@@ -36,13 +37,10 @@ struct WhoOwesView: View {
                 }
                 let settled = loaded.value.filter { $0.balanceCents == 0 }
                 if !settled.isEmpty {
-                    Card {
-                        Fold(title: "Settled") {
-                            ForEach(settled) { person in personLink(person) }
-                        }
-                    }
+                    Card { Fold(title: "Settled") { ForEach(settled) { person in personLink(person) } } }
                 }
-                if let settings { repaymentAccountCard(settings) }
+                if let settings = repayments.settings { repaymentAccountCard(settings) }
+                InlineError(message: repayments.message("settings"))
             }
         }
         .toolbar {
@@ -64,7 +62,12 @@ struct WhoOwesView: View {
             }
         }
         .sheet(item: $paying) { target in
-            PaybackPicker(target: target) { await load() }
+            PaybackPicker(target: target, onCancel: { writes in
+                if repayments.cancelPicker(target.transactionId, writes: writes) { Task { await load() } }
+            }, onDone: {
+                repayments.finished(target.transactionId)
+                await load()
+            })
         }
     }
 
@@ -85,6 +88,7 @@ struct WhoOwesView: View {
                     MoneyText(cents: suggestion.transaction.amountCents)
                 }
             }
+            InlineError(message: repayments.message(suggestion.id))
             HStack(spacing: Space.s) {
                 if let personId = suggestion.personId {
                     Button { Task { await tag(suggestion.transaction, personId) } } label: { suggestionAction("Confirm", primary: true) }
@@ -99,13 +103,12 @@ struct WhoOwesView: View {
                 }
                 Button {
                     Task {
-                        await perform("\(suggestion.id)|dismiss", lock: suggestion.id) { client, key in
+                        await perform("dismiss", lock: suggestion.id) { client, key in
                             try await client.dismissSuggestion(transactionId: suggestion.id, idempotencyKey: key)
+                            return nil
                         }
                     }
-                } label: {
-                    suggestionAction("Ignore")
-                }
+                } label: { suggestionAction("Ignore") }
             }
             .disabled(busyIds.contains(suggestion.id))
         }
@@ -132,73 +135,68 @@ struct WhoOwesView: View {
                 }
             }
             .textStyle(.subhead)
+            .disabled(busyIds.contains("settings"))
         }
     }
 
     private func setRepaymentAccount(_ id: String?) async {
-        await perform("settings|\(id ?? "")", lock: "settings") { client, key in
-            _ = try await client.putPeopleSettings(PeopleSettings(repaymentAccountId: id), idempotencyKey: key)
+        await perform(id ?? "", lock: "settings") { client, key in
+            let saved = try await client.putPeopleSettings(PeopleSettings(repaymentAccountId: id), idempotencyKey: key)
+            repayments.confirmedSettings(saved)
+            return nil
         }
     }
 
     private func tag(_ transaction: LedgerTransaction, _ personId: String) async {
         let target = PaybackTarget(transactionId: transaction.id, lineId: nil, personId: personId, paybackCents: transaction.amountCents)
-        await perform("\(transaction.id)|\(personId)", lock: transaction.id) { _, key in
-            if try await model.tagPayback(target, idempotencyKey: key) { paying = target }
+        await perform(personId, lock: transaction.id) { _, key in
+            try await model.tagPayback(target, idempotencyKey: key, choicesRead: { repayments.choicesRead(transaction.id) }) ? target : nil
         }
     }
 
-    /// One key per (target, choice): retrying an unknown outcome resends the same request, and a different choice is a new one.
-    /// `lock` keeps a second tap on the same suggestion from sending while the first is in flight.
-    private func perform(_ slot: String, lock: String, _ write: (APIClient, String) async throws -> Void) async {
-        guard let client = model.client, !busyIds.contains(lock) else { return }
-        busyIds.insert(lock)
-        errors.write = nil
+    // Lock the row, but retry an uncertain write only for the same choice.
+    private func perform(_ choice: String, lock: String, _ write: (APIClient, String) async throws -> PaybackTarget?) async {
+        guard let client = model.client, busyIds.insert(lock).inserted else { return }
         defer { busyIds.remove(lock) }
-        var writeGuard = writes[slot] ?? WriteGuard()
+        let attempt = repayments.begin(lock, choice: choice)
         do {
-            try await write(client, writeGuard.key)
-            writeGuard.didSucceed()
+            let target = try await write(client, attempt.key)
+            repayments.finished(lock, needsPicker: target != nil)
+            if let target { paying = target; return }
         } catch let error as PaybackChoicesUnavailable {
-            errors.write = error.localizedDescription
+            repayments.choicesRead(lock, error: error.localizedDescription)
+            return
         } catch {
-            writeGuard.didFail(error)
-            errors.write = writeGuard.unresolved ? "Couldn't confirm. Try again." : errorMessage(error)
+            repayments.failed(lock, choice: choice, attempt: attempt, error: error, message: errorMessage(error))
         }
-        writes[slot] = writeGuard
         await load()
     }
 
     private func load(coalescing: Bool = false) async {
         guard let reader = model.reader else { return }
         let gen = loadGeneration.next()
+        var current: Bool { !Task.isCancelled && loadGeneration.accepts(gen, presented: false) }
         async let references: Void = model.refreshReferenceData(coalescing: coalescing)
-        async let supporting: Void = loadSupporting(reader: reader, generation: gen)
+        async let suggestions = reader.read("/v1/people/suggestions", as: [RepaymentSuggestion].self)
+        async let loadedSettings = reader.read("/v1/people/settings", as: PeopleSettings.self)
         do {
             let people = try await reader.read("/v1/people", as: [Person].self)
-            guard !Task.isCancelled, loadGeneration.accepts(gen, presented: false) else { return }
-            state = .loaded(people)
+            if current { state = .loaded(people) }
         } catch {
-            guard !Task.isCancelled, loadGeneration.accepts(gen, presented: false) else { return }
-            state = .failed(errorMessage(error))
+            if current { state = .failed(errorMessage(error)) }
         }
-        _ = await (references, supporting)
-    }
-
-    private func loadSupporting(reader: Reader, generation: Int) async {
-        async let loadedSettings = try? reader.read("/v1/people/settings", as: PeopleSettings.self)
         do {
-            let found = try await reader.read("/v1/people/suggestions", as: [RepaymentSuggestion].self)
-            guard !Task.isCancelled, loadGeneration.accepts(generation, presented: false) else { return }
-            suggestions = found.value
-            errors.read = nil
+            let found = try await suggestions
+            if current { repayments.loaded(found) }
         } catch {
-            guard !Task.isCancelled, loadGeneration.accepts(generation, presented: false) else { return }
-            suggestions = []
-            errors.read = errorMessage(error)
+            if current { repayments.readFailed(errorMessage(error)) }
         }
-        let loaded = await loadedSettings
-        guard !Task.isCancelled, loadGeneration.accepts(generation, presented: false) else { return }
-        settings = loaded?.value ?? settings
+        do {
+            let loaded = try await loadedSettings
+            if current { repayments.loadedSettings(loaded) }
+        } catch {
+            if current { repayments.settingsReadError = errorMessage(error) }
+        }
+        await references
     }
 }
