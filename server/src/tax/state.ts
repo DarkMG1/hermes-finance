@@ -33,12 +33,7 @@ export function computeState(input: StateInput, model: StateModel | null): Retur
   for (const i of input.incomeByPeriod) {
     const resident = input.residency.some((p) => p.code === code && p.from <= i.date && i.date <= p.to);
     const amount = i.wagesCents + i.investmentCents;
-    if (i.extra) {
-      if (!resident && i.sourceState === code) taxed += amount;
-      if (resident && i.sourceState && i.sourceState !== code) doubled += amount;
-      continue;
-    }
-    if (resident || i.sourceState === code) taxed += amount;
+    if (resident ? !i.extra : i.sourceState === code) taxed += amount;
     if (resident && i.sourceState && i.sourceState !== code) doubled += amount;
   }
   const total = input.totalIncomeCents;

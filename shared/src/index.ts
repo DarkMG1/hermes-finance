@@ -710,7 +710,7 @@ export type UnresolvedShares = z.infer<typeof UnresolvedShares>;
 /** inferred: the owner hasn't set the account's method; basisMatched: the inferred method reproduces the broker's basis (false: FIFO by default). */
 export const TaxLots = z.object({
   lots: z.array(Lot), sales: z.array(Sale), methods: z.record(z.string(), LotMethod), inferred: z.record(z.string(), z.boolean()),
-  basisMatched: z.record(z.string(), z.boolean()), unresolved: z.array(UnresolvedShares),
+  basisMatched: z.record(z.string(), z.boolean()), basisUnavailable: z.record(z.string(), z.boolean()).optional(), unresolved: z.array(UnresolvedShares),
 });
 export type TaxLots = z.infer<typeof TaxLots>;
 export const TaxLine = z.object({ key: z.string(), label: z.string(), cents: Cents, source: z.string(), assumption: z.string().optional() });

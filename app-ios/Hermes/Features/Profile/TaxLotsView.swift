@@ -19,7 +19,7 @@ struct TaxLotsView: View {
                 ForEach(accounts, id: \.self) { account in
                     Section(model.accountName(account)) {
                         LotMethodRow(accountId: account, method: lots.methods[account], inferred: lots.inferred[account] ?? true,
-                                     matched: lots.basisMatched[account] ?? true) { await load() }
+                                     matched: lots.basisMatched[account] ?? true, basisUnavailable: lots.basisUnavailable[account] ?? false) { await load() }
                         ForEach(lots.lots.filter { $0.accountId == account }) { LotRow(lot: $0) { await load() } }
                         ForEach(lots.unresolved.filter { $0.accountId == account }) { UnresolvedRow(shares: $0) { await load() } }
                     }
@@ -52,8 +52,8 @@ private struct LotMethodRow: View {
     let accountId: String
     let method: String?
     let inferred: Bool
-    /// false: no method matched the cost basis, so FIFO is the default
     let matched: Bool
+    let basisUnavailable: Bool
     let onChange: () async -> Void
     @State private var writes = WriteGuard()
     /// the method of a write whose outcome is unknown: a retry of it reuses its key
@@ -63,13 +63,18 @@ private struct LotMethodRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Space.xs) {
             Picker("Lot method", selection: Binding { inferred ? "" : method ?? "" } set: { m in Task { await set(m.isEmpty ? nil : m) } }) {
-                Text("Inferred").tag("")
+                Text(basisUnavailable ? "Default (FIFO)" : "Inferred").tag("")
                 ForEach(Self.methods, id: \.value) { Text($0.label).tag($0.value) }
             }
             if let method {
                 let label = Self.methods.first { $0.value == method }?.label ?? method
-                let how = !inferred ? "set by you" : matched ? "inferred from the cost basis" : "the default: the cost basis matches no method"
-                Text("\(label), \(how)").textStyle(.caption, color: Palette.secondaryText)
+                if basisUnavailable {
+                    let choice = inferred ? "\(label) by default" : "\(label), set by you"
+                    Text("\(choice). The broker's cost basis is unavailable.").textStyle(.caption, color: Palette.secondaryText)
+                } else {
+                    let how = !inferred ? "set by you" : matched ? "inferred from the cost basis" : "the default: the cost basis matches no method"
+                    Text("\(label), \(how)").textStyle(.caption, color: Palette.secondaryText)
+                }
             }
             InlineError(message: error)
         }
