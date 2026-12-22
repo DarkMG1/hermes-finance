@@ -140,7 +140,7 @@ struct SplitLineSheet: View {
             if thenSplit { savedForSplit = true; splitting = saved; return }
             await onChange()
             // the tag is saved either way: with no items (or no read) it stays "just the balance"
-            if let target, let choices = try? await model.paybackChoices(target), PaybackFill.hasChoice(choices.items, paybackCents: target.paybackCents) {
+            if let target, let choices = try? await model.paybackChoices(target), choices.hasChoice(payback: target.paybackCents) {
                 paying = target
             } else {
                 dismiss()

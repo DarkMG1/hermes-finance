@@ -90,6 +90,12 @@ test('the default category: an income Gifts is refused, a lowercase gifts is reu
   assert.equal((deps.db.prepare("SELECT COUNT(*) FROM categories WHERE lower(name) = 'gifts'").pluck().get() as number), 1);
 });
 
+test('forgiveness checks the person before the owner date bounds', async () => {
+  const { send } = setup();
+  const r = await send('POST', '/v1/people/missing/forgive', { amountCents: 1, date: '1999-12-31' });
+  assert.deepEqual([r.statusCode, r.json().code], [404, 'NOT_FOUND']);
+});
+
 test('a forgiveness date runs from 2000-01-01 to a year after today', async () => {
   const { forgive } = setup();
   for (const date of ['1999-12-31', '2027-03-16']) {
@@ -122,6 +128,18 @@ test('calling it even on what the owner owes: settled, the spending nets, and a 
   assert.equal((await forgive({ amountCents: 4000, date: '2026-03-10' })).statusCode, 201, 'they-owe-me forgiveness unchanged');
 });
 
+test('calling it even uses the newest remaining payer category and ignores fully used credit', async () => {
+  const { deps, forgive, get } = setup();
+  seedCategory(deps.db, { id: 'other', name: 'Synthetic Fern' });
+  seedTxn(deps.db, { id: 'paid', accountId: 'a1', date: '2026-03-02', amountCents: 4000, personId: 'p1' });
+  for (const categoryId of ['c-food', 'other']) {
+    seedTxn(deps.db, { id: categoryId, accountId: 'manual', date: '2026-03-03', amountCents: -3, paidByPersonId: 'p1', categoryId });
+  }
+  const result = await forgive({ amountCents: 6, date: '2026-03-03' });
+  assert.equal(result.json().splitLines[1].categoryId, 'other');
+  assert.equal((await get('/v1/people/p1')).person.balanceCents, 0);
+});
+
 test('calling it even on an overpayment goes to Gifts and the extra never pays a later debt', async () => {
   const { get, send, deps } = setup();
   seedPerson(deps.db, { id: 'p2', name: 'Synthetic Wren' });
@@ -152,6 +170,20 @@ test('after an overpayment is written off, the payback links only what it has le
   assert.equal((await put(520)).statusCode, 200);
   const p = await get('/v1/people/p2');
   assert.deepEqual([p.person.balanceCents, p.openItems.map((i: { leftCents: number }) => i.leftCents)], [1000, [480, 520]]);
+});
+
+test('a deposit corrected below its write-off still allows Just the balance', async () => {
+  const { deps, get, send, forgive } = setup();
+  seedTxn(deps.db, { id: 'dep', accountId: 'a1', date: '2026-03-02', amountCents: 4500, personId: 'p1', source: 'plaid', sourceId: 'd1' });
+  const url = '/v1/transactions/dep/payback';
+  const link = { personId: 'p1', items: [{ transactionId: 'lunch', amountCents: 4000 }] };
+  assert.equal((await send('PUT', url, link)).statusCode, 200);
+  assert.equal((await forgive({ amountCents: 500, date: '2026-03-02' })).statusCode, 201);
+  deps.db.prepare("UPDATE transactions SET amount_cents = 400 WHERE id = 'dep'").run();
+  assert.equal((await get(url + '?personId=p1')).capacityCents, 0);
+  assert.equal((await send('PUT', url, { personId: 'p1', items: [{ transactionId: 'lunch', amountCents: 1 }] })).statusCode, 400);
+  assert.equal((await send('PUT', url, { personId: 'p1', items: [] })).statusCode, 200);
+  assert.deepEqual((await get(url + '?personId=p1')).linked, []);
 });
 
 test('calling it even goes to Gifts when part of the leftover is an overpayment, even with a newer row they paid', async () => {

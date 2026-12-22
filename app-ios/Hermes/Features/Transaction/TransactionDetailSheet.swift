@@ -323,7 +323,7 @@ struct TransactionDetailSheet: View {
             guard let target = paidBy.map(paybackTarget) else { return dismiss() }
             do {
                 guard let choices = try await model.paybackChoices(target),
-                      PaybackFill.hasChoice(choices.items, paybackCents: target.paybackCents) else { return dismiss() }
+                      choices.hasChoice(payback: target.paybackCents) else { return dismiss() }
                 closeAfterPaying = true
                 paying = target
             } catch {
