@@ -17,7 +17,7 @@ import { buildLots, lotsView } from '../tax/lots.ts';
 import { documentPage, getDocument, listDocuments, purgeUnlinked } from '../documents.ts';
 import { PROFILE_TOOLS } from './labels.ts';
 import { taxReference } from './tax-reference.ts';
-import { chatUsesProfile, getChat, searchChats } from './store.ts';
+import { chatUsesProfile, getChat, prefix, searchChats } from './store.ts';
 
 export type ToolDef = { name: string; description: string; input_schema: Record<string, unknown> };
 type Block = Record<string, unknown>;
@@ -101,7 +101,7 @@ const MESSAGE_MAX = 15_000;
 const clip = (text: string): string => {
   let n = text.length;
   while (JSON.stringify(text.slice(0, n)).length > MESSAGE_MAX) n = Math.floor(n * 0.8);
-  return n < text.length ? `${text.slice(0, n)}… [message cut]` : text;
+  return n < text.length ? `${prefix(text, n)}… [message cut]` : text;
 };
 
 const PROFILE: [string, Entry][] = [
@@ -192,7 +192,7 @@ const ENTRIES = new Map<string, Entry>([
     z.object({ year: z.number().int().min(2000).max(2100) }).strict(), (d, q) => taxReference(q.year, d.config.stateTaxFile)),
   entry('show_chart', 'Shows the owner a bar or line chart above your answer, at most 2 per answer. Every value must come from a tool result in this conversation. For unit usd_cents values are integer cents; for unit percent values are percentage points (12.5 = 12.5%).',
     z.object({ kind: z.enum(['bar', 'line']), title: z.string().min(1).max(60), unit: z.enum(['usd_cents', 'count', 'percent']),
-      points: z.array(z.object({ label: z.string().min(1).max(24), value: z.number() }).strict()).min(2).max(31) }).strict()
+      points: z.array(z.object({ label: z.string().min(1).max(24), value: z.number().refine((v) => Math.abs(v) < 1e15, 'value too large to plot') }).strict()).min(2).max(31) }).strict()
       .refine((c) => c.unit !== 'usd_cents' || c.points.every((p) => Number.isInteger(p.value)), { message: 'usd_cents values must be integer cents', path: ['points'] }),
     () => ({ shown: true })),
 ]);
@@ -223,58 +223,58 @@ const shorten = (v: unknown, cap: number, keys = TEXT_KEYS, cut = { any: false }
     const y = shorten(x, cap, keys, cut);
     if (!(keys.has(k) && typeof y === 'string' && y.length > cap)) return [k, y];
     cut.any = true;
-    return [k, `${y.slice(0, cap)}…`];
+    return [k, `${prefix(y, cap)}…`];
   }))
     : v);
 
-/** Fits a result under RESULT_MAX; outside text is always cut to 500 characters first, and the result says so (a list cut goes under items). Paged results are re-run with half the limit so nextCursor
- * stays the function's own, then long text is shortened further; a page never drops rows (nextCursor points past them). Other arrays are trimmed, largest first; points (oldest first) keep the newest. */
+// Re-run smaller pages so nextCursor still points to the first omitted row.
 function fit(e: Entry, deps: Deps, input: Record<string, unknown>, today: string, ctx: ToolContext, result: unknown): string {
   const cut = { any: false };
-  const tidy = (r: unknown) => shorten(r, 500, OUTSIDE_KEYS, cut);
-  result = tidy(result);
-  const CUT = { truncated: true, cutNote: 'Long bank or document text cut at 500 characters (ends in …).' };
-  let s = JSON.stringify(!cut.any ? result : Array.isArray(result) ? { items: result, ...CUT } : { ...(result as object), ...CUT });
+  let out = shorten(result, 500, OUTSIDE_KEYS, cut);
+  const flagged = (cutNote: string): Block => ({ ...(Array.isArray(out) ? { items: out } : out as Block), truncated: true, cutNote });
+  let s = JSON.stringify(cut.any ? flagged('Long bank or document text cut at 500 characters (ends in …).') : out);
   if (s.length <= RESULT_MAX) return s;
-  const NOTE = { truncated: true, cutNote: e.def.name === 'read_chat' ? 'Oldest messages left out.' : 'Result cut; narrow the dates or filters.' };
-  let out = result;
-  let limit = typeof input.limit === 'number' ? input.limit : 0;
-  while (s.length > RESULT_MAX && limit > 1) {
+  const note = e.def.name === 'read_chat' ? 'Oldest messages left out.' : 'Result cut; narrow the dates or filters.';
+  let limit = Number(input.limit);
+  while (limit > 1) {
     limit = Math.floor(limit / 2);
-    out = tidy(e.run(deps, { ...input, limit }, today, ctx));
-    s = JSON.stringify({ ...(out as object), ...NOTE });
-  }
-  if (out && typeof out === 'object') {
-    let obj: Record<string, unknown> = Array.isArray(out) ? { items: out, ...NOTE } : { ...(out as Record<string, unknown>), ...NOTE };
-    s = JSON.stringify(obj);
-    for (const cap of [500, 100]) if (s.length > RESULT_MAX) { obj = shorten(obj, cap) as typeof obj; s = JSON.stringify(obj); }
-    const arrays = () => ('nextCursor' in obj ? [] : ARRAY_KEYS.filter((k) => Array.isArray(obj[k]) && (obj[k] as unknown[]).length));
-    while (s.length > RESULT_MAX && arrays().length) {
-      const k = arrays().sort((x, y) => (obj[y] as unknown[]).length - (obj[x] as unknown[]).length)[0]!;
-      const a = obj[k] as unknown[];
-      // a lone entry (one person's open charges) keeps itself and gives up its own list first
-      const one = a.length === 1 && a[0] && typeof a[0] === 'object' ? a[0] as Record<string, unknown> : null;
-      const inner = one && ARRAY_KEYS.find((x) => Array.isArray(one[x]) && (one[x] as unknown[]).length);
-      const n = Math.floor(((inner ? one[inner] : a) as unknown[]).length * 0.8);
-      obj[k] = inner ? [{ ...one, [inner]: (one[inner] as unknown[]).slice(0, n) }] : k === 'points' || k === 'messages' ? a.slice(a.length - n) : a.slice(0, n);
-      s = JSON.stringify(obj);
-    }
+    out = shorten(e.run(deps, { ...input, limit }, today, ctx), 500, OUTSIDE_KEYS);
+    s = JSON.stringify(flagged(note));
     if (s.length <= RESULT_MAX) return s;
   }
+  let obj = flagged(note);
+  s = JSON.stringify(obj);
+  for (const cap of [500, 100]) {
+    if (s.length <= RESULT_MAX) return s;
+    obj = shorten(obj, cap) as Block;
+    s = JSON.stringify(obj);
+  }
+  const arrays = (v: Block) => ARRAY_KEYS.filter((k) => Array.isArray(v[k]) && v[k].length);
+  while (s.length > RESULT_MAX && !('nextCursor' in obj)) {
+    const k = arrays(obj).sort((x, y) => (obj[y] as unknown[]).length - (obj[x] as unknown[]).length)[0];
+    if (!k) break;
+    const a = obj[k] as unknown[];
+    // Keep the only person and trim their charges first.
+    const one = a.length === 1 && a[0] && typeof a[0] === 'object' ? a[0] as Block : null;
+    const inner = one && arrays(one)[0];
+    const list = inner ? one[inner] as unknown[] : a;
+    const n = Math.floor(list.length * 0.8);
+    obj[k] = inner ? [{ ...one, [inner]: list.slice(0, n) }] : k === 'points' || k === 'messages' ? a.slice(a.length - n) : a.slice(0, n);
+    s = JSON.stringify(obj);
+  }
+  if (s.length <= RESULT_MAX) return s;
   let n = RESULT_MAX;
   const raw = JSON.stringify(out);
-  do { n = Math.floor(n * 0.8); s = JSON.stringify({ truncated: true, partial: raw.slice(0, n) }); } while (s.length > RESULT_MAX);
+  do { n = Math.floor(n * 0.8); s = JSON.stringify({ truncated: true, partial: prefix(raw, n) }); } while (s.length > RESULT_MAX);
   return s;
 }
 
-/** profile: the result holds financial profile data, from a profile tool or from a past chat that held it, so the asking chat now does too.
- *  images: document_pages' pages, sent after content as tool_result blocks. */
 export function runTool(deps: Deps, name: string, input: unknown, ctx: ToolContext = {}): { content: string; isError: boolean; profile?: boolean; images?: ToolImage[] } {
   const fail = (error: string) => ({ content: JSON.stringify({ error }), isError: true });
   const e = ENTRIES.get(name);
   if (!e) return fail(`unknown tool ${name}`);
   if (PROFILE_TOOLS.has(name) && !ctx.profileUnlocked) return fail(LOCKED);
-  const parsed = e.schema.safeParse(input ?? {});
+  const parsed = e.schema.safeParse(input);
   if (!parsed.success) return fail(z.prettifyError(parsed.error));
   try {
     const today = localDay(deps.now());

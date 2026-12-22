@@ -31,7 +31,6 @@ public enum JSONValue: Codable, Sendable, Equatable {
         case .object(let v): try c.encode(v)
         }
     }
-
 }
 
 public struct ChatSummary: Codable, Sendable, Identifiable, Hashable {
@@ -39,6 +38,14 @@ public struct ChatSummary: Codable, Sendable, Identifiable, Hashable {
     public let title: String
     public let createdAt: String
     public let updatedAt: String
+
+    public static func titlePrefix(_ text: String) -> String {
+        var units = 0
+        return String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix {
+            units += $0.utf16.count
+            return units <= 60
+        })
+    }
 }
 
 public struct ChatList: Codable, Sendable { public let chats: [ChatSummary] }
@@ -66,7 +73,7 @@ public struct ChatChart: Equatable, Sendable {
 
     /// The server's show_chart schema (strict keys, lengths in UTF-16 units like JavaScript), so a chart it rejected shows as a plain line.
     public init?(_ tool: ChatToolUse) {
-        guard tool.name == "show_chart", Set(tool.input.keys) == ["kind", "title", "unit", "points"],
+        guard tool.name == "show_chart", tool.input.count == 4,
               case .string(let kind)? = tool.input["kind"], let kind = Kind(rawValue: kind),
               case .string(let title)? = tool.input["title"], (1...60).contains(title.utf16.count),
               case .string(let unit)? = tool.input["unit"], let unit = Unit(rawValue: unit),
@@ -74,7 +81,7 @@ public struct ChatChart: Equatable, Sendable {
         var points: [Point] = []
         for item in raw {
             // the bound keeps Money.format's Int conversion from trapping
-            guard case .object(let point) = item, Set(point.keys) == ["label", "value"],
+            guard case .object(let point) = item, point.count == 2,
                   case .string(let label)? = point["label"], (1...24).contains(label.utf16.count),
                   case .number(let value)? = point["value"], abs(value) < 1e15, unit != .usdCents || value == value.rounded() else { return nil }
             points.append(Point(label: label, value: value))
@@ -94,15 +101,19 @@ public struct ChatChart: Equatable, Sendable {
     /// Local dates when every label is YYYY-MM or YYYY-MM-DD, so a line can use a time axis.
     public var dates: [Date]? {
         let style = Date.ISO8601FormatStyle(timeZone: .current).year().month().day()
-        let dates = points.compactMap { point in
-            [7, 10].contains(point.label.count) ? try? Date(point.label.count == 7 ? point.label + "-01" : point.label, strategy: style) : nil
+        var dates: [Date] = []
+        for point in points {
+            let day = point.label.count == 7 ? point.label + "-01" : point.label
+            guard let date = try? Date(day, strategy: style), date.formatted(style) == day else { return nil }
+            dates.append(date)
         }
-        return dates.count == points.count ? dates : nil
+        return dates
     }
 }
 
 public struct ChatMessage: Codable, Sendable, Identifiable, Equatable {
     public var id: String
+    public var clientId: String?
     public var role: String
     public var text: String
     public var tools: [ChatToolUse]
@@ -129,6 +140,46 @@ public struct ChatDetail: Codable, Sendable {
     public let messages: [ChatMessage]
 }
 
+@MainActor
+public final class ChatReads {
+    private var generation = 0
+    public private(set) var sendGeneration = 0
+
+    public init() {}
+
+    public func sent() {
+        sendGeneration += 1
+        generation += 1
+    }
+
+    @discardableResult
+    public func stop(stream: Task<Void, Never>?, request: @escaping @MainActor () async -> Void,
+                     reload: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        let sent = sendGeneration
+        return Task {
+            await request()
+            stream?.cancel()
+            await stream?.value
+            guard sent == sendGeneration else { return }
+            await reload()
+        }
+    }
+
+    public func load<Value>(sending: Bool = false, unlocked: () -> Bool, fetch: @MainActor (Bool) async throws -> Value) async throws -> Value? {
+        guard !sending, !Task.isCancelled else { return nil }
+        generation += 1
+        let request = generation, open = unlocked()
+        let result: Result<Value, Error>
+        do { result = .success(try await fetch(open)) } catch { result = .failure(error) }
+        guard request == generation, open == unlocked(), !Task.isCancelled else { return nil }
+        return try result.get()
+    }
+}
+
+public enum ChatStop: Sendable {
+    case clientId(String), messageId(String)
+}
+
 public struct AiUsage: Codable, Sendable, Equatable {
     public let month: String
     public let costCents: Int
@@ -147,13 +198,12 @@ public struct SSEParser: Sendable {
     public init() {}
 
     public mutating func feed(_ chunk: String) -> [ChatEvent] {
-        buffer = (buffer + chunk).replacingOccurrences(of: "\r\n", with: "\n")
-        var events: [ChatEvent] = []
-        while let end = buffer.range(of: "\n\n") {
-            if let event = Self.event(String(buffer[..<end.lowerBound])) { events.append(event) }
-            buffer.removeSubrange(..<end.upperBound)
-        }
-        return events
+        buffer += chunk
+        if buffer.contains("\r\n") { buffer = buffer.replacingOccurrences(of: "\r\n", with: "\n") }
+        let blocks = buffer.split(separator: "\n\n", omittingEmptySubsequences: false)
+        guard blocks.count > 1 else { return [] }
+        buffer = String(blocks.last!)
+        return blocks.dropLast().compactMap(Self.event)
     }
 
     private struct Data: Decodable {
@@ -167,16 +217,16 @@ public struct SSEParser: Sendable {
         return String(value.hasPrefix(" ") ? value.dropFirst() : value)
     }
 
-    private static func event(_ block: String) -> ChatEvent? {
+    private static func event(_ block: Substring) -> ChatEvent? {
         var name = "", data: [String] = []
-        for line in block.split(separator: "\n", omittingEmptySubsequences: false) {
+        for line in block.split(separator: "\n") {
             if line.hasPrefix("event:") {
                 name = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
             } else if line.hasPrefix("data:") {
                 data.append(dataValue(line))
             }
         }
-        guard let d = try? JSONDecoder().decode(Data.self, from: Foundation.Data(data.joined(separator: "\n").utf8)) else { return nil }
+        guard !data.isEmpty, let d = try? JSONDecoder().decode(Data.self, from: Foundation.Data(data.joined(separator: "\n").utf8)) else { return nil }
         switch name {
         case "tool": return d.name.map { .tool(name: $0, label: d.label ?? $0, input: d.input ?? [:]) }
         case "text": return d.text.map { .text($0) }
@@ -190,13 +240,32 @@ public struct SSEParser: Sendable {
 /// The conversation the screen shows while an answer streams. Tools live on the message, so they survive its id change on done.
 public struct ChatThread: Sendable, Equatable {
     public var messages: [ChatMessage]
+    private var replacedFailureId: String?
+
     public init(_ detail: ChatDetail) { messages = detail.messages }
     public init() { messages = [] }
 
     public var isStreaming: Bool { messages.last?.status == "streaming" }
 
-    /// Some answer here was left out until the profile is unlocked; the server refuses another question until then.
     public var holdsLockedProfile: Bool { messages.contains { $0.profileLocked == true } }
+
+    public func canResync(from detail: ChatDetail) -> Bool {
+        guard let local = messages.last(where: { $0.role == "user" }) else { return true }
+        guard let saved = detail.messages.last(where: { $0.role == "user" }) else { return false }
+        if saved.clientId != nil {
+            let id = local.clientId ?? local.id
+            return detail.messages.contains { $0.role == "user" && $0.clientId == id }
+        }
+        // Older servers omit clientId, so an earlier identical question must not erase Retry.
+        if detail.messages.last?.id == replacedFailureId { return false }
+        return saved.id == local.id || (saved.text == local.text && detail.messages.count >= messages.count)
+    }
+
+    public func stopTarget(local: Bool) -> ChatStop? {
+        guard isStreaming, let answer = messages.last else { return nil }
+        if local, let question = messages.dropLast().last { return .clientId(question.id) }
+        return .messageId(answer.id)
+    }
 
     /// Send turns into Stop where it stands, so a second tap meant for Send would stop the answer it just sent.
     /// Stop counts once 1.5 s have passed or the answer has started; with no `sentAt` (an answer from an earlier visit) it always counts.
@@ -207,6 +276,14 @@ public struct ChatThread: Sendable, Equatable {
 
     public mutating func send(text: String, clientId: String, now: String) {
         guard !isStreaming else { return }
+        if messages.last?.status == "failed" {
+            let failed = messages.removeLast()
+            // Repeated offline retries still replace the same saved failure.
+            replacedFailureId = replacedFailureId ?? failed.id
+            if messages.last?.role == "user" { messages.removeLast() }
+        } else {
+            replacedFailureId = nil
+        }
         messages.append(ChatMessage(id: clientId, role: "user", text: text, tools: [], status: "done", errorCode: nil, createdAt: now))
         messages.append(ChatMessage(id: clientId + "-answer", role: "assistant", text: "", tools: [], status: "streaming", errorCode: nil, createdAt: now))
     }
@@ -247,9 +324,17 @@ extension APIClient {
         try decode(try await getData("/v1/chats/\(id)", query: profileUnlocked ? [URLQueryItem(name: "profileUnlocked", value: "1")] : []))
     }
 
+    @MainActor
+    public func chatTitle(id: String, question: String, unlocked: () -> Bool) async -> (title: String, automatic: Bool)? {
+        let open = unlocked()
+        guard let detail = try? await chat(id: id, profileUnlocked: open), open == unlocked() else { return nil }
+        let legacy = String(decoding: question.trimmingCharacters(in: .whitespacesAndNewlines).utf16.prefix(60), as: UTF16.self)
+        return (detail.title, detail.title == ChatSummary.titlePrefix(question) || detail.title == legacy)
+    }
+
     /// The owner's title (1 to 60 characters once trimmed); the automatic title never replaces it.
     public func renameChat(id: String, title: String) async throws {
-        try await send("PATCH", "/v1/chats/\(id)", body: JSONEncoder().encode(["title": title]), idempotencyKey: nil, timeout: 20)
+        try await send("PATCH", "/v1/chats/\(id)", body: JSONEncoder().encode(["title": ChatSummary.titlePrefix(title)]), idempotencyKey: nil, timeout: 20)
     }
 
     public func deleteChat(id: String) async throws {
@@ -257,8 +342,13 @@ extension APIClient {
     }
 
     /// Returns once the server has saved the running answer as stopped, or at once when nothing is running.
-    public func stopChat(id: String) async throws {
-        try await send("POST", "/v1/chats/\(id)/stop", body: nil, idempotencyKey: nil, timeout: 30)
+    public func stopChat(id: String, target: ChatStop? = nil) async throws {
+        let query: [URLQueryItem] = switch target {
+        case .clientId(let id): [URLQueryItem(name: "clientId", value: id)]
+        case .messageId(let id): [URLQueryItem(name: "messageId", value: id)]
+        case nil: []
+        }
+        try await send("POST", "/v1/chats/\(id)/stop", query: query, body: nil, idempotencyKey: nil, timeout: 30)
     }
 
     public func aiUsage() async throws -> AiUsage { try decode(try await getData("/v1/ai/usage")) }
@@ -269,9 +359,7 @@ extension APIClient {
     }
 }
 
-/// How a streamed answer types out: a steady pace that speeds up to stay within about a second of what arrived, and flushes fast once the answer
-/// has ended. It stops only at word ends, and never inside Markdown that shows raw while half typed: an unclosed `**`, `*` or `` ` `` span on
-/// the line still arriving, or a table row (a header waits for its separator row). Counts are Characters.
+/// Keep unfinished Markdown off screen until the text can render as a whole.
 public enum TypingPace {
     /// Characters per second when the text keeps up.
     static let base = 90.0
@@ -296,14 +384,14 @@ public enum TypingPace {
     static func settle(_ c: [Character], _ target: Int, complete: Bool) -> Int {
         var n = target, held = false
         while true {
-            let next = step(c, n, complete: complete)
+            let next = step(c, n, complete: complete, held: held)
             if next == n || (held && next > n) { return n }
             held = held || next < n
             n = next
         }
     }
 
-    private static func step(_ c: [Character], _ n: Int, complete: Bool) -> Int {
+    private static func step(_ c: [Character], _ n: Int, complete: Bool, held: Bool) -> Int {
         guard n > 0 else { return n }
         if n < c.count, !c[n].isWhitespace, !c[n - 1].isWhitespace {
             let end = c[n...].firstIndex(where: \.isWhitespace) ?? c.count
@@ -313,37 +401,119 @@ public enum TypingPace {
             let start = (c[..<n].lastIndex(where: \.isWhitespace) ?? -1) + 1
             if n - start < longestWord { return start }
         }
-        let start = lineStart(c, n - 1), end = c[start...].firstIndex(of: "\n")
-        if c[start] == "|" { return tableRow(c, n, start: start, end: end, complete: complete) }
-        guard end == nil, !complete else { return n }
-        return span(c, n, start: start)
+        let start = lineStart(c, n - 1)
+        let first = contentStart(c, start)
+        if first == c.count && !complete { return start }
+        guard let paragraph = paragraph(c, at: start) else { return n }
+        if first < c.count, c[first] == "|" { return tableRow(c, start: start, end: paragraph.upperBound, complete: complete) }
+        return span(c, n, paragraph: paragraph, held: held, complete: complete)
     }
 
-    private static func tableRow(_ c: [Character], _ n: Int, start: Int, end: Int?, complete: Bool) -> Int {
-        guard let end else { return complete ? c.count : start }
-        let previous = start == 0 ? nil : lineStart(c, start - 1)
-        guard previous.map({ c[$0] != "|" }) ?? true else { return max(n, end + 1) }
-        // a header row shows with its separator row, or as text once the next line shows it isn't a table
+    private static func contentStart(_ c: [Character], _ start: Int) -> Int {
+        var i = start
+        while i < min(c.count, start + 3), c[i] == " " { i += 1 }
+        return i
+    }
+
+    private static func tableRow(_ c: [Character], start: Int, end: Int, complete: Bool) -> Int {
+        guard end < c.count else { return complete ? c.count : start }
         let separator = end + 1
-        guard separator < c.count else { return complete ? max(n, separator) : start }
-        guard c[separator] == "|" else { return max(n, separator) }
-        if let close = c[separator...].firstIndex(of: "\n") { return max(n, close + 1) }
+        if start > 0, c[contentStart(c, lineStart(c, start - 1))] == "|" { return separator }
+        let first = contentStart(c, separator)
+        guard first < c.count else { return complete ? separator : start }
+        guard c[first] == "|" else { return separator }
+        if let close = c[separator...].firstIndex(where: \.isNewline) { return close + 1 }
         return complete ? c.count : start
     }
 
-    /// An opener on the line still arriving: show through its closer, or wait for one.
-    private static func span(_ c: [Character], _ n: Int, start: Int) -> Int {
-        var code: Int?, open: [(at: Int, run: Int)] = [], i = start
-        while i < n {
+    private static func fenced(_ line: ArraySlice<Character>, opener: inout ArraySlice<Character>?) -> Bool {
+        if let open = opener {
+            if line.starts(with: open), line.drop(while: { $0 == open.first }).allSatisfy(\.isWhitespace) { opener = nil }
+            return true
+        }
+        guard let first = line.first, first == "`" || first == "~" else { return false }
+        let run = line.prefix { $0 == first }
+        guard run.count >= 3, first != "`" || !line.dropFirst(run.count).contains("`") else { return false }
+        opener = run
+        return true
+    }
+
+    private static func orderedMarker(_ line: ArraySlice<Character>) -> Int? {
+        let digits = line.prefix(9).prefix(while: \.isNumber)
+        let rest = line.dropFirst(digits.count)
+        guard !digits.isEmpty, let delimiter = rest.first, ".)".contains(delimiter),
+              rest.dropFirst().first?.isWhitespace == true else { return nil }
+        return Int(String(digits))
+    }
+
+    // Both sides of a cut need the same paragraph boundaries, and fenced lines have no inline Markdown.
+    private static func paragraph(_ c: [Character], at start: Int) -> Range<Int>? {
+        var line = 0, lower = 0, ordered = false
+        var fence: ArraySlice<Character>?
+        while line < c.count {
+            let first = contentStart(c, line)
+            guard first < c.count else { break }
+            let end = c[first...].firstIndex(where: \.isNewline) ?? c.count
+            let code = fenced(c[first..<end], opener: &fence)
+            if code || c[first].isNewline || c[first] == "|" {
+                if line > start { return lower..<line }
+                if line == start { return code ? nil : line..<end }
+                lower = end + 1
+                ordered = false
+            } else {
+                let number = orderedMarker(c[first...])
+                let bullet = "-+*".contains(c[first]) && c[(first + 1)...].first?.isWhitespace == true
+                // Only an ordered list starting at one can interrupt ordinary prose.
+                if bullet || (number != nil && (lower == line || ordered || number == 1)) {
+                    if line > start { return lower..<line }
+                    lower = line
+                    ordered = number != nil
+                }
+            }
+            line = end + 1
+        }
+        return lower..<c.count
+    }
+
+    private typealias Opener = (at: Int, run: Int)
+
+    private static func isCardMask(_ c: [Character], _ opener: Opener) -> Bool {
+        opener.run >= 4 && c[(opener.at + opener.run)...].prefix(while: \.isNumber).count == 4
+    }
+
+    private static func matchingOpener(_ open: [Opener], _ run: Int) -> Int? {
+        var remaining = run
+        for j in open.indices.reversed() {
+            remaining -= open[j].run
+            if remaining == 0 || open[j].run == run { return j }
+        }
+        return nil
+    }
+
+    private static func span(_ c: [Character], _ n: Int, paragraph: Range<Int>, held: Bool, complete: Bool) -> Int {
+        var code: Int?, open: [Opener] = [], i = paragraph.lowerBound
+        var result = n
+        func close(_ at: Int, _ end: Int) {
+            guard at < n, n < end else { return }
+            result = held ? min(result, at) : end
+        }
+        while i < paragraph.upperBound && (i < n || code != nil || !open.isEmpty) {
             if c[i] == "`" {
+                if let code { close(code, i + 1) }
                 code = code == nil ? i : nil
                 i += 1
             } else if code == nil, c[i] == "*" {
                 let run = c[i...].prefix { $0 == "*" }.count
-                if i + run > n { return i + run }
-                if open.last?.run == run {
-                    open.removeLast()
-                } else if i + run < c.count, !c[i + run].isWhitespace {
+                let left = i > 0 ? c[i - 1] : " "
+                let right = i + run < c.count ? c[i + run] : " "
+                let closes = flanking(left, right), opens = flanking(right, left)
+                if closes, !opens, open.last?.run == 3, run < 3 {
+                    // Bold and italic can start together but end at different words.
+                    open[open.count - 1].run -= run
+                } else if closes, let j = matchingOpener(open, run) {
+                    close(open[j].at, i + run)
+                    open.removeSubrange(j...)
+                } else if opens {
                     open.append((i, run))
                 }
                 i += run
@@ -351,13 +521,20 @@ public enum TypingPace {
                 i += 1
             }
         }
-        if let code { return c[n...].firstIndex(of: "`").map { $0 + 1 } ?? code }
-        guard let first = open.first, let last = open.last else { return n }
-        let marker = String(repeating: "*", count: last.run)
-        return String(c[n...]).range(of: marker).map { n + String(c[n...])[..<$0.upperBound].count } ?? first.at
+        if !complete, i == c.count {
+            // A lone star on an earlier line can be multiplication or a footnote.
+            let last = lineStart(c, i)
+            let pending = open.first { ($0.at >= last || c[$0.at...].starts(with: "**")) && !isCardMask(c, $0) }
+            if let at = pending?.at ?? code { return min(result, at) }
+        }
+        return result
+    }
+
+    private static func flanking(_ inside: Character, _ outside: Character) -> Bool {
+        !inside.isWhitespace && (!(inside.isPunctuation || inside.isSymbol) || outside.isWhitespace || outside.isPunctuation || outside.isSymbol)
     }
 
     private static func lineStart(_ c: [Character], _ i: Int) -> Int {
-        (c[..<i].lastIndex(of: "\n") ?? -1) + 1
+        (c[..<i].lastIndex(where: \.isNewline) ?? -1) + 1
     }
 }

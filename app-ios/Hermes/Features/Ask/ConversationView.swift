@@ -12,6 +12,7 @@ struct ConversationView: View {
     /// the list's title, so an opened chat doesn't read "New chat" until it loads
     @State var title = ""
     @State private var thread: ChatThread?
+    @State private var reads = ChatReads()
     @State private var loadError: String?
     @State var draft = ""
     /// a question handed over while this chat is open: added below what's typed
@@ -193,10 +194,10 @@ struct ConversationView: View {
         }
         guard let client = model.client else { return }
         do {
-            let detail = try await client.chat(id: chatId, profileUnlocked: profileUnlocked.wrappedValue)
-            let lastQuestion = { (messages: [ChatMessage]) in messages.last { $0.role == "user" }?.text }
-            guard stream == nil, !resync || detail.messages.count > thread?.messages.count ?? 0
-                    || lastQuestion(detail.messages) == lastQuestion(thread?.messages ?? []) else { return }
+            let detail = try await reads.load(sending: stream != nil, unlocked: { profileUnlocked.wrappedValue }, fetch: {
+                try await client.chat(id: chatId, profileUnlocked: $0)
+            })
+            guard let detail, !resync || thread?.canResync(from: detail) != false else { return }
             let first = thread == nil
             thread = ChatThread(detail)
             title = detail.title
@@ -204,7 +205,6 @@ struct ConversationView: View {
             // the initial bottom anchor applied to the empty screen before the chat came in: open on the newest answer
             if first { Task { position.scrollTo(edge: .bottom) } }
         } catch {
-            guard !Task.isCancelled else { return }
             loadError = errorMessage(error)
         }
     }
@@ -249,7 +249,7 @@ struct ConversationView: View {
         sends += 1
         // setting a FocusState left the keyboard up in the simulator; this is what AskLock does too
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        if title.isEmpty { title = String(text.prefix(60)) }
+        if title.isEmpty { title = ChatSummary.titlePrefix(text) }
         ask(text, clientId: UUID().uuidString)
     }
 
@@ -262,14 +262,10 @@ struct ConversationView: View {
 
     private func ask(_ text: String, clientId: String) {
         guard let client = model.client else { return }
-        // the server replaces a failed answer and its question with the next one
-        if thread?.messages.last?.status == "failed" {
-            thread?.messages.removeLast()
-            if thread?.messages.last?.role == "user" { thread?.messages.removeLast() }
-        }
         // a stopped first answer leaves the chat to be named after the next done one
         let firstAnswer = !(thread?.messages.contains { $0.role == "assistant" && $0.status == "done" } ?? false)
         thread?.send(text: text, clientId: clientId, now: Date().ISO8601Format())
+        reads.sent()
         sentAt = .now
         typed = reduceMotion || voiceOver ? nil : 0
         pinned = true
@@ -316,28 +312,23 @@ struct ConversationView: View {
     private func refreshTitle(client: APIClient, firstAnswer: Bool) {
         guard firstAnswer, thread?.messages.last?.status == "done", let chatId,
               let question = thread?.messages.first(where: { $0.role == "user" })?.text else { return }
-        // the server's title from the first question: trimmed, first 60 UTF-16 units (JavaScript's slice)
-        let auto = String(decoding: question.trimmingCharacters(in: .whitespacesAndNewlines).utf16.prefix(60), as: UTF16.self)
         Task {
             for wait in [3, 5] {
                 try? await Task.sleep(for: .seconds(wait))
-                guard let detail = try? await client.chat(id: chatId) else { continue }
-                title = detail.title
-                if detail.title != auto { return }
+                guard let result = await client.chatTitle(id: chatId, question: question, unlocked: { profileUnlocked.wrappedValue }) else { continue }
+                title = result.title
+                if !result.automatic { return }
             }
         }
     }
 
     /// Leaving the screen doesn't stop an answer; only this does. It also stops one left running by an earlier visit.
     private func stop() {
+        guard let target = thread?.stopTarget(local: stream != nil) else { return }
         thread?.stop()
-        Task {
-            if let chatId { try? await model.client?.stopChat(id: chatId) }
-            stream?.cancel()
-            await stream?.value
-            // the server's copy: the saved stopped answer, or one still running if the stop didn't get through
-            await load()
-        }
+        reads.stop(stream: stream, request: {
+            if let chatId { try? await model.client?.stopChat(id: chatId, target: target) }
+        }, reload: { await load(resync: true) })
     }
 
     private func loadUsage() async { backupActive = (try? await model.client?.aiUsage())?.backupActive ?? backupActive }

@@ -464,6 +464,7 @@ export const ChatToolUse = z.object({ name: z.string(), input: z.record(z.string
 export type ChatToolUse = z.infer<typeof ChatToolUse>;
 export const ChatMessage = z.object({
   id: Id, role: z.enum(['user', 'assistant']), text: z.string(), tools: z.array(ChatToolUse),
+  clientId: z.string().min(1).max(200).optional(),
   status: z.enum(['streaming', 'done', 'failed', 'stopped']), errorCode: z.string().nullable(), createdAt: z.string(),
   /** An answer that used financial profile data, read without the profile unlocked: its text and tools are left out until it is. */
   profileLocked: z.boolean().optional(),

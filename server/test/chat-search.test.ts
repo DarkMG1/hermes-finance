@@ -86,6 +86,16 @@ test('from and to filter by message date; results are newest first', () => {
   assert.equal(found({ query: 'savings', limit: 1 }).length, 1);
 });
 
+test('both search modes include the whole local leap day and exclude the next midnight', () => {
+  const { ask, found } = setup();
+  const end = new Date(2028, 2, 1).getTime();
+  const id = ask('Synthetic Quill', ['XA'], 'done', new Date(end - 1).toISOString());
+  ask('Synthetic Quill', ['XB'], 'done', new Date(end).toISOString());
+  for (const query of [undefined, 'Quill']) {
+    assert.deepEqual(found({ from: '2028-02-29', to: '2028-02-29', query }).map((h) => h.chatId), [id]);
+  }
+});
+
 test('read_chat returns the same text as getChat; unknown id is an error result', () => {
   const { deps, db, ask } = setup();
   const a = ask('First question', ['Part one.', 'Part two.']);
@@ -133,6 +143,13 @@ test('read_chat cuts an oversized message and keeps the newest ones', () => {
   assert.equal(cut.cutNote, 'Oldest messages left out.');
   assert.ok(cut.messages.length >= 1 && cut.messages.length < 10);
   assert.equal(cut.messages.at(-1).role, 'assistant');
+});
+
+test('recent chat snippets and clipped messages keep whole Unicode characters', () => {
+  const { deps, ask, found } = setup();
+  const id = ask('x'.repeat(199) + '💵', ['y' + '💵'.repeat(10_000)]);
+  assert.equal(found({})[0]!.snippet, 'x'.repeat(199) + '…');
+  assert.equal(JSON.parse(runTool(deps, 'read_chat', { id }).content).messages.at(-1).text.isWellFormed(), true);
 });
 
 test('past-chat and document tool descriptions say nothing about cents', () => {

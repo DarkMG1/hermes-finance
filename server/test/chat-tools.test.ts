@@ -61,6 +61,12 @@ test('bad input is an error result, not a throw', () => {
   assert.match(r.content, /date/);
 });
 
+test('explicit null never defaults to an unlocked whole-profile read', () => {
+  const { deps } = setup();
+  assert.equal(runTool(deps, 'profile', null, UNLOCKED).isError, true);
+  assert.equal(runTool(deps, 'profile', {}, UNLOCKED).isError, false);
+});
+
 test('unknown tool and missing transaction are error results', () => {
   const { deps } = setup();
   assert.equal(runTool(deps, 'nope', {}).isError, true);
@@ -173,6 +179,16 @@ test('show_chart validates its input and returns only shown; its label names the
     assert.equal(runTool(deps, 'show_chart', bad).isError, true, JSON.stringify(bad).slice(0, 80));
   }
   assert.equal(toolLabel('show_chart', chart), 'Chart · March spending by category');
+});
+
+test('show_chart accepts zero and signed ledger limits but refuses values the phone cannot plot', () => {
+  const { deps } = setup();
+  for (const unit of ['usd_cents', 'count', 'percent']) {
+    for (const value of [0, -1_000_000_000, 1_000_000_000, 1e15 - 1, -1e15, 1e15, 1e300]) {
+      const points = [{ label: 'XA', value }, { label: 'XB', value: 0 }];
+      assert.equal(runTool(deps, 'show_chart', { kind: 'bar', title: 'Synthetic Quill', unit, points }).isError, Math.abs(value) >= 1e15);
+    }
+  }
 });
 
 test('open_items matches the person screen and lists only people with something open', () => {
@@ -488,6 +504,12 @@ test('bank and reader text is always capped and flagged, owner notes stay whole,
   db.prepare("INSERT INTO jobs (id, employer, note, status, created_at, updated_at) VALUES ('j1', ?, ?, 'current', 'x', 'x')").run('E'.repeat(800), 'N'.repeat(1200));
   const jobs = call(deps, 'jobs', {}, UNLOCKED);
   assert.deepEqual([jobs.truncated, jobs.items[0].employer, jobs.items[0].note], [true, `${'E'.repeat(500)}…`, 'N'.repeat(1200)]);
+});
+
+test('the outside text cap keeps whole Unicode characters', () => {
+  const { deps, db } = setup();
+  db.prepare('UPDATE transactions SET bank_description = ? WHERE id = ?').run('x'.repeat(499) + '💵', 't1');
+  assert.equal(call(deps, 'transaction', { id: 't1' }).bankDescription, 'x'.repeat(499) + '…');
 });
 
 test('an oversized page is re-run with half the limit each time', () => {
