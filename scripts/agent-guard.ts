@@ -28,11 +28,9 @@ export function guard(raw: string, ghPath: () => string | null, wrapper: string)
     return !!c && /core\.hookspath/i.test(c[1]!) && !HOOKS_READ.test(c[1]!);
   });
   if (hooks || run(String.raw`(?:export\s+)?GIT_CONFIG_\w*=`)) return 'agent-guard: changing git hook settings is not allowed';
-  // (3) owner-ok.ts as a command word or a runtime's script; at the start of sh -c '…' or after ; & | in it too (a quoted -m/--message without $ or ` is blanked first)
-  if (run(String.raw`(?:(?:\S*\/)?(?:node|tsx|bun|deno|npx\s+tsx)\b[^;&|\n]*?\s)?\S*owner-ok\.ts\b`) || /\b(?:ba|z|da)?sh\s+-c\s+['"]\s*(?:[^'"]*?[;&|]\s*)?(?:(?:\S*\/)?(?:node|tsx|bun|deno|npx\s+tsx)\s+(?:[^'";&|]|[<>]&)*?)?\S*owner-ok\.ts/.test(text.replace(/(\s-[A-Za-z]*m\s*|--message[=\s]+)('[^']*'|"(?:[^"\\$`]|\\.)*")/g, "$1''"))) return 'agent-guard: owner-ok stamps are the owner\'s alone';
-  // (4) the list names anywhere; their folder by path; a list override at a command word
+  // (3) the list names anywhere; their folder by path; a list override at a command word
   if (NAMES.test(text) || FOLDER.test(bare) || run(String.raw`(?:export\s+)?HERMES_(?:DENY|ALLOW)LIST=`)) return 'agent-guard: the personal-data lists are the owner\'s alone';
-  // (5) gh by path, or a gh run that does not resolve to the wrapper, or with PATH changed
+  // (4) gh by path, or a gh run that does not resolve to the wrapper, or with PATH changed
   if (run(String.raw`\S*\/gh(?=$|[\s;&|)])`)) return 'agent-guard: run gh by name, not by path, so the checked wrapper runs';
   if (!run('gh(?=$|[\\s;&|)])')) return null;
   const gh = ghPath();
@@ -41,17 +39,14 @@ export function guard(raw: string, ghPath: () => string | null, wrapper: string)
   return null;
 }
 
-// File tools: never touch the lists; Edit/Write/MultiEdit: no .git/config, no owner stamps in pipeline ledgers.
+// File tools: never touch the lists; Edit/Write/MultiEdit: no .git/config.
 export function guardEdit(toolName: string, input: unknown): string | null {
-  const i = (input ?? {}) as { file_path?: unknown; path?: unknown; pattern?: unknown; glob?: unknown; new_string?: unknown; content?: unknown; edits?: { new_string?: unknown }[] };
+  const i = (input ?? {}) as { file_path?: unknown; path?: unknown; pattern?: unknown; glob?: unknown };
   // Grep's pattern is content, not a path
   if ([i.file_path, i.path, i.glob, toolName === 'Grep' ? '' : i.pattern].some((v) => NAMES.test(String(v ?? '')) || FOLDER.test(String(v ?? '')))) return 'agent-guard: the personal-data lists are the owner\'s alone';
   if (!['Edit', 'Write', 'MultiEdit'].includes(toolName)) return null;
   const path = normalize(String(i.file_path ?? ''));
   if (/(^|\/)\.git\/config$/i.test(path)) return 'agent-guard: editing .git/config can turn off the hooks';
-  const texts = toolName === 'MultiEdit' ? (i.edits ?? []).map((e) => e?.new_string) : [toolName === 'Write' ? i.content : i.new_string];
-  // ledgers are the top-level .md files there (loadLedgers); a seat's report may quote a stamp
-  if (/(^|\/)\.superpowers\/pipeline\/[^/]+\.md$/i.test(path) && texts.some((t) => /^\s*owner-ok\s/m.test(String(t ?? '')))) return 'agent-guard: owner-ok stamps are the owner\'s alone';
   return null;
 }
 

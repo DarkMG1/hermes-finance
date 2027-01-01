@@ -1,14 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { STAGES, type Evidence } from '../pipeline.ts';
 import { ghEvidence, loadLedgers, prsBetween, releasePrs, runCli } from '../pipeline-check.ts';
-import { appendOwnerOk, ownerOkLine } from '../owner-ok.ts';
 
 const ev: Evidence = { seatHash: () => null, prMerged: () => true, prChecksGreen: () => true, prFiles: () => [], prHead: () => '', prMergeCommit: () => 'a' }; // the stub logs' merge commits are named a
-const at = '2026-12-12T18:00:00.000Z';
 const tmp = () => mkdtempSync(join(tmpdir(), 'pipeline-'));
 
 test('prsBetween reads merge and squash subjects on the first-parent line', () => {
@@ -147,29 +145,13 @@ test('merge mode runs checkMerge for the PR', () => {
 test('an evidence failure becomes a problem and the other PRs are still checked', () => {
   const dir = tmp();
   try {
-    const rel = ['kind: release', 'release: 9.9.9', 'pr: 118', '- [x] bump: v', '- [x] merge: v', `owner-ok merge ${at} r.md "ok"`].join('\n');
+    const rel = ['kind: release', 'release: 9.9.9', 'pr: 118', '- [x] bump: v', '- [x] merge: v'].join('\n');
     writeFileSync(join(dir, 'r.md'), rel);
     const git = () => 'a\0p q\0Merge pull request #118 from a/b\nb\0p q\0Merge pull request #119 from a/b\n';
     const boom: Evidence = { ...ev, prMerged: () => { throw new Error('gh exploded'); } };
     const out = runCli(['deploy', 'abc'], { ev: boom, git, dir });
     assert.ok(out.some((p) => p.includes('gh exploded')));
     assert.ok(out.includes('pipeline: PR #119 has no ledger'));
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
-
-test('ownerOkLine names the ledger file', () => {
-  assert.equal(ownerOkLine('merge', '.superpowers/pipeline/l.md', 'go', new Date(at)), `owner-ok merge ${at} l.md "go"`);
-});
-
-test('owner-ok refuses unknown stage', () => {
-  const dir = tmp();
-  try {
-    const p = join(dir, 'l.md');
-    writeFileSync(p, 'kind: decision\nrelease: 1.0.0\n');
-    assert.throws(() => appendOwnerOk(p, 'merge', 'x'), /pipeline: merge is not a decision stage/);
-    assert.throws(() => appendOwnerOk(p, 'waive-merge', 'x'), /not a decision stage/);
-    assert.equal(appendOwnerOk(p, 'waive-decide', 'x', new Date(at)), `owner-ok waive-decide ${at} l.md "x"`);
-    assert.match(readFileSync(p, 'utf8'), /\nowner-ok waive-decide .* l\.md "x"\n$/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -191,9 +173,9 @@ test('ledger mode at bump on a release PR branch needs no release PRs; an unprov
     writeFileSync(p, ['kind: release', 'release: 9.9.9', '- [x] bump: v', '- [ ] merge:', '- [-] deploy: n/a'].join('\n'));
     const unmerged = () => { throw new Error('commit abc is not a PR merge'); };
     assert.deepEqual(runCli(['ledger', p, '--through', 'bump'], { ev, git: unmerged }), []);
-    writeFileSync(p, ['kind: release', 'release: 9.9.9', '- [x] bump: v', '- [x] merge: v', '- [-] deploy: n/a', `owner-ok merge ${at} r.md "ok"`].join('\n'));
-    assert.deepEqual(runCli(['ledger', p, '--through', 'deploy'], { ev, git: unmerged }), [`pipeline: ${p}: deploy waived without owner-ok waive-deploy`]);
-    assert.deepEqual(runCli(['ledger', p, '--through', 'deploy'], { ev, git: tagGit(['v9.9.8'], '') }), [`pipeline: ${p}: deploy waived without owner-ok waive-deploy`]);
+    writeFileSync(p, ['kind: release', 'release: 9.9.9', '- [x] bump: v', '- [x] merge: v', '- [-] deploy: n/a'].join('\n'));
+    assert.deepEqual(runCli(['ledger', p, '--through', 'deploy'], { ev, git: unmerged }), [`pipeline: ${p}: deploy needs a valid exemption or waiver`]);
+    assert.deepEqual(runCli(['ledger', p, '--through', 'deploy'], { ev, git: tagGit(['v9.9.8'], '') }), [`pipeline: ${p}: deploy needs a valid exemption or waiver`]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -201,20 +183,9 @@ test('ledger mode passes a release ledger its release PRs, so a proven n/a holds
   const dir = tmp();
   try {
     const p = join(dir, 'r.md');
-    const lines = ['kind: release', 'release: 9.9.9', '- [x] bump: v', '- [x] merge: v', '- [-] deploy: n/a', '- [-] health: n/a', `owner-ok merge ${at} r.md "ok"`];
+    const lines = ['kind: release', 'release: 9.9.9', '- [x] bump: v', '- [x] merge: v', '- [-] deploy: n/a', '- [-] health: n/a'];
     writeFileSync(p, lines.join('\n'));
     assert.deepEqual(runCli(['ledger', p, '--through', 'health'], { ev, git: noPrs }), []);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
-
-test('owner-ok records the checked commit on device and merge stamps', () => {
-  const dir = tmp();
-  try {
-    const p = join(dir, 'l.md');
-    writeFileSync(p, 'kind: feature\nrelease: 1.0.0\n');
-    const head = 'a'.repeat(40);
-    assert.equal(appendOwnerOk(p, 'device', 'x', new Date(at), () => head), `owner-ok device ${at} l.md head=${head} "x"`);
-    assert.equal(appendOwnerOk(p, 'design', 'x', new Date(at), () => { throw new Error('not read'); }), `owner-ok design ${at} l.md "x"`);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
