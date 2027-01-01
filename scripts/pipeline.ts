@@ -1,7 +1,8 @@
 import { basename } from 'node:path';
 
 export type Kind = 'feature' | 'bugfix' | 'decision' | 'datafix' | 'release';
-export const SEATS = ['mythos', 'opus', 'fable', 'astra', 'hydrogen'] as const;
+export const SEATS = ['astra', 'hydrogen'] as const;
+export const LEGACY_SEATS = ['mythos', 'opus', 'fable', ...SEATS] as const;
 export const STAGES: Record<Kind, readonly string[]> = {
   feature: ['design', 'plan', 'build', 'gates', 'review', 'fixes', 'pr', 'ci', 'device', 'merge', 'records'],
   bugfix: ['reproduce', 'rootcause', 'test', 'fix', 'gates', 'review', 'fixes', 'pr', 'ci', 'device', 'merge', 'records'],
@@ -114,12 +115,14 @@ export function checkLedger(l: Ledger, ev: Evidence, through?: string, releasePr
 }
 
 function checkReview(l: Ledger, s: Stage, p: (m: string) => void, ev: Evidence) {
-  let required: readonly string[] = SEATS;
+  // Keep the original evidence and waiver rules when rechecking earlier PRs for release or deploy.
+  const panel: readonly string[] = l.pr !== null && l.pr > 0 && l.pr <= 132 ? LEGACY_SEATS : SEATS;
+  let required = panel;
   if (s.mark === '-') {
     const note = stamps(l).findLast((o) => o.stage === 'waive-review')?.note ?? '';
     const m = note.match(/\bseats=(\w+(?:\s*,\s*\w+)*)/);
     required = (m?.[1] ?? '').split(/\s*,\s*/).filter(Boolean);
-    if (required.length === 0 || new RegExp(String.raw`^\s*(?:(?:[,&+/]\s*|and\s+)(?:${SEATS.join('|')})\b|(?:${SEATS.join('|')})\b(?=\s*(?:$|[,&+/]|and\b)))`, 'i').test(note.slice(m!.index! + m![0].length)) || required.some((x) => !(SEATS as readonly string[]).includes(x))) {
+    if (required.length === 0 || new RegExp(String.raw`^\s*(?:(?:[,&+/]\s*|and\s+)(?:${LEGACY_SEATS.join('|')})\b|(?:${LEGACY_SEATS.join('|')})\b(?=\s*(?:$|[,&+/]|and\b)))`, 'i').test(note.slice(m!.index! + m![0].length)) || required.some((x) => !panel.includes(x))) {
       p('review waiver must name seats from the seat list (seats=a,b)');
       return;
     }

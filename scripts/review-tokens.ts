@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { SEATS } from './pipeline.ts';
+import { LEGACY_SEATS } from './pipeline.ts';
 
 export type SeatUsage = { seat: string; input: number; output: number; cacheRead: number; cacheWrite: number; usd: number | null };
 type Rates = { input: number; output: number; cacheRead: number; cacheWrite: number };
@@ -78,7 +78,7 @@ function main() {
   if (existsSync(pricesFile)) {
     try {
       const all = obj(JSON.parse(readFileSync(pricesFile, 'utf8')));
-      for (const seat of SEATS) {
+      for (const seat of LEGACY_SEATS) {
         if (!(seat in all)) continue;
         const r = obj(all[seat]);
         if (![r.input, r.output, r.cacheRead, r.cacheWrite].every((x) => typeof x === 'number' && Number.isFinite(x))) throw new Error('rates');
@@ -90,7 +90,7 @@ function main() {
     }
   }
   const rows: SeatUsage[] = [];
-  for (const seat of SEATS) {
+  for (const seat of LEGACY_SEATS) {
     const found = ['.json', '.jsonl'].map((x) => join(dir, seat + x)).filter(existsSync);
     if (found.length > 1) {
       console.log(`pipeline: ${dir}: ${seat} has both .json and .jsonl`);

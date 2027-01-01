@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { OWNER_STAGES, STAGES, checkDeploy, checkLedger, checkMerge, checkRelease, parseLedger, SEATS, type Evidence, type Kind } from '../pipeline.ts';
+import { OWNER_STAGES, STAGES, checkDeploy, checkLedger, checkMerge, checkRelease, parseLedger, type Evidence, type Kind } from '../pipeline.ts';
 
 const H = (c: string) => c.repeat(64);
 const hashes: Record<string, string> = { mythos: H('a'), opus: H('b'), fable: H('c'), astra: H('d'), hydrogen: H('e') };
@@ -15,7 +15,7 @@ const ev = (o: Partial<Evidence> = {}): Evidence => ({
   ...o,
 });
 const noApp = (): Partial<Evidence> => ({ prFiles: () => ['server/a.ts'] });
-const seatsText = SEATS.map((s) => `${s}=${hashes[s]}`).join(' ');
+const seatsText = Object.keys(hashes).map((s) => `${s}=${hashes[s]}`).join(' ');
 const at = '2026-12-12T18:00:00.000Z';
 
 function build(kind: Kind, over: Record<string, string> = {}, extra: string[] = [], header = ['release: 2.6.0', 'pr: 123']) {
@@ -74,6 +74,29 @@ test('waived stage without owner waive reported', () => {
   const t = build('feature', { gates: '- [-] gates: skip' });
   assert.deepEqual(check(t), ['pipeline: x.md: gates waived without owner-ok waive-gates']);
   assert.deepEqual(check(t + `\n${own('waive-gates', 'why')}`), []);
+});
+
+test('new and unnumbered PRs require both active reviewers and reject retired waivers', () => {
+  const review = `- [x] review: astra=${hashes.astra} hydrogen=${hashes.hydrogen}`;
+  for (const pr of ['', '0', '133']) {
+    const header = ['release: 2.6.0', `pr: ${pr}`];
+    const verify = (line: string, extra: string[] = []) => check(build('bugfix', { review: line }, extra, header), ev(), 'review');
+    assert.deepEqual(verify(review), []);
+    for (const seat of ['astra', 'hydrogen']) {
+      assert.deepEqual(verify(review.replace(` ${seat}=${hashes[seat]}`, '')), [`pipeline: x.md: review missing ${seat}`]);
+    }
+    const waived = `- [-] review: astra=${hashes.astra} opus=${hashes.opus}`;
+    assert.deepEqual(verify(waived, [own('waive-review', 'seats=astra')]), []);
+    assert.match(verify(waived, [own('waive-review', 'seats=opus')])[0] ?? '', /waiver must name seats/);
+  }
+});
+
+test('earlier PRs retain their original review requirements and waivers', () => {
+  const header = ['release: 2.6.0', 'pr: 132'];
+  const review = `- [x] review: astra=${hashes.astra} hydrogen=${hashes.hydrogen}`;
+  assert.deepEqual(check(build('bugfix', { review }, [], header)), ['mythos', 'opus', 'fable'].map((s) => `pipeline: x.md: review missing ${s}`));
+  const waived = `- [-] review: opus=${hashes.opus}`;
+  assert.deepEqual(check(build('bugfix', { review: waived }, [own('waive-review', 'seats=opus')], header)), []);
 });
 
 test('review hash mismatch reported', () => {
