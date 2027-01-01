@@ -26,6 +26,22 @@ import Testing
     #expect(years.years.first?.returns.first?.capitalLossCarryoverLongCents == 15000)
 }
 
+@Test func taxReturnSummaryShowsTheBalanceEvenWhenSafeHarborFollows() throws {
+    let projection = try decode(TaxProjection.self, "tax-projection")
+    for result in projection.returns {
+        let summary = try #require(result.summaryLine)
+        #expect(summary.key == "balance")
+        #expect(summary.cents == result.balanceCents)
+    }
+}
+
+@Test func taxReturnSummaryKeepsUnsupportedStateNotice() {
+    let notice = TaxLine(key: "unsupported", label: "Not supported", cents: 0, source: "state figures", assumption: nil)
+    let state = TaxReturnResult(jurisdiction: "XA", supported: false, lines: [notice], taxCents: 0,
+                                withheldCents: 100, balanceCents: 0, safeHarborCents: nil, unusedCarryover: nil)
+    #expect(state.summaryLine == notice)
+}
+
 @Test func olderServerTaxPayloadsDecode() throws {
     var json = try #require(JSONSerialization.jsonObject(with: fixture("tax-projection")) as? [String: Any])
     json.removeValue(forKey: "headsUp")

@@ -166,6 +166,10 @@ public struct TaxReturnResult: Decodable, Sendable, Equatable {
     public let balanceCents: Int
     public let safeHarborCents: Int?
     public let unusedCarryover: Carryover?
+
+    public var summaryLine: TaxLine? {
+        supported ? lines.first { $0.key == "balance" } : lines.first
+    }
 }
 
 public struct TaxAdvice: Decodable, Sendable, Equatable {
