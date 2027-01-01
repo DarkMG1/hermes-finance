@@ -35,6 +35,12 @@ test('what-if validates input', async () => {
   assert.deepEqual([blocked.blocked, blocked.deltaCents], ['No current holding to sell', 0]);
 });
 
+test('an empty what-if leaves the projection unchanged', async () => {
+  const { post } = setup();
+  const r = TaxWhatIf.parse((await post('/v1/tax/what-if', { year: 2026, change: {} })).json());
+  assert.deepEqual(r.after, r.before);
+});
+
 test('heads-up hides items without unlocked=1 and covers every open year', async () => {
   const { deps } = makeTestDeps();
   const app = buildApp(deps);

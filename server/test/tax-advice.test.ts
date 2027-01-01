@@ -29,7 +29,7 @@ async function setup(profile: object = { claimedAsDependent: false }) {
   deps.config.stateTaxFile = file;
   const app = buildApp(deps);
   let n = 0;
-  const send = async (method: 'POST' | 'PUT', url: string, payload: object) => {
+  const send = async (method: 'POST' | 'PUT' | 'PATCH', url: string, payload: object) => {
     const r = await app.inject({ method, url, headers: { ...AUTH, 'idempotency-key': `k${(n += 1)}` }, payload });
     assert.ok(r.statusCode < 300, `${url} ${r.body}`);
     return r.json();
@@ -117,7 +117,7 @@ test('harvest_loss guards: unverified lots, gains and recent buys never reach th
       projection: { year: 2026, openYears: [2026, 2027], asOf: TODAY, complete: true, combinedBalanceCents: 0, assumptions: [], notes: [], figures: { federalYear: 2026, fallback: false },
         returns: [{ jurisdiction: 'federal', supported: true, lines: [], taxCents: 0, withheldCents: 0, balanceCents: 0 }], waysToSave: [], headsUp: [] },
       inputs: { year: 2026, tuitionCents: 0, scholarshipsCents: 0, studentLoanInterestCents: 0, k401Cents: null, updatedAt: null }, scenario: null, move: null,
-      lots: l, remainingPaychecks: 0, medianPaycheckCents: 0, stateModel: () => null, harvest,
+      lots: l, remainingPaychecks: 0, smallestPaycheckCents: 0, stateModel: () => null, harvest,
       delta: () => { calls += 1; return { savedCents: $(100), sales: [] }; },
     };
     return kinds(advise(ctx, TODAY).waysToSave).includes('harvest_loss');
@@ -342,10 +342,18 @@ function bare(year: number, today: string, owed: number, over: Partial<AdviceCtx
     projection: { year, openYears: [year], asOf: today, complete: true, combinedBalanceCents: -owed, assumptions: [], notes: [], figures: { federalYear: year, fallback: false },
       returns: [{ jurisdiction: 'federal', supported: true, lines: lines.map((l) => ({ ...l, label: l.key, source: 'x' })), taxCents: owed, withheldCents: 0, balanceCents: -owed }], waysToSave: [], headsUp: [] },
     inputs: { year, tuitionCents: 0, scholarshipsCents: 0, studentLoanInterestCents: 0, k401Cents: null, updatedAt: null }, scenario: null, move: null,
-    lots: [], remainingPaychecks: 0, medianPaycheckCents: 0, stateModel: () => null, harvest: false, delta: () => null, ...over,
+    lots: [], remainingPaychecks: 0, smallestPaycheckCents: 0, stateModel: () => null, harvest: false, delta: () => null, ...over,
   }, today);
 }
 const alert = (a: ReturnType<typeof bare>, kind: string) => a.headsUp.find((x) => x.kind === kind)!;
+
+test('the thirty-day alert window includes both ends', () => {
+  const kindsOn = (d: string) => kinds(bare(2026, d, 127300).headsUp);
+  assert.deepEqual(kindsOn('2026-03-15'), ['withholding_short']);
+  assert.deepEqual(kindsOn('2026-03-16'), ['estimated_payment', 'withholding_short']);
+  assert.deepEqual(kindsOn('2026-04-15'), ['estimated_payment', 'withholding_short']);
+  assert.deepEqual(kindsOn('2026-04-16'), ['withholding_short']);
+});
 
 test('an estimated payment avoids the penalty only while no installment date has passed; after one it limits it', () => {
   const early = bare(2026, '2026-04-01', $(2_000));
@@ -386,17 +394,22 @@ test('roth_room: a joint filer in 2027 is phased out between $250,000 and $260,0
   assert.match(room.detail, /put \$3,750\.00 into.*phases the limit down to \$3,750\.00/);
 });
 
-test('withholding advice with two checks left goes by the middle of the two', async () => {
+test('withholding advice allows exactly half the smallest check after rounding up to dollars', () => {
+  const fix = (owed: number) => alert(bare(2026, TODAY, owed, { remainingPaychecks: 2, smallestPaycheckCents: $(2_000) }), 'withholding_short').detail;
+  assert.match(fix($(2_000)), /Withholding about \$1000 more from each/);
+  assert.doesNotMatch(fix($(2_000) + 1), /from each/);
+});
+
+test('withholding $1,070 fits half the median of $2,000 and $4,000 but exceeds half the smaller check', async () => {
   const { deps, send } = await setup();
-  // one check left at each job, 2,000 and 4,000: wages 36,000 − 16,100 = 19,900 → 1,240 + 12% × 7,500 = 2,140 owed, 1,070 a check, under half of 3,000
   await job(send, 0, '2026-03-20', 2_000);
   await job(send, 0, '2026-03-20', 4_000);
   const p = project(deps, 2026, TODAY);
   assert.equal(p.returns[0]!.balanceCents, -$(2_140));
-  assert.ok(p.headsUp.find((a) => a.kind === 'withholding_short' && a.title.startsWith('Federal'))!.detail.includes('Withholding about $1070 more from each of the 2 remaining paychecks'));
+  assert.match(alert(p, 'withholding_short').detail, /The paychecks left can't cover it/);
 });
 
-test('withholding advice goes by the median regular check, and never counts a check from a job already left', async () => {
+test('withholding advice counts a partial regular check but excludes a check from a job already left', async () => {
   const { deps, send } = await setup();
   // paid 7 days after each two-week period; the job ends 11-21, the first day of its last period: 19 checks of 4,000 and one of 285.71
   const j = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER', status: 'current', startDate: '2025-01-01', endDate: '2026-11-21' });
@@ -410,7 +423,9 @@ test('withholding advice goes by the median regular check, and never counts a ch
   const [short, detail] = fix();
   // more than half the 285.71 check, well under half a regular one
   assert.ok(short / 20 > $(285.71) / 2 && short / 20 < $(2_000), String(short));
-  assert.ok(detail.includes(`Withholding about $${Math.ceil(short / 2_000)} more from each of the 20 remaining paychecks`), detail);
+  assert.doesNotMatch(detail, /from each/);
+  await send('PATCH', `/v1/jobs/${j.id}`, { endDate: '2026-11-22' });
+  assert.match(fix()[1], /from each of the 20 remaining paychecks/);
   // a job left on 03-10 still owes its 03-20 check: not one a W-4 reaches
   const past = await send('POST', '/v1/jobs', { employer: 'SYNTHETIC EMPLOYER TWO', status: 'past', startDate: '2025-01-01', endDate: '2026-03-10' });
   for (const [payDate, periodEnd] of [['2026-02-20', '2026-02-13'], ['2026-03-06', '2026-02-27']]) {

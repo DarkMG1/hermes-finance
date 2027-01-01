@@ -114,12 +114,12 @@ private struct TaxReturnSection: View {
             .sheet(isPresented: Binding { shown != nil } set: { if !$0 { shown = nil } }) {
                 if let shown { TaxLineSheet(line: shown) }
             }
-            if let ret, let bottom = ret.lines.last {
+            if let ret, let bottom = ret.summaryLine {
                 DisclosureGroup {
                     if ret.supported {
                         ForEach(ret.lines, id: \.key) { line in
                             Button { shown = line } label: {
-                                ListRow(title: line.label, subtitle: line.assumption == nil ? nil : "Estimated") {
+                                ListRow(title: line.label, subtitle: line.assumption == nil ? nil : "Estimated", wraps: true) {
                                     MoneyText(cents: line.cents, colored: false)
                                 }
                             }
@@ -129,7 +129,7 @@ private struct TaxReturnSection: View {
                         ForEach(ret.lines, id: \.key) { Text($0.assumption ?? $0.label).textStyle(.subhead, color: Palette.secondaryText) }
                     }
                 } label: {
-                    ListRow(title: "\(Self.name(ret.jurisdiction)): \(bottom.label)", subtitle: nil) {
+                    ListRow(title: "\(Self.name(ret.jurisdiction)): \(bottom.label)", wraps: true) {
                         if ret.supported { MoneyText(cents: bottom.cents, colored: false) }
                     }
                 }

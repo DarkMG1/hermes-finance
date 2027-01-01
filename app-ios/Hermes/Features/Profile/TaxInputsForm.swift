@@ -20,7 +20,7 @@ struct TaxEntriesSections: View {
                 // next year's 401(k) is the scenario's
                 let fields = nextYear ? Self.inputFields.filter { $0.key != "k401Cents" } : Self.inputFields
                 EditRow(title: "Tax inputs \(String(year))", fields: fields, original: inputs.fields,
-                        row: ListRow(title: "Tax inputs", subtitle: Self.summary(fields, inputs.fields))) { body, key in
+                        row: ListRow(title: "Tax inputs", subtitle: Self.summary(fields, inputs.fields), wraps: true)) { body, key in
                     _ = try await model.client?.putTaxInputs(year: year, body, idempotencyKey: key)
                     await onChange()
                 }
@@ -28,7 +28,7 @@ struct TaxEntriesSections: View {
             if let scenario {
                 let fields = nextYear ? Self.scenarioFields : Self.scenarioFields.filter { ["moveDate", "moveTo"].contains($0.key) }
                 EditRow(title: "Scenario \(String(year))", fields: fields, original: scenario.fields,
-                        row: ListRow(title: nextYear ? "Scenario" : "Move", subtitle: Self.summary(fields, scenario.fields))) { body, key in
+                        row: ListRow(title: nextYear ? "Scenario" : "Move", subtitle: Self.summary(fields, scenario.fields), wraps: true)) { body, key in
                     _ = try await model.client?.putTaxScenario(year: year, body, idempotencyKey: key)
                     await onChange()
                 }

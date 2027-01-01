@@ -1,7 +1,8 @@
 import type { JobDetail, PayStub, TaxScenario } from '@hermes/shared';
+import { addDays } from '../days.ts';
 import { vestEvents } from '../profile.ts';
 import { bracketTax } from './federal.ts';
-import { federalFigures, filingDeadline, type FederalFigures } from './figures.ts';
+import { federalFigures, openYears, type FederalFigures } from './figures.ts';
 import { days, hasLeft, median, payPeriods } from './schedule.ts';
 
 /** One state's line on a paycheck; wagesCents: that state's wages when the stub prints them (null: the whole gross). */
@@ -65,11 +66,12 @@ export function futurePaychecks(job: JobDetail, stubs: PayStub[], year: number, 
   const sorted = stubs.toSorted((a, b) => a.payDate.localeCompare(b.payDate));
   const regular = sorted.filter((s) => s.kind === 'regular');
   const last = regular.at(-1);
+  const hasPeriod = regular.some((s) => s.periodEnd);
   // the earliest stub marked final is the cutoff, as on the job screen
   const final = sorted.find((s) => s.kind === 'final');
   // a job that's over whose regular stubs print no period: how far its last stub paid is unknown, so it is taken as the last
   const left = hasLeft(job, today);
-  if (stubs.length && left && !regular.some((s) => s.periodEnd)) return [];
+  if (stubs.length && left && !hasPeriod) return [];
   const schedule = job.paySchedule ?? job.proposedPaySchedule ?? 'biweekly';
   const periods = PER_YEAR[schedule];
   const gross = last ? median(regular.slice(-3).map((s) => s.grossCents)) : Math.round((job.baseCents ?? (job.monthlyCents !== null ? job.monthlyCents * 12
@@ -97,16 +99,17 @@ export function futurePaychecks(job: JobDetail, stubs: PayStub[], year: number, 
   const out: Paycheck[] = [];
   if (gross > 0) {
     if (!last && !job.startDate) notes.push(`${name}: no start date or pay stubs, so pay before ${today} isn't counted`);
-    if (last && !regular.some((s) => s.periodEnd)) notes.push(`${name}: no stub prints its pay period, so each check is taken to pay through its payday`);
+    if (last && !hasPeriod) notes.push(`${name}: no stub prints its pay period, so each check is taken to pay through its payday`);
     const jobEnd = job.endDate ?? '9999-12-31';
     const begin = job.startDate ?? today;
     for (const p of payPeriods(schedule, job.payDays ?? job.proposedPayDays ?? null, regular, begin)) {
       // a stub marked final stops pay dated on or after it; checks before it that were never saved are still owed
-      if (p.date > `${year}-12-31` || p.from > jobEnd || (final && p.date >= final.payDate)) break;
+      const from = p.since ?? p.from;
+      const first = !last && begin > from ? begin : from;
+      if (p.date > `${year}-12-31` || first > jobEnd || (final && p.date >= final.payDate)) break;
       if (p.date < start || p.from > p.to) continue;
       // a job with no stub yet started inside its first period, or in the period of a payday that fell before its start (paid at this period's daily rate)
-      const first = p.since ?? p.from;
-      const worked = (days(!last && begin > first ? begin : first, jobEnd < p.to ? jobEnd : p.to) + 1) / (days(p.from, p.to) + 1);
+      const worked = (days(first, jobEnd < p.to ? jobEnd : p.to) + 1) / (days(p.from, p.to) + 1);
       for (const { state: code } of linesOn(p.date)) if (!recent.length && code && ctx.stateTax(code, annual) === null) notes.push(`No ${code} figures: state withholding not estimated`);
       out.push(check(p.date, Math.round(gross * worked), fedRate, stateRate, ''));
     }
@@ -119,7 +122,7 @@ export function futurePaychecks(job: JobDetail, stubs: PayStub[], year: number, 
   for (const c of out) if (!c.assumption) Object.assign(c, { assumption: note, needsInput: !last && !job.startDate, ...(left && { oneOff: true }), ...(ask && { ask }) });
 
   // supplemental pay stops with a final stub too
-  const until = final && final.payDate < end ? final.payDate : end;
+  const until = final && final.payDate <= end ? addDays(final.payDate, -1) : end;
   const supplemental = (date: string, cents: number | null, what: string) => {
     if (!cents || date <= today || date < start || date > until) return;
     out.push({ ...check(date, cents, ctx.figures.supplementalRate, (code) => (code ? ctx.stateSupplementalRate(code) ?? stateRate(code) : 0),
@@ -153,6 +156,5 @@ export function suggestFinalStub(job: JobDetail, today: string): string | undefi
   const ctx = { figures: federalFigures(year).figures, scenario: null, stateOn: () => null, stateTax: () => null, stateSupplementalRate: () => null };
   // without its supplemental pay, a check with pay on it is a regular one
   const bare = { ...job, grants: [], signingBonusCents: null, relocationCents: null };
-  return [...(today <= filingDeadline(year - 1) ? [year - 1] : []), year, year + 1]
-    .some((y) => futurePaychecks(bare, job.stubs, y, today, ctx).some((c) => c.grossCents > 0)) ? newest.id : undefined;
+  return openYears(today).some((y) => futurePaychecks(bare, job.stubs, y, today, ctx).some((c) => c.grossCents > 0)) ? newest.id : undefined;
 }

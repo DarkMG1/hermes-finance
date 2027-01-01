@@ -312,12 +312,14 @@ test('tax tools match the tax functions; investment_activity gives cash in/out w
   assert.equal(runTool(deps, 'tax_what_if', { year: 2026, change: { bogus: 1 } }, UNLOCKED).isError, true);
   const view = lotsView(buildLots(db, today));
   assert.deepEqual(call(deps, 'tax_lots', { accountId: 'br' }, UNLOCKED), JSON.parse(JSON.stringify({
-    lots: view.lots.filter((l) => l.accountId === 'br'), methods: { br: view.methods.br }, inferred: { br: view.inferred.br }, basisMatched: { br: view.basisMatched.br }, unresolved: [],
+    lots: view.lots.filter((l) => l.accountId === 'br'), methods: { br: view.methods.br }, inferred: { br: view.inferred.br }, basisMatched: { br: view.basisMatched.br },
+    basisUnavailable: { br: true }, unresolved: [],
   })));
   // pre-history shares sold: unresolved, for that account only
   ins.run('i3', '2026-02-06', 'sell', 'sell', -8, -80_000);
   assert.deepEqual((call(deps, 'tax_lots', { accountId: 'br' }, UNLOCKED) as { unresolved: unknown[] }).unresolved, [{ accountId: 'br', securityId: 's1', ticker: 'SYN', quantity: 2 }]);
-  assert.deepEqual((call(deps, 'tax_lots', { accountId: 'other' }, UNLOCKED) as { unresolved: unknown[]; methods: object }), { lots: [], methods: {}, inferred: {}, basisMatched: {}, unresolved: [] });
+  assert.deepEqual((call(deps, 'tax_lots', { accountId: 'other' }, UNLOCKED) as { unresolved: unknown[]; methods: object }),
+    { lots: [], methods: {}, inferred: {}, basisMatched: {}, basisUnavailable: {}, unresolved: [] });
   db.prepare("DELETE FROM investment_transactions WHERE id = 'i3'").run();
   const all = call(deps, 'investment_activity', {}, UNLOCKED) as { transactions: { id: string; ticker: string; account: string; cashCents: number }[]; sales: { ticker: string; account: string }[] };
   assert.deepEqual(all.transactions.map((t) => [t.id, t.ticker, t.cashCents]), [['i2', 'SYN', 50_000], ['i1', 'SYN', -100_000]]);

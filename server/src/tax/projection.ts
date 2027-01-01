@@ -5,9 +5,9 @@ import { ApiError } from '../errors.ts';
 import { getJob, getProfile, getReturn, listJobs, payStubs } from '../profile.ts';
 import { advise, usd } from './advice.ts';
 import { computeFederal } from './federal.ts';
-import { federalFigures, filingDeadline, stateFigures } from './figures.ts';
+import { federalFigures, openYears, stateFigures } from './figures.ts';
 import { getScenario, getTaxInputs } from './inputs.ts';
-import { buildLots, planSales, SHELTERED, type Sale } from './lots.ts';
+import { buildLots, planSales, SHELTERED } from './lots.ts';
 import { futurePaychecks, stubLines, type Paycheck } from './paychecks.ts';
 import { hasLeft } from './schedule.ts';
 import { computeState, type Residency, type StateInput } from './state.ts';
@@ -15,24 +15,40 @@ import type { ReturnResult, TaxNote, TaxProjection, WhatIf } from './types.ts';
 
 export type { TaxProjection, WhatIf };
 
-/** Until its return is due (Apr 15, or the next business day) last year is still open (unfiled; Roth contributions still count for it). */
-export function openYears(today: string): number[] {
-  const y = Number(today.slice(0, 4));
-  return today <= filingDeadline(y - 1) ? [y - 1, y, y + 1] : [y, y + 1];
-}
+export { openYears };
 
 const PAYOUT = 'dividend';
 const sum = <T>(xs: T[], f: (x: T) => number) => xs.reduce((a, x) => a + f(x), 0);
 const line = (r: ReturnResult, key: string) => r.lines.find((l) => l.key === key)?.cents ?? 0;
-const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
 /** What a year's returns cost after refundable credits: savings compare this, so a withholding change can't look like a saving. */
 export const liability = (returns: ReturnResult[]) => sum(returns.filter((r) => r.supported), (r) => r.withheldCents - r.balanceCents);
 
 type Options = { advice?: boolean; harvest?: boolean };
 const METHOD = { fifo: 'FIFO', hifo: 'highest cost first', specific: 'specific lots' } as const;
 
+function capEstimates(checks: Paycheck[], through: string, missing: number) {
+  const covered = checks.filter((p) => p.date <= through && p.grossCents);
+  const estimated = sum(covered, (p) => p.grossCents);
+  if (estimated <= missing) return checks;
+  let total = 0, allocated = 0;
+  for (const p of covered) {
+    total += p.grossCents;
+    const gross = Math.round(total * missing / estimated) - allocated;
+    allocated += gross;
+    const scale = (cents: number) => Math.round(cents * gross / p.grossCents);
+    p.federalCents = scale(p.federalCents);
+    for (const l of p.states) {
+      l.withheldCents = scale(l.withheldCents);
+      if (l.wagesCents !== null) l.wagesCents = scale(l.wagesCents);
+    }
+    p.grossCents = gross;
+  }
+  return checks.filter((p) => p.grossCents || !covered.includes(p));
+}
+
 /** Advice is computed only for the plain projection (no change), and never inside its own what-ifs; `harvest: false` skips the sale what-ifs. */
-function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, opts: Options = {}) {
+function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, opts?: Options) {
   const { db } = deps;
   // needsInput: the owner can clear it by entering something
   const notes: TaxNote[] = [];
@@ -102,20 +118,17 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
   const stubs = payStubs(db, { from: start, to: end }).stubs;
   const assigned = stubs.filter((s) => s.jobId !== null);
   if (stubs.length > assigned.length) ask(`${plural(stubs.length - assigned.length, 'pay stub')} not assigned to a job: not counted`);
-  const earlier: (Omit<Paycheck, 'estimated'> & { earlier: true })[] = [];
-  for (const j of jobs) {
-    const mine = assigned.filter((s) => s.jobId === j.id).sort((a, b) => a.payDate.localeCompare(b.payDate));
-    const last = mine.at(-1);
-    const gap = (last?.ytdGrossCents ?? 0) - sum(mine, (s) => s.grossCents);
+  const ytd = jobs.map((j) => {
+    const last = j.stubs.filter((s) => inYear(s) && s.ytdGrossCents !== null)
+      .sort((a, b) => b.payDate.localeCompare(a.payDate) || b.ytdGrossCents! - a.ytdGrossCents!)[0];
+    if (!last) return null;
+    const mine = j.stubs.filter((s) => s.payDate >= start && s.payDate <= last.payDate);
+    const missing = last.ytdGrossCents! - sum(mine, (s) => s.grossCents);
     // rounding or a small correction is not a doubled stub: it takes over half the smallest stub that paid anything
-    if (last?.ytdGrossCents != null && -gap > Math.min(...mine.map((s) => s.grossCents).filter(Boolean)) / 2) ask(`${j.employer}: its pay stubs add up to more than the latest stub's year-to-date; one may be saved twice`);
-    if (!last || gap <= 0) continue;
-    earlier.push({ date: mine[0]!.payDate, grossCents: gap, federalCents: 0, earlier: true, needsInput: false,
-      states: stubLines(last).map((l) => ({ state: l.state, withheldCents: 0, wagesCents: l.wagesCents === null || !last.grossCents ? null : Math.round(l.wagesCents * gap / last.grossCents) })),
-      assumption: `${j.employer}: ${usd(gap)} earlier pay not in Hermes (from the stub's year-to-date); its withholding isn't counted` });
-  }
-  for (const e of earlier) note(e.assumption);
-  const paychecks = (deferralShare: number) => jobs.flatMap((j) => futurePaychecks(j, j.stubs, year, today, {
+    if (-missing > Math.min(...mine.map((s) => s.grossCents).filter(Boolean)) / 2) ask(`${j.employer}: its pay stubs add up to more than the latest stub's year-to-date; one may be saved twice`);
+    return { last, date: mine.at(-1)!.payDate, missing: Math.max(0, missing) };
+  });
+  const paychecks = (deferralShare: number) => jobs.map((j) => futurePaychecks(j, j.stubs, year, today, {
     figures: fed.figures, scenario: j === scenarioJob ? scenario : null, stateOn, deferralShare,
     stateTax: (code, annual) => {
       const m = modelOf(code);
@@ -123,12 +136,29 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
         residency: [{ code, from: start, to: end }] }, m.model).taxCents;
     },
     stateSupplementalRate: (code) => modelOf(code)?.model.supplementalRate ?? null,
-  }));
-  let projected = paychecks(0);
+  })).map((checks, i) => {
+    const total = ytd[i];
+    return total ? capEstimates(checks, total.last.payDate, total.missing) : checks;
+  });
+  const beforeChecks = notes.length;
+  const checks = paychecks(0);
+  const fallbackNotes = notes.splice(beforeChecks);
+  const earlier = jobs.flatMap((j, i) => {
+    if (!ytd[i]) return [];
+    const { last, date, missing } = ytd[i];
+    const gap = missing - sum(checks[i]!.filter((p) => p.date <= last.payDate), (p) => p.grossCents);
+    if (gap <= 0) return [];
+    return [{ date, grossCents: gap, federalCents: 0,
+      states: stubLines(last).map((l) => ({ state: l.state, withheldCents: 0, wagesCents: l.wagesCents === null || !last.grossCents ? null : Math.round(l.wagesCents * gap / last.grossCents) })),
+      assumption: `${j.employer}: ${usd(gap)} earlier pay not in Hermes (from the stub's year-to-date); its withholding isn't counted` }];
+  });
+  for (const e of earlier) note(e.assumption);
+  notes.push(...fallbackNotes);
+  let projected = checks.flat();
   const gross = sum(assigned, (s) => s.grossCents) + sum(earlier, (e) => e.grossCents) + sum(projected, (p) => p.grossCents);
-  const k401 = Math.min(gross, blank(future ? scenario!.k401Cents : inputs.k401Cents, `No 401(k) contributions entered for ${year}`));
+  const k401 = Math.min(gross, blank((scenario ?? inputs).k401Cents, `No 401(k) contributions entered for ${year}`));
   // pre-tax 401(k) lowers the wages a W-4 withholds on
-  if (k401) projected = paychecks(k401 / gross);
+  if (k401) projected = paychecks(k401 / gross).flat();
   for (const p of projected) {
     note(p.assumption, p.needsInput);
     if (p.ask) ask(p.ask);
@@ -192,7 +222,7 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
 
   // last year: its return, else its projection while it hasn't happened yet (carryover, and the safe harbor's prior-year tax)
   const prior = getReturn(db, year - 1, 'federal');
-  const priorProjection = !prior && year - 1 >= thisYear ? assemble(deps, year - 1, today, {}, { advice: false }) : null;
+  const priorProjection = !prior && future ? assemble(deps, year - 1, today).federal : null;
   let carryover = { shortCents: 0, longCents: 0 };
   if (prior && (prior.capitalLossCarryoverShortCents !== null || prior.capitalLossCarryoverLongCents !== null)) {
     carryover = { shortCents: prior.capitalLossCarryoverShortCents ?? 0, longCents: prior.capitalLossCarryoverLongCents ?? 0 };
@@ -204,17 +234,15 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
     if (carryover.shortCents || carryover.longCents) note(`Capital loss carryover from the ${year - 1} projection (its assumptions apply)`);
   } else if (!prior) ask(`No ${year - 1} federal return: no capital loss carryover counted`);
   // the safe harbor's prior-year tax is after refundable credits; a saved return's total tax is before them
-  const priorTax = prior ? prior.totalTaxCents : priorProjection ? Math.max(0, priorProjection.federal.taxCents - line(priorProjection.federal, 'refundableCredits')) : null;
-  const priorAgi = prior ? prior.agiCents : priorProjection ? line(priorProjection.federal, 'agi') : null;
+  const priorTax = priorProjection ? Math.max(0, priorProjection.taxCents - line(priorProjection, 'refundableCredits')) : prior?.totalTaxCents ?? null;
+  const priorAgi = priorProjection ? line(priorProjection, 'agi') : prior?.agiCents ?? null;
   if (priorProjection) note(`Safe harbor uses the ${year - 1} projected tax until its return is filed`);
 
   // Federal
   const extra = change.extraWithholdingCents ?? 0;
-  const paySource = projected.some((p) => p.grossCents) ? 'pay stubs and projected paychecks' : 'pay stubs';
-  const projectedNote = (what: string) => {
-    const n = projected.filter((p) => p.grossCents).length;
-    return n ? `Includes ${what} ${plural(n, 'projected paycheck')} (estimated)` : undefined;
-  };
+  const count = projected.filter((p) => p.grossCents).length;
+  const paySource = count ? 'pay stubs and projected paychecks' : 'pay stubs';
+  const projectedNote = (what: string) => count ? `Includes ${what} ${plural(count, 'projected paycheck')} (estimated)` : undefined;
   const extraNote = extra ? `Includes ${usd(extra)} extra withholding (what-if)` : undefined;
   const earlierNote = earlier.length ? `Includes ${usd(sum(earlier, (e) => e.grossCents))} earlier pay from stubs' year-to-date` : undefined;
   const federal = computeFederal({
@@ -223,7 +251,7 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
     k401PreTaxCents: k401, tuitionCents, scholarshipsCents, aotcYearsUsed: null,
     withheldCents: sum(pay, (p) => p.federalCents) + extra,
     priorYearTaxCents: priorTax, priorYearAgiCents: priorAgi,
-    sources: { wagesCents: paySource, withheldCents: paySource, k401PreTaxCents: future ? 'scenario: 401(k)' : 'owner input: 401(k)',
+    sources: { wagesCents: paySource, withheldCents: paySource,
       figures: `IRS figures for ${fed.year}`, ...(future && { ordinaryDividendsCents: `${incomeYear} dividends repeated` }),
       ...(priorProjection && { priorYearTaxCents: `${year - 1} projection` }) },
     assumptions: {
@@ -234,8 +262,7 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
   }, fed.figures);
 
   // States: pay sourced where earned, investment income where lived; the federal adjustments (401(k), student loan interest) come off wages
-  const studentLoan = -(federal.lines.find((l) => l.key === 'studentLoanInterest')?.cents ?? 0);
-  const adjustments = k401 + studentLoan;
+  const adjustments = k401 - line(federal, 'studentLoanInterest');
   const share = gross ? Math.max(0, gross - adjustments) / gross : 1;
   const gains = [...sales.filter((s) => s.taxable).map((s) => ({ cents: s.proceedsCents - s.costCents + s.washDisallowedCents, date: s.date })), ...longDist]
     .map((g) => ({ wagesCents: 0, investmentCents: g.cents, sourceState: null, date: g.date }));
@@ -265,11 +292,12 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
   // the part of an adjustment the wages can't absorb (student loan interest above them) comes off the rest of the income at year end
   if (adjustments > gross) items.push({ wagesCents: 0, investmentCents: gross - adjustments, sourceState: null, date: end });
   // the federal loss limit and carryover spread over the gains and losses by size, on their own dates (at year end when there are none)
-  let adjust = (federal.lines.find((l) => l.key === 'capitalGain')?.cents ?? 0) - sum(gains, (g) => g.investmentCents);
+  let adjust = line(federal, 'capitalGain') - sum(gains, (g) => g.investmentCents);
   let weight = sum(gains, (g) => Math.abs(g.investmentCents));
   if (adjust && !weight) items.push({ wagesCents: 0, investmentCents: adjust, sourceState: null, date: end });
   // a break-even sale has no weight: skipping it keeps 0/0 out of the totals
-  for (const g of weight ? gains.filter((x) => x.investmentCents) : []) {
+  for (const g of gains) {
+    if (!g.investmentCents) continue;
     const part = Math.round(adjust * Math.abs(g.investmentCents) / weight);
     weight -= Math.abs(g.investmentCents);
     adjust -= part;
@@ -286,12 +314,18 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
     modelOf(code)?.model ?? null);
   // credit for another state's tax: its tax on the income both states tax, as a share of what it taxes
   const first = new Map(codes.map((c) => [c, state(c, 0)]));
+  const shared = new Map<string, number>();
   const states = codes.map((code) => {
     const other = sum(codes.filter((c) => c !== code), (c) => {
       const doubled = sum(items.filter((i) => i.sourceState === c && resident(code, i.date)),
         (i) => i.wagesCents + i.investmentCents);
-      const taxed = first.get(c)!.lines.find((l) => l.key === 'stateIncome')?.cents ?? 0;
-      return doubled > 0 && taxed > 0 ? Math.round(first.get(c)!.taxCents * doubled / taxed) : 0;
+      const source = first.get(c)!;
+      const taxed = line(source, 'stateIncome');
+      if (doubled <= 0 || taxed <= 0) return 0;
+      const previous = shared.get(c) ?? 0;
+      const total = Math.min(previous + doubled, taxed);
+      shared.set(c, total);
+      return Math.round(source.taxCents * total / taxed) - Math.round(source.taxCents * previous / taxed);
     });
     return other ? state(code, other) : first.get(code)!;
   });
@@ -305,32 +339,32 @@ function assemble(deps: Deps, year: number, today: string, change: WhatIf = {}, 
     combinedBalanceCents: sum(returns.filter((r) => r.supported), (r) => r.balanceCents), returns, assumptions: [], notes,
     figures: { federalYear: fed.year, fallback: fed.fallback }, waysToSave: [], headsUp: [],
   };
-  if ((opts.advice ?? true) && !Object.keys(change).length) {
+  if (opts && opts.advice !== false && !Object.keys(change).length) {
     const delta = (ch: WhatIf) => {
-      const a = assemble(deps, year, today, ch, { advice: false });
+      const a = assemble(deps, year, today, ch);
       return a.planned.blocked ? null : { savedCents: liability(projection.returns) - liability(a.projection.returns), sales: a.planned.sales };
     };
-    const regular = projected.filter((x) => x.grossCents && !x.oneOff && x.date > today).map((x) => x.grossCents).sort((a, b) => a - b);
+    const regular = projected.filter((x) => x.grossCents && !x.oneOff && x.date > today).map((x) => x.grossCents);
     Object.assign(projection, advise({
       db, year, projection, fed: fed.figures, safeHarborCents: federal.safeHarborCents, claimable, filingStatus, birthYear: profile.birthYear, inputs, scenario, move,
-      lots: lots.lots, remainingPaychecks: regular.length, medianPaycheckCents: regular.length ? (regular[Math.floor((regular.length - 1) / 2)]! + regular[Math.floor(regular.length / 2)]!) / 2 : 0, stateModel: (code) => modelOf(code)?.model ?? null, delta,
+      lots: lots.lots, remainingPaychecks: regular.length, smallestPaycheckCents: regular.length ? Math.min(...regular) : 0, stateModel: (code) => modelOf(code)?.model ?? null, delta,
       harvest: opts.harvest ?? true,
     }, today));
     for (const c of missing) note(`Withholding alerts skip ${c}: its tax isn't known`);
   }
   projection.assumptions = notes.map((n) => n.text);
-  return { projection, unusedCarryover: federal.unusedCarryover, planned, federal };
+  return { projection, planned, federal };
 }
 
-export const project = (deps: Deps, year: number, today: string, change?: WhatIf, opts?: Options): TaxProjection =>
+export const project = (deps: Deps, year: number, today: string, change?: WhatIf, opts: Options = {}): TaxProjection =>
   assemble(deps, year, today, change, opts).projection;
 
 /** The projection before and after a change; a blocked sale changes nothing. deltaCents is the change in the combined balance (+ better). */
 export function whatIf(deps: Deps, year: number, today: string, change: WhatIf) {
   const moveDate = change.scenario?.moveDate;
   if (moveDate && Number(moveDate.slice(0, 4)) !== year) throw new ApiError(400, 'INVALID_REQUEST', 'change.scenario.moveDate: must be within the year', 'change.scenario.moveDate');
-  const before = assemble(deps, year, today, {}, { advice: false }).projection;
-  const a = assemble(deps, year, today, change);
-  if (a.planned.blocked) return { before, after: before, deltaCents: 0, blocked: a.planned.blocked, sales: [] as Sale[] };
-  return { before, after: a.projection, deltaCents: a.projection.combinedBalanceCents - before.combinedBalanceCents, blocked: null, sales: a.planned.sales };
+  const before = assemble(deps, year, today).projection;
+  const { projection, planned: { blocked, sales } } = assemble(deps, year, today, change);
+  const after = blocked ? before : projection;
+  return { before, after, deltaCents: after.combinedBalanceCents - before.combinedBalanceCents, blocked, sales };
 }

@@ -213,6 +213,117 @@ test('what-if sale shows short/long split and delta', async () => {
   assert.match(ret(extra.after, 'federal').lines.find((l) => l.key === 'withheld')!.assumption ?? '', /Includes \$300\.00 extra withholding \(what-if\)/);
 });
 
+test('a proposed sale rounds proceeds once across fractional lots', async () => {
+  const { deps, db } = await setup();
+  seedAccount(db, { id: 'brk', type: 'investment', subtype: 'brokerage' });
+  security(db, 'sx', 'SYNA');
+  for (const day of ['2024-02-29', '2025-03-15']) buy(db, 'brk', 'sx', day, 0.5, 40);
+  holding(db, 'brk', 'sx', 1, 101, 80);
+  const part = { accountId: 'brk', securityId: 'sx', quantity: 0.5 };
+  for (const sell of [[{ ...part, quantity: 1 }], [part, part]]) {
+    const { sales } = whatIf(deps, 2026, TODAY, { sell });
+    assert.deepEqual(sales.map((s) => [s.term, s.proceedsCents]), [['long', 51], ['short', 50]]);
+  }
+});
+
+test('a proposed sale of 0.30 and 0.35 shares rounds the half-cent on 0.65 shares up', async () => {
+  const { deps, db } = await setup();
+  seedAccount(db, { id: 'brk', type: 'investment', subtype: 'brokerage' });
+  security(db, 'sx', 'SYNQ');
+  buy(db, 'brk', 'sx', '2024-03-01', 0.3, 3000);
+  buy(db, 'brk', 'sx', '2025-03-01', 0.35, 3500);
+  holding(db, 'brk', 'sx', 0.65, 10010, 6500);
+  const sell = (quantity: number) => ({ accountId: 'brk', securityId: 'sx', quantity });
+  for (const order of [[sell(0.65)], [sell(0.3), sell(0.35)]]) {
+    const { sales } = whatIf(deps, 2026, TODAY, { sell: order });
+    assert.deepEqual(sales.map((s) => s.proceedsCents), [3003, 3504]);
+  }
+});
+
+test('splitting a proposed sale of one lot keeps its cumulative cost and gain', async () => {
+  const { deps, db } = await setup();
+  seedAccount(db, { id: 'brk', type: 'investment', subtype: 'brokerage' });
+  security(db, 'sx', 'SYNQ');
+  buy(db, 'brk', 'sx', '2025-03-01', 1, 10001);
+  holding(db, 'brk', 'sx', 1, 10001, 10001);
+  const part = { accountId: 'brk', securityId: 'sx', quantity: 0.25 };
+  for (const sell of [[{ ...part, quantity: 0.5 }], [part, part]]) {
+    const { sales } = whatIf(deps, 2026, TODAY, { sell });
+    assert.equal(sales.reduce((n, s) => n + s.costCents, 0), 5001);
+    assert.ok(sales.every((s) => s.proceedsCents === s.costCents));
+  }
+});
+
+test('splitting a proposed sale cannot spend replacement shares on a rounding loss', async () => {
+  const { deps, db } = await setup();
+  seedAccount(db, { id: 'brk', type: 'investment', subtype: 'brokerage' });
+  security(db, 'sx', 'SYNQ');
+  buy(db, 'brk', 'sx', '2025-06-01', 1, 10001);
+  buy(db, 'brk', 'sx', '2025-07-01', 1, 15000);
+  buy(db, 'brk', 'sx', '2026-03-01', 0.5, 5000);
+  holding(db, 'brk', 'sx', 2.5, 10002, 30001);
+  for (const quantities of [[2], [0.25, 0.25, 1.5]]) {
+    const sell = quantities.map((quantity) => ({ accountId: 'brk', securityId: 'sx', quantity }));
+    const { after, sales, blocked } = whatIf(deps, 2026, TODAY, { sell });
+    assert.equal(blocked, null);
+    assert.equal(line(ret(after, 'federal'), 'shortTermNet'), -2498);
+    assert.deepEqual(sales.filter((s) => s.washDisallowedCents).map((s) => [s.acquiredOn, s.washDisallowedCents]), [['2025-07-01', 2499]]);
+  }
+});
+
+test('a proposed sale rounds the disallowed loss across all parts of a losing lot', async () => {
+  for (const [quantity, cost, price, replacement, expected] of [
+    [1, 15002, 10001, 0.5, 2501],
+    [2 / 3, 10003, 15000, 1 / 3, 2],
+    [2 / 3, 10002, 15000, 0.5, 2],
+  ] as const) {
+    const { deps, db } = await setup();
+    seedAccount(db, { id: 'brk', type: 'investment', subtype: 'brokerage' });
+    security(db, 'sx', 'SYNQ');
+    buy(db, 'brk', 'sx', '2025-06-01', quantity, cost);
+    buy(db, 'brk', 'sx', '2026-03-01', replacement, 5000);
+    holding(db, 'brk', 'sx', quantity + replacement, price, cost + 5000);
+    const half = { accountId: 'brk', securityId: 'sx', quantity: quantity / 2 };
+    const { sales } = whatIf(deps, 2026, TODAY, { sell: [half, half] });
+    assert.equal(sales.length, 2);
+    assert.equal(sales.reduce((n, s) => n + s.washDisallowedCents, 0), expected);
+    assert.ok(sales.every((s) => s.washDisallowedCents <= s.costCents - s.proceedsCents));
+  }
+});
+
+test('a proposed sale in two parts rounds a half-cent wash loss up', async () => {
+  const { deps, db } = await setup();
+  seedAccount(db, { id: 'brk', type: 'investment', subtype: 'brokerage' });
+  security(db, 'sx', 'SYNQ');
+  buy(db, 'brk', 'sx', '2025-06-01', 0.8, 9204);
+  buy(db, 'brk', 'sx', '2026-03-01', 0.3, 3000);
+  holding(db, 'brk', 'sx', 1.1, 10000, 12204);
+  const sell = [0.3, 0.5].map((quantity) => ({ accountId: 'brk', securityId: 'sx', quantity }));
+  const { sales } = whatIf(deps, 2026, TODAY, { sell });
+  // 3/8 of the 1,204-cent loss is 451.5 cents.
+  assert.equal(sales.reduce((n, s) => n + s.washDisallowedCents, 0), 452);
+});
+
+test('selling half a fractional lot at its purchase price rounds cost and proceeds to the same cent', async () => {
+  const { deps, db } = await setup();
+  seedAccount(db, { id: 'brk', type: 'investment', subtype: 'brokerage' });
+  security(db, 'sx', 'SYNQ');
+  buy(db, 'brk', 'sx', '2025-03-01', 340.003, 1700015);
+  holding(db, 'brk', 'sx', 340.003, 5000, 1700015);
+  const { sales } = whatIf(deps, 2026, TODAY, { sell: [{ accountId: 'brk', securityId: 'sx', quantity: 170.0015 }] });
+  assert.deepEqual(sales.map((s) => [s.costCents, s.proceedsCents]), [[850008, 850008]]);
+});
+
+test('proposed proceeds just below a half-cent stay below it after scaling', async () => {
+  const { deps, db } = await setup();
+  seedAccount(db, { id: 'brk', type: 'investment', subtype: 'brokerage' });
+  security(db, 'sx', 'SYNQ');
+  buy(db, 'brk', 'sx', '2025-03-01', 10000.475004999, 50012375);
+  holding(db, 'brk', 'sx', 10000.475004999, 5001, 50012375);
+  const { sales } = whatIf(deps, 2026, TODAY, { sell: [{ accountId: 'brk', securityId: 'sx', quantity: 10000.475004999 }] });
+  assert.deepEqual(sales.map((s) => s.proceedsCents), [50012375]);
+});
+
 test('what-if over an unverified lot is blocked', async () => {
   const { deps, db } = await setup();
   seedAccount(db, { id: 'brk', type: 'investment', subtype: 'brokerage' });
@@ -526,6 +637,34 @@ test('a move year: income before the move stays with the old state; a partial-ov
   assert.equal(line(xb, 'stateIncome'), $(26_000));
   const credit = line(xa, 'otherStateCredit')!;
   assert.ok(credit > 0 && credit < ret(p, 'XB').taxCents, `${credit}`);
+});
+
+test('two resident states share the source state credit down to the last cent', async () => {
+  const { deps, send } = await setup();
+  const flat = (rate: number) => ({ ...STATE_FILE[2026].XA, rate, exemptionCents: 0 });
+  writeFileSync(deps.config.stateTaxFile!, JSON.stringify({ 2026: { XA: flat(0.05), XB: flat(0.05), XC: flat(0.03) } }));
+  const jobId = await stubbed(send, { employer: 'Synthetic Wren', status: 'past' }, []);
+  for (const payDate of ['2026-01-09', '2026-02-06']) {
+    await send('POST', '/v1/pay-stubs', { jobId, payDate, grossCents: 100010, netCents: 100010, state: 'XC' });
+  }
+  await send('PUT', '/v1/tax/scenario/2026', { moveDate: '2026-02-01', moveTo: 'XB' });
+  const p = project(deps, 2026, TODAY);
+  assert.equal(ret(p, 'XC').taxCents, 6001);
+  assert.deepEqual(['XA', 'XB'].map((code) => line(ret(p, code), 'otherStateCredit')), [3001, 3000]);
+});
+
+test('a loss after a move cannot raise the credit above the other state tax', async () => {
+  const { deps, db, send } = await setup();
+  const jobId = await stubbed(send, { employer: 'Synthetic Moss', status: 'past' }, []);
+  await send('POST', '/v1/pay-stubs', { jobId, payDate: '2026-01-09', grossCents: 1820000, netCents: 1820000, state: 'XB' });
+  await send('PUT', '/v1/tax/scenario/2026', { moveDate: '2026-02-01', moveTo: 'XB' });
+  seedAccount(db, { id: 'brk', type: 'investment', subtype: 'brokerage' });
+  security(db, 'sx', 'SYNA');
+  buy(db, 'brk', 'sx', '2025-01-09', 17, 315000);
+  sellRow(db, 'brk', 'sx', '2026-02-10', 17, 115000);
+  const p = project(deps, 2026, TODAY);
+  assert.equal(ret(p, 'XB').taxCents, 22400);
+  assert.equal(line(ret(p, 'XA'), 'otherStateCredit'), 22400);
 });
 
 test('semi-monthly pay steps on its two days of the month, on the Friday before a weekend', async () => {
@@ -847,6 +986,107 @@ test('a job with no regular stub is paid from its start date at the pay on the j
   // a new job whose only stub is its signing bonus: the bonus is neither the usual pay nor where the schedule counts from
   const bonusOnly = upcoming(db, await stubbed(send, { startDate: '2026-03-02', baseCents: $(52_000) }, [['2026-03-06', 5_000, undefined, 'bonus']]));
   assert.deepEqual([bonusOnly[0], bonusOnly[1], bonusOnly.every(([, g]) => g === $(2_000))], [['2026-03-16', $(2_000)], ['2026-03-30', $(2_000)], true]);
+});
+
+test('a skipped weekend payday still pays a job ending before the next period', async () => {
+  const { db, send } = await setup();
+  const id = await stubbed(send, { employer: 'Synthetic Quill', startDate: '2026-01-30', endDate: '2026-01-31',
+    paySchedule: 'monthly', payDays: [1], monthlyCents: 280000 }, []);
+  assert.deepEqual(upcoming(db, id), [['2026-02-27', 20000]]);
+});
+
+test('an ended job without a start date cannot project negative pay', async () => {
+  const { db, send } = await setup();
+  const id = await stubbed(send, { employer: 'Synthetic Quill', startDate: null, endDate: '2026-03-10',
+    paySchedule: 'monthly', payDays: [1], monthlyCents: 310000 }, []);
+  assert.deepEqual(upcoming(db, id), []);
+});
+
+test('a final payday excludes same-day vests with or without a value', async () => {
+  const { db, send } = await setup();
+  const id = await stubbed(send, { employer: 'Synthetic Wren' }, [['2026-05-22', 1240], ['2026-06-01', 730, undefined, 'final']]);
+  for (const grant of [{ valueCents: 12345 }, { shares: 3 }]) {
+    await send('POST', `/v1/jobs/${id}/grants`, { kind: 'rsu', grantDate: '2025-06-01', cliffMonths: 12, vestMonths: 12, vestEveryMonths: 12, ...grant });
+  }
+  assert.deepEqual(upcoming(db, id), []);
+});
+
+test('a final stub YTD counts missing regular checks only once', async () => {
+  const { deps, db, send } = await setup();
+  const jobId = await stubbed(send, { employer: 'Synthetic Moss', status: 'past', endDate: '2026-02-20', paySchedule: 'biweekly' },
+    [['2026-01-23', 1230, '2026-01-18']]);
+  await send('POST', '/v1/pay-stubs', { jobId, payDate: '2026-02-27', grossCents: 50000, netCents: 50000, state: 'XA', kind: 'final', ytdGrossCents: 542000 });
+  assert.deepEqual(upcoming(db, jobId), [['2026-02-06', 123000], ['2026-02-20', 123000]]);
+  const p = project(deps, 2026, TODAY);
+  assert.equal(line(ret(p, 'federal'), 'wages'), 542000);
+  assert.equal(line(ret(p, 'XA'), 'stateIncome'), 542000);
+});
+
+test('a smaller final YTD caps estimated pay, state wages and withholding even after a 401(k) recalculation', async () => {
+  const { deps, send } = await setup();
+  const jobId = await stubbed(send, { employer: 'Synthetic Moss', status: 'past', endDate: '2026-02-20', paySchedule: 'biweekly' }, []);
+  await send('POST', '/v1/pay-stubs', { jobId, payDate: '2026-01-23', periodEnd: '2026-01-18', grossCents: 123000,
+    federalCents: 12300, stateCents: 6150, netCents: 104550, states: [{ state: 'XB', withheldCents: 6150, wagesCents: 61500 }] });
+  const final = await send('POST', '/v1/pay-stubs', { jobId, payDate: '2026-02-27', grossCents: 50000, netCents: 50000, state: 'XA', kind: 'final' });
+  for (const [ytdGrossCents, k401Cents] of [[296000, 0], [400000, 10000], [173000, 0]] as const) {
+    await send('PATCH', `/v1/pay-stubs/${final.id}`, { ytdGrossCents });
+    await send('PUT', '/v1/tax/inputs/2026', { k401Cents });
+    const p = project(deps, 2026, TODAY);
+    const fed = ret(p, 'federal'), xb = ret(p, 'XB');
+    const regular = ytdGrossCents - 50000;
+    assert.deepEqual([line(fed, 'wages'), fed.withheldCents, line(xb, 'stateIncome'), xb.withheldCents],
+      [ytdGrossCents - k401Cents, regular / 10, regular / 2, regular / 20]);
+  }
+});
+
+test('the highest YTD on the latest payday wins in either upload order', async () => {
+  for (const bonusFirst of [true, false]) {
+    const { deps, send } = await setup();
+    const jobId = await stubbed(send, { employer: 'Synthetic Quill', status: 'past' }, []);
+    const pay = { jobId, state: 'XA', payDate: '2026-02-20' };
+    const bonus = { ...pay, kind: 'bonus', grossCents: 50000, netCents: 50000, ytdGrossCents: 419000 };
+    const regular = { ...pay, grossCents: 123000, netCents: 123000, ytdGrossCents: 369000 };
+    await send('POST', '/v1/pay-stubs', bonusFirst ? bonus : regular);
+    deps.now = () => new Date('2026-03-15T12:01:00Z');
+    await send('POST', '/v1/pay-stubs', bonusFirst ? regular : bonus);
+    const wages = () => line(ret(project(deps, 2026, TODAY), 'federal'), 'wages');
+    assert.equal(wages(), 419000);
+    await send('POST', '/v1/pay-stubs', { ...regular, payDate: '2026-01-23', grossCents: 246000, netCents: 246000, ytdGrossCents: 246000 });
+    assert.ok(!project(deps, 2026, TODAY).assumptions.some((a) => a.includes('saved twice')));
+  }
+});
+
+test('earlier pay precedes fallback figures from a new job in both note lists', async () => {
+  const { deps, send } = await setup();
+  writeFileSync(deps.config.stateTaxFile!, JSON.stringify({ 2025: STATE_FILE[2026] }));
+  const jobId = await stubbed(send, { employer: 'Synthetic Fern', status: 'past' }, []);
+  await send('POST', '/v1/pay-stubs', { jobId, payDate: '2026-02-20', grossCents: 200000, netCents: 200000, state: 'XA', ytdGrossCents: 800000 });
+  await stubbed(send, { employer: 'Synthetic Wren', startDate: '2026-03-01', state: 'XB', baseCents: 5200000 }, []);
+  const p = project(deps, 2026, TODAY);
+  assert.deepEqual(p.notes.map((n) => n.text), p.assumptions);
+  const earlier = p.assumptions.findIndex((a) => a.includes('$6,000.00 earlier pay'));
+  assert.ok(earlier >= 0 && earlier < p.assumptions.indexOf('2025 XB figures used for 2026 until published'));
+});
+
+test('a partial what-if keeps stored pay and move fields without saving changes', async () => {
+  const { deps, send } = await setup();
+  await stubbed(send, { employer: 'Synthetic Quill · Δ', status: 'accepted', startDate: '2027-01-01',
+    monthlyCents: 237000, paySchedule: 'monthly', payDays: [1] }, []);
+  await send('PUT', '/v1/tax/scenario/2027', { moveTo: 'XB', moveDate: '2027-04-01', bonusCents: 17200 });
+  const { before, after } = whatIf(deps, 2027, TODAY, { scenario: { k401Cents: 3300 } });
+  assert.equal(line(ret(after, 'federal'), 'wages'), 2857900);
+  assert.deepEqual(after.returns.map((r) => r.jurisdiction), ['federal', 'XA', 'XB']);
+  assert.deepEqual(after.assumptions, after.notes.map((n) => n.text));
+  assert.deepEqual(whatIf(deps, 2027, TODAY, {}).before, before);
+});
+
+test('a later stub without YTD keeps earlier pay from the last printed total', async () => {
+  const { deps, send } = await setup();
+  const jobId = await stubbed(send, { employer: 'Synthetic Fern', status: 'past' }, []);
+  const pay = { jobId, state: 'XA', grossCents: 131000, netCents: 131000 };
+  await send('POST', '/v1/pay-stubs', { ...pay, payDate: '2026-02-06', ytdGrossCents: 393000 });
+  await send('POST', '/v1/pay-stubs', { ...pay, payDate: '2026-02-20' });
+  assert.equal(line(ret(project(deps, 2026, TODAY), 'federal'), 'wages'), 524000);
 });
 
 test('a changed schedule applies from the latest regular stub; saved stubs are untouched', async () => {
