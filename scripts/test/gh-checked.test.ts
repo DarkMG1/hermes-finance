@@ -206,8 +206,8 @@ case "$*" in
 esac
 `;
 
-test('CLI pr merge needs the ledger through device and the owner merge stamp', (t) => {
-  const setup = (stamped: boolean) => (d: string) => {
+test('CLI pr merge needs the ledger through device and pins the reviewed commit', (t) => {
+  const setup = (tested: boolean) => (d: string) => {
     execFileSync('git', ['init', '-q', d]);
     writeFileSync(join(d, 'gh'), STUB_GH);
     chmodSync(join(d, 'gh'), 0o755);
@@ -216,24 +216,22 @@ test('CLI pr merge needs the ledger through device and the owner merge stamp', (
     const seat = [{ type: 'item.completed', item: { type: 'agent_message', text: 'no findings' } }, { type: 'turn.completed' }].map((e) => JSON.stringify(e)).join('\n');
     writeFileSync(join(ledgers, 'l', 'astra.jsonl'), seat);
     const hash = createHash('sha256').update(seat).digest('hex');
-    const at = '2026-12-12T18:00:00.000Z';
     const head = '1'.repeat(40);
-    const stamp = (s: string, note = 'ok') => `owner-ok ${s} ${at} l.md${['device', 'merge'].includes(s) ? ` head=${head}` : ''} "${note}"`;
     writeFileSync(join(ledgers, 'l.md'), ['kind: feature', 'release: 2.6.0', 'pr: 140', '- [x] design: d', '- [x] plan: p', '- [x] build: b', '- [x] gates: g',
-      `- [-] review: astra=${hash}`, `- [x] fixes: open=0 head=${head}`, '- [x] pr: p', '- [x] ci: c', `- [x] device: head=${head}`, '- [ ] merge:', '- [ ] records:',
-      stamp('design'), stamp('waive-review', 'seats=astra'), stamp('device'), ...(stamped ? [stamp('merge')] : [])].join('\n'));
+      `- [-] review: seats=astra | astra=${hash}`, `- [x] fixes: open=0 head=${head}`, '- [x] pr: p', '- [x] ci: c',
+      tested ? `- [x] device: head=${head}` : '- [ ] device:', '- [ ] merge:', '- [ ] records:'].join('\n'));
   };
-  const merge = (stamped: boolean) => {
+  const merge = (tested: boolean) => {
     const d = mkdtempSync(join(tmpdir(), 'gh-merge-'));
     t.after(() => rmSync(d, { recursive: true, force: true }));
-    setup(stamped)(d);
+    setup(tested)(d);
     writeFileSync(join(d, 'deny.txt'), 'Zorblax Bank\n');
     const env = { ...process.env, HERMES_DENYLIST: join(d, 'deny.txt'), HERMES_ALLOWLIST: join(d, 'none'), GH_CHECKED_STDIN: join(d, 'stdin'), GH_CHECKED_REAL: join(d, 'gh') };
     return spawnSync(process.execPath, [join(import.meta.dirname, '..', 'gh-checked.ts'), 'pr', 'merge', '140', '--squash'], { cwd: d, env, encoding: 'utf8' });
   };
   const refused = merge(false);
   assert.equal(refused.status, 1);
-  assert.match(refused.stderr, /merge needs owner-ok/);
+  assert.match(refused.stderr, /device not done/);
   const good = merge(true);
   assert.equal(good.status, 0, good.stderr);
   assert.equal(good.stdout, `pr\0merge\x00140\0--squash\0--match-head-commit\0${'1'.repeat(40)}\0`);

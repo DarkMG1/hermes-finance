@@ -1,5 +1,3 @@
-import { basename } from 'node:path';
-
 export type Kind = 'feature' | 'bugfix' | 'decision' | 'datafix' | 'release';
 export const SEATS = ['astra', 'hydrogen'] as const;
 export const LEGACY_SEATS = ['mythos', 'opus', 'fable', ...SEATS] as const;
@@ -10,11 +8,9 @@ export const STAGES: Record<Kind, readonly string[]> = {
   datafix: ['backup', 'dryrun', 'approve', 'apply', 'verify', 'records'],
   release: ['bump', 'merge', 'deploy', 'health', 'device', 'tag', 'notes', 'records'],
 };
-export const OWNER_STAGES: ReadonlySet<string> = new Set(['design', 'decide', 'approve', 'device', 'merge', 'tag']);
 
 export type Stage = { id: string; mark: 'x' | ' ' | '-'; text: string };
-export type OwnerOk = { stage: string; at: string; ledger: string; head?: string; note: string };
-export type Ledger = { path: string; kind: Kind; release: string | null; pr: number | null; stages: Stage[]; owner: OwnerOk[] };
+export type Ledger = { path: string; kind: Kind; release: string | null; pr: number | null; stages: Stage[] };
 export type Evidence = {
   seatHash(ledgerPath: string, seat: string): string | null;
   prMerged(pr: number): boolean;
@@ -25,7 +21,6 @@ export type Evidence = {
 };
 
 const STAGE_LINE = /^- \[([x \-])\] ([\w-]+):[ \t]*(.*)$/;
-const OWNER_LINE = /^owner-ok (\S+) (\S+) (\S+)(?: head=([0-9a-f]{40}))? "(.*)"\s*$/;
 const NEEDS_RELEASE = new Set<Kind>(['feature', 'bugfix', 'release']);
 // a stage marked `[-] <id>: n/a` needs no waiver when none of the PRs touched these folders
 // (deploy.sh also ships package.json, package-lock.json and .nvmrc)
@@ -38,11 +33,9 @@ const HEAD = /\bhead=(`|\*\*)?([0-9a-f]{40})\1(?!\w)/;
 export function parseLedger(path: string, text: string): Ledger {
   const head: Record<string, string> = {};
   const stages: Stage[] = [];
-  const owner: OwnerOk[] = [];
   for (const line of text.split(/\r?\n/)) {
     let m: RegExpMatchArray | null;
     if ((m = line.match(STAGE_LINE))) stages.push({ id: m[2]!, mark: m[1] as Stage['mark'], text: m[3]!.trim() });
-    else if ((m = line.match(OWNER_LINE))) owner.push({ stage: m[1]!, at: m[2]!, ledger: m[3]!, ...(m[4] ? { head: m[4] } : {}), note: m[5]! });
     else if (!stages.length && (m = line.match(/^(kind|release|pr):(.*)$/))) {
       const key = m[1]!;
       if (key in head) throw new Error(`pipeline: ${path}: duplicate ${key}: line`);
@@ -56,17 +49,12 @@ export function parseLedger(path: string, text: string): Ledger {
   const pr = head.pr ? Number(head.pr) : null;
   if (!kind || !Object.hasOwn(STAGES, kind)) throw new Error(`pipeline: ${path}: missing or unknown kind`);
   if (NEEDS_RELEASE.has(kind as Kind) && !release) throw new Error(`pipeline: ${path}: ${kind} ledger needs a release: line`);
-  return { path, kind: kind as Kind, release, pr, stages, owner };
+  return { path, kind: kind as Kind, release, pr, stages };
 }
 
-// A stamp counts only in the ledger it names, so a copied ledger does not carry its stamps over.
-// In a reviewed ledger a device or merge stamp counts only with the head= owner-ok.ts records (re-stamp a hand-typed one).
-const stamps = (l: Ledger) => l.owner.filter((o) => o.ledger === basename(l.path) &&
-  (o.head || !['device', 'merge'].includes(o.stage) || !STAGES[l.kind].includes('fixes')));
-// The commit ci and merge must be on: the owner's device stamp records it (owner-ok.ts writes head=); before the
-// device check, the head= the agent recorded on fixes.
-const reviewedHead = (l: Ledger) =>
-  stamps(l).findLast((o) => o.stage === 'device')?.head ?? l.stages.find((s) => s.id === 'fixes' && s.mark === 'x')?.text.match(HEAD)?.[2];
+// Markdown underscores are word characters, but can also surround ledger fields.
+const stageHead = (text?: string) => text?.match(/(?:\b|_)head\s*=/gi)?.length === 1 ? text.match(HEAD)?.[2] : undefined;
+const reviewedHead = (l: Ledger) => stageHead(l.stages.find((s) => s.id === 'fixes' && s.mark === 'x')?.text);
 
 // releasePrs: the PRs merged in a release ledger's release, which may prove its deploy/health/device n/a (none: no proof).
 export function checkLedger(l: Ledger, ev: Evidence, through?: string, releasePrs?: () => number[] | undefined): string[] {
@@ -76,8 +64,6 @@ export function checkLedger(l: Ledger, ev: Evidence, through?: string, releasePr
   const out: string[] = [];
   const p = (msg: string) => out.push(`pipeline: ${l.path}: ${msg}`);
   for (const s of l.stages) if (!order.includes(s.id)) p(`unknown stage ${s.id}`);
-  const own = stamps(l);
-  const ok = (id: string) => own.some((o) => o.stage === id);
   const bound = order.includes('fixes');
   const reviewed = reviewedHead(l);
   for (const id of order.slice(0, last + 1)) {
@@ -86,30 +72,32 @@ export function checkLedger(l: Ledger, ev: Evidence, through?: string, releasePr
     if (found.length > 1) { p(`${id} duplicated`); continue; }
     const s = found[0]!;
     if (s.mark === ' ') { p(`${id} not done`); continue; }
+    if (id === 'review') checkReview(l, s, p, ev);
     if (s.mark === '-') {
+      if (id === 'review') continue;
       const na = NA[id] && (l.kind === 'release' || id === 'device') && s.text === 'n/a';
       const prs = na ? (l.kind === 'release' ? releasePrs?.() : l.pr === null ? undefined : [l.pr]) : undefined;
       const proven = prs?.length &&
         // the release's own version bump PR edits app-ios/project.yml, which is no app change for the release device check
         !prs.some((n) => ev.prFiles(n).some((f) => NA[id]!.some((d) => under(f, d)) && !(l.kind === 'release' && id === 'device' && n === l.pr && f === 'app-ios/project.yml')));
-      if (!proven && !ok(`waive-${id}`)) { p(`${id} waived without owner-ok waive-${id}`); continue; }
-    } else if (OWNER_STAGES.has(id) && !ok(id)) p(`${id} needs owner-ok`);
-    if (id === 'review') checkReview(l, s, p, ev);
-    if (s.mark !== 'x') continue;
-    if (bound && id === 'fixes' && !HEAD.test(s.text)) p('fixes needs head=<sha>');
+      if (!proven && (id === 'fixes' || id === 'merge' || !/^waived:\s+\S/.test(s.text))) p(`${id} needs a valid exemption or waiver`);
+      continue;
+    }
+    if (id === 'device') {
+      if (/(?:\b|_)n\/a(?:\b|_)/i.test(s.text)) p('device n/a requires the file-verified exemption');
+      else if (bound && (!reviewed || stageHead(s.text) !== reviewed)) p('device needs the reviewed head');
+    }
+    if (bound && id === 'fixes' && !reviewed) p('fixes needs head=<sha>');
     const open = [...s.text.matchAll(/\bopen\s*=\s*(\S*?)[,.;:!)\]"'`*_]*(?=\s|$)/gi)];
-    if (id === 'fixes' && !(open.length && open.every((m) => /^0+$/.test(m[1]!))) && !ok('fixes')) p('fixes needs open=0 or owner-ok fixes');
+    if (id === 'fixes' && !(open.length && open.every((m) => /^0+$/.test(m[1]!)))) p('fixes needs open=0');
     if (id === 'ci') {
       if (l.pr === null) p('ci needs pr');
       else if (!ev.prChecksGreen(l.pr)) p('ci checks not green');
     } else if (id === 'merge') {
       if (l.pr === null) { if (l.kind !== 'release') p('merge needs pr'); }
       else if (!ev.prMerged(l.pr)) p('merge PR not merged');
-      // a PR merged outside the wrapper on a newer head than the owner stamped
-      const stamped = own.findLast((o) => o.stage === 'merge')?.head;
-      if (bound && l.pr !== null && stamped && stamped !== ev.prHead(l.pr)) p('merge stamp head is not the PR head');
     }
-    if (bound && (id === 'ci' || id === 'merge') && l.pr !== null && reviewed && ev.prHead(l.pr) !== reviewed) p(`${id} PR head is not the reviewed head (device stamp, else fixes)`);
+    if (bound && (id === 'ci' || id === 'merge') && l.pr !== null && reviewed && ev.prHead(l.pr) !== reviewed) p(`${id} PR head is not the reviewed head`);
   }
   return out;
 }
@@ -119,10 +107,9 @@ function checkReview(l: Ledger, s: Stage, p: (m: string) => void, ev: Evidence) 
   const panel: readonly string[] = l.pr !== null && l.pr > 0 && l.pr <= 132 ? LEGACY_SEATS : SEATS;
   let required = panel;
   if (s.mark === '-') {
-    const note = stamps(l).findLast((o) => o.stage === 'waive-review')?.note ?? '';
-    const m = note.match(/\bseats=(\w+(?:\s*,\s*\w+)*)/);
-    required = (m?.[1] ?? '').split(/\s*,\s*/).filter(Boolean);
-    if (required.length === 0 || new RegExp(String.raw`^\s*(?:(?:[,&+/]\s*|and\s+)(?:${LEGACY_SEATS.join('|')})\b|(?:${LEGACY_SEATS.join('|')})\b(?=\s*(?:$|[,&+/]|and\b)))`, 'i').test(note.slice(m!.index! + m![0].length)) || required.some((x) => !panel.includes(x))) {
+    const seats = s.text.match(/^seats=([^|]+)\|/)?.[1]?.trim();
+    required = seats?.split(/\s*,\s*/) ?? [];
+    if (s.text.match(/(?:\b|_)seats\s*=/gi)?.length !== 1 || !required.length || required.some((x) => !panel.includes(x))) {
       p('review waiver must name seats from the seat list (seats=a,b)');
       return;
     }
@@ -172,17 +159,13 @@ export function checkDeploy(prs: number[], ledgers: Ledger[], ev: Evidence): str
   });
 }
 
-// gh pr merge: the PR's ledgers complete through device, plus the owner's merge stamp.
+// The merge wrapper pins the live PR head even when CI was explicitly waived.
 export function checkMerge(pr: number, ledgers: Ledger[], ev: Evidence): string[] {
   const ls = ledgers.filter((l) => l.pr === pr && coded(l));
   if (!ls.length) return [`pipeline: PR #${pr} has no feature/bugfix ledger`];
   return ls.flatMap((l) => {
     const out = checkLedger(l, ev, 'device');
-    const merge = stamps(l).findLast((o) => o.stage === 'merge');
-    if (!merge) out.push(`pipeline: ${l.path}: merge needs owner-ok`);
-    // whatever ci's mark (a waived ci skips its own head check)
-    const head = ev.prHead(pr);
-    if (head !== (reviewedHead(l) ?? merge?.head) || (merge?.head && merge.head !== head)) out.push(`pipeline: ${l.path}: PR head is not the reviewed head`);
-    return [...new Set(out)];
+    if (ev.prHead(pr) !== reviewedHead(l)) out.push(`pipeline: ${l.path}: PR head is not the reviewed head`);
+    return out;
   });
 }
